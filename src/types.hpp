@@ -120,7 +120,6 @@ struct AppConfig {
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
     bool auto_sync_wiki_on_start = true;
-    bool debug_log_enabled = false;
 
     float wheel_deadzone_px = 30.0f;
     float wheel_max_radius_px = 128.0f;

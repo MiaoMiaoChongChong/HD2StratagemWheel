@@ -41,11 +41,10 @@ public:
     HICON IconHandle() const { return icon_; }
 
 private:
-    static HICON CreateTacticalIcon(bool& owns_out);
+    static HICON CreateTacticalIcon();
 
     HWND owner_hwnd_ = nullptr;
     HICON icon_ = nullptr;
-    bool owns_icon_ = false;
     NOTIFYICONDATAW nid_{};
     bool added_ = false;
     TrayCallbacks cb_{};

@@ -1,13 +1,10 @@
 #include "stratagem_db.hpp"
 
-#include "debug_log.hpp"
-
 #include <nlohmann/json.hpp>
 #include <winhttp.h>
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -16,26 +13,6 @@
 namespace hd2 {
 
 namespace {
-
-std::string Fnv1a64Hex(std::string_view s) {
-    uint64_t h = 14695981039346656037ull;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    char buf[17];
-    std::snprintf(buf, sizeof(buf), "%08x", static_cast<unsigned int>((h >> 32) ^ (h & 0xFFFFFFFFull)));
-    return std::string(buf);
-}
-
-int MetadataRichnessScore(const StratagemEntry& e) {
-    int s = 0;
-    if (!e.name_zh.empty()) s += 4;
-    if (!e.category.empty()) s += 2;
-    if (!e.cooldown.empty()) s += 2;
-    if (!e.wiki_image.empty()) s += 1;
-    return s;
-}
 
 std::string CurrentUtcIso8601() {
     std::time_t now = std::time(nullptr);
@@ -186,7 +163,7 @@ std::vector<Direction> StratagemDatabase::ParseWikiCodeHtml(std::string_view htm
 bool StratagemDatabase::LoadFromFile(const std::filesystem::path& path, std::string& err_out) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
-        err_out = "Cannot open stratagems file: " + WideToUtf8(path.wstring());
+        err_out = "Cannot open stratagems file: " + path.string();
         return false;
     }
     try {
@@ -196,7 +173,6 @@ bool StratagemDatabase::LoadFromFile(const std::filesystem::path& path, std::str
             return false;
         }
         std::vector<StratagemEntry> loaded;
-        std::unordered_map<std::string, size_t> seen_id_code;
         for (const auto& item : j["stratagems"]) {
             if (!item.is_object()) continue;
             StratagemEntry e;
@@ -210,22 +186,12 @@ bool StratagemDatabase::LoadFromFile(const std::filesystem::path& path, std::str
             e.wiki_image = item.value("wiki_image", "");
             e.source = item.value("source", "wiki");
             if (e.id.empty() && !e.name_en.empty()) e.id = SlugifyId(e.name_en);
-            if (e.id.empty() && !e.code.empty()) {
-                e.id = "custom_" + LowerAscii(CodeToString(e.code)) + "_" + Fnv1a64Hex(e.DisplayName());
-            }
             if (e.name_zh.empty() && !e.name_en.empty()) {
                 auto it = BuiltinZhNames().find(LowerAscii(e.name_en));
                 if (it != BuiltinZhNames().end()) e.name_zh = it->second;
             }
             if (!e.id.empty() && e.code.size() >= 2 && e.code.size() <= 12) {
-                const std::string dedup_key = e.id + "|" + CodeToString(e.code);
-                auto dup = seen_id_code.find(dedup_key);
-                if (dup == seen_id_code.end()) {
-                    seen_id_code[dedup_key] = loaded.size();
-                    loaded.push_back(std::move(e));
-                } else if (MetadataRichnessScore(e) > MetadataRichnessScore(loaded[dup->second])) {
-                    loaded[dup->second] = std::move(e);
-                }
+                loaded.push_back(std::move(e));
             }
         }
         entries_ = std::move(loaded);
@@ -270,10 +236,8 @@ bool StratagemDatabase::SaveToFile(const std::filesystem::path& path, std::strin
             err_out = "Failed to open temp file for writing stratagems.json";
             return false;
         }
-        ofs << root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        ofs << root.dump(2);
         if (!ofs.good()) {
-            ofs.close();
-            DeleteFileW(tmp.c_str());
             err_out = "Failed writing stratagems.json";
             return false;
         }
@@ -343,14 +307,7 @@ BidirectionalMatch StratagemDatabase::MatchHudSequence(const std::vector<Directi
                     }
                 }
                 if (diffs == 1 && diff_pos == weak_idx) {
-                    bool dup = false;
-                    for (const auto* existing : candidates) {
-                        if (existing->id == e.id && existing->code == e.code) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup) candidates.push_back(&e);
+                    candidates.push_back(&e);
                 }
             }
             if (candidates.size() == 1) {
@@ -387,11 +344,7 @@ void StratagemDatabase::UpsertCustom(const StratagemEntry& entry) {
     if (entry.code.size() < 2) return;
     StratagemEntry copy = entry;
     if (copy.id.empty()) {
-        copy.id = SlugifyId(copy.name_en);
-    }
-    if (copy.id.empty()) {
-        // Pure non-ASCII (e.g. Chinese-only) names slugify to empty; build deterministic ASCII ID so it persists cleanly.
-        copy.id = "custom_" + LowerAscii(CodeToString(copy.code)) + "_" + Fnv1a64Hex(copy.DisplayName());
+        copy.id = SlugifyId(!copy.name_en.empty() ? copy.name_en : ("custom_" + CodeToString(copy.code)));
     }
     if (copy.source.empty()) copy.source = "custom";
     for (auto& e : entries_) {
@@ -421,11 +374,9 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
             return res;
         }
 
-        // Mutate a staging copy first so any validation failure leaves entries_ completely untouched.
-        std::vector<StratagemEntry> next_entries = entries_;
         std::unordered_map<std::string, size_t> index_by_id;
-        for (size_t i = 0; i < next_entries.size(); ++i) {
-            index_by_id[next_entries[i].id] = i;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            index_by_id[entries_[i].id] = i;
         }
 
         int parsed_rows = 0;
@@ -467,11 +418,11 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
 
             auto existing_it = index_by_id.find(id);
             if (existing_it == index_by_id.end()) {
-                index_by_id[id] = next_entries.size();
-                next_entries.push_back(std::move(fresh));
+                index_by_id[id] = entries_.size();
+                entries_.push_back(std::move(fresh));
                 ++res.added_count;
             } else {
-                auto& existing = next_entries[existing_it->second];
+                auto& existing = entries_[existing_it->second];
                 // Preserve user custom Chinese name / manual edits.
                 if (!existing.name_zh.empty()) {
                     fresh.name_zh = existing.name_zh;
@@ -488,13 +439,10 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
         }
 
         if (parsed_rows < 20) {
-            res.added_count = 0;
-            res.updated_count = 0;
             res.error = "Wiki returned suspiciously few stratagems (" + std::to_string(parsed_rows) + "), aborted overwrite";
             return res;
         }
 
-        entries_ = std::move(next_entries);
         synced_at_utc_ = CurrentUtcIso8601();
         res.ok = true;
         res.total_count = static_cast<int>(entries_.size());
@@ -506,11 +454,8 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
     }
 }
 
-bool StratagemDatabase::FetchWikiCargoJson(std::string& out_json,
-                                           std::string& err_out,
-                                           const std::atomic<bool>* cancel_flag) {
-    out_json.clear();
-    err_out.clear();
+WikiSyncResult StratagemDatabase::SyncFromHelldiversWiki() {
+    WikiSyncResult res{};
 
     struct WinHttpHandle {
         HINTERNET h = nullptr;
@@ -521,15 +466,15 @@ bool StratagemDatabase::FetchWikiCargoJson(std::string& out_json,
                                       WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.h) {
-        err_out = "WinHttpOpen failed, gle=" + std::to_string(GetLastError());
-        return false;
+        res.error = "WinHttpOpen failed, gle=" + std::to_string(GetLastError());
+        return res;
     }
-    WinHttpSetTimeouts(session.h, 5000, 5000, 8000, 12000);
+    WinHttpSetTimeouts(session.h, 8000, 8000, 10000, 15000);
 
     WinHttpHandle connect{WinHttpConnect(session.h, L"helldivers.wiki.gg", INTERNET_DEFAULT_HTTPS_PORT, 0)};
     if (!connect.h) {
-        err_out = "WinHttpConnect failed, gle=" + std::to_string(GetLastError());
-        return false;
+        res.error = "WinHttpConnect failed, gle=" + std::to_string(GetLastError());
+        return res;
     }
 
     const wchar_t* path =
@@ -540,71 +485,46 @@ bool StratagemDatabase::FetchWikiCargoJson(std::string& out_json,
                                              WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                              WINHTTP_FLAG_SECURE)};
     if (!request.h) {
-        err_out = "WinHttpOpenRequest failed, gle=" + std::to_string(GetLastError());
-        return false;
-    }
-
-    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-        err_out = "Cancelled";
-        return false;
+        res.error = "WinHttpOpenRequest failed, gle=" + std::to_string(GetLastError());
+        return res;
     }
 
     if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.h, nullptr)) {
-        err_out = "WinHttp request failed, gle=" + std::to_string(GetLastError());
-        return false;
+        res.error = "WinHttp request failed, gle=" + std::to_string(GetLastError());
+        return res;
     }
 
     DWORD status_code = 0;
     DWORD status_len = sizeof(status_code);
-    if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_len, WINHTTP_NO_HEADER_INDEX) ||
-        status_code != 200) {
-        err_out = "Wiki HTTP status " + std::to_string(status_code);
-        return false;
+    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_len, WINHTTP_NO_HEADER_INDEX);
+    if (status_code != 200) {
+        res.error = "Wiki HTTP status " + std::to_string(status_code);
+        return res;
     }
 
     std::string body;
     constexpr size_t kMaxBodyBytes = 4 * 1024 * 1024;
     for (;;) {
-        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-            err_out = "Cancelled";
-            return false;
-        }
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(request.h, &avail)) {
-            err_out = "WinHttpQueryDataAvailable failed, gle=" + std::to_string(GetLastError());
-            return false;
-        }
-        if (avail == 0) break;
+        if (!WinHttpQueryDataAvailable(request.h, &avail) || avail == 0) break;
         if (body.size() + avail > kMaxBodyBytes) {
-            err_out = "Wiki response exceeded 4MB safety limit";
-            return false;
+            res.error = "Wiki response exceeded 4MB safety limit";
+            return res;
         }
         const size_t offset = body.size();
         body.resize(offset + avail);
         DWORD read = 0;
         if (!WinHttpReadData(request.h, body.data() + offset, avail, &read)) {
-            err_out = "WinHttpReadData failed, gle=" + std::to_string(GetLastError());
-            return false;
+            res.error = "WinHttpReadData failed";
+            return res;
         }
         body.resize(offset + read);
         if (read == 0) break;
     }
 
-    out_json = std::move(body);
-    return true;
-}
-
-WikiSyncResult StratagemDatabase::SyncFromHelldiversWiki() {
-    WikiSyncResult res{};
-    std::string body;
-    std::string err;
-    if (!FetchWikiCargoJson(body, err, nullptr)) {
-        res.error = std::move(err);
-        return res;
-    }
     return MergeWikiCargoJson(body);
 }
 

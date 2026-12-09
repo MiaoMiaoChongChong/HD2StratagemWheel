@@ -236,6 +236,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     const int scan_y0 = std::clamp(static_cast<int>(eff_screen_h * 0.045f), 0, wh - 1);
     const int scan_y1 = std::clamp(static_cast<int>(eff_screen_h * 0.650f), scan_y0 + 1, wh);
 
+    std::vector<uint8_t> lum(static_cast<size_t>(ww) * static_cast<size_t>(wh), 0);
     std::vector<uint8_t> mask(static_cast<size_t>(ww) * static_cast<size_t>(wh), 0);
 
     for (int y = scan_y0; y < scan_y1; ++y) {
@@ -253,6 +254,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             const int chroma = cmax - cmin;
 
             const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(ww) + static_cast<size_t>(x);
+            lum[idx] = static_cast<uint8_t>(yv);
 
             // Arrows in HD2 are high-luminance cream/white even under colored planetary fog or HDR tonemapping.
             if (yv >= 158 && cmin >= 105 && chroma <= 105) {
@@ -292,8 +294,11 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 if (cy < by0) by0 = cy;
                 if (cy > by1) by1 = cy;
 
-                // Always mark the entire bright connected component visited (total work across whole ROI is O(W*H))
-                // so giant sky/explosion patches don't get sliced into false-positive arrow fragments.
+                if (area > max_arrow_px * max_arrow_px * 3) {
+                    // Flood out huge background highlights without wasting extra time.
+                    continue;
+                }
+
                 const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
                 for (const auto& d : dirs) {
                     const int nx = cx + d[0];
@@ -306,8 +311,6 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                     }
                 }
             }
-
-            if (area > max_arrow_px * max_arrow_px) continue;
 
             const int bw = bx1 - bx0 + 1;
             const int bh = by1 - by0 + 1;

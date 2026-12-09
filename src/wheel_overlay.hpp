@@ -8,7 +8,6 @@
 #include <wrl/client.h>
 
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace hd2 {
@@ -40,20 +39,9 @@ public:
     void Hide();
 
 private:
-    struct CachedIconBitmap {
-        int width = 0;
-        int height = 0;
-        uint64_t hash = 0;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
-    };
-
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     bool EnsureBackbuffer(int width, int height);
     void ReleaseBackbuffer();
-    bool CreateRenderTargetResources();
-    void DiscardRenderTargetResources();
-    ID2D1Bitmap* GetOrUploadIconBitmap(const std::string& key, const BgraImage& img);
-    HRESULT DrawFrame(const WheelRenderState& state);
     D2D1_COLOR_F CategoryAccent(StratagemColor c, float alpha) const;
 
     HINSTANCE hinst_ = nullptr;
@@ -78,21 +66,6 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_center_code_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_sector_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_;
-
-    // Cached per-RT brushes (mutated via SetColor; zero per-frame allocations)
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_disc_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_center_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_line_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_gold_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_text_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_sub_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_pill_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_hi_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_hi_edge_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_cat_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_fill_;
-
-    std::unordered_map<std::string, CachedIconBitmap> icon_bitmaps_;
 };
 
 }  // namespace hd2

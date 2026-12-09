@@ -1,6 +1,5 @@
 #include "settings_window.hpp"
 
-#include "debug_log.hpp"
 #include "tray_icon.hpp"
 #include "types.hpp"
 
@@ -8,7 +7,6 @@
 #include <shlobj.h>
 
 #include <atomic>
-#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -18,11 +16,40 @@ namespace {
 
 constexpr wchar_t kSettingsWndClass[] = L"HD2StratagemWheelSettingsHostWnd";
 
-std::string HrHex(HRESULT hr) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned int>(hr));
-    return std::string(buf);
-}
+// Lightweight standard-C++ COM callback wrapper (zero ATL/WIL dependencies).
+template <typename Interface, typename Fn>
+class ComCallback final : public Interface {
+public:
+    explicit ComCallback(Fn fn) : fn_(std::move(fn)) {}
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(ref_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(ref_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(Interface)) {
+            *ppv = static_cast<Interface*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    template <typename... Args>
+    HRESULT InvokeImpl(Args&&... args) {
+        return fn_(std::forward<Args>(args)...);
+    }
+
+private:
+    std::atomic<long> ref_{1};
+    Fn fn_;
+};
 
 template <typename Fn>
 class EnvCompletedHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
@@ -101,17 +128,12 @@ private:
 
 std::filesystem::path GetWebViewUserDataDir() {
     PWSTR local_app = nullptr;
-    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app);
-    if (SUCCEEDED(hr) && local_app) {
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app)) && local_app) {
         std::filesystem::path p = std::filesystem::path(local_app) / L"HD2StratagemWheel" / L"WebView2";
         CoTaskMemFree(local_app);
         return p;
     }
-    if (local_app) CoTaskMemFree(local_app);
-    std::error_code ec;
-    auto tmp = std::filesystem::temp_directory_path(ec);
-    if (!ec && !tmp.empty()) return tmp / L"HD2StratagemWheel_WV2";
-    return std::filesystem::path(L"WebView2Data");
+    return std::filesystem::temp_directory_path() / L"HD2StratagemWheel_WV2";
 }
 
 }  // namespace
@@ -128,10 +150,6 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    if (msg == WM_NCDESTROY) {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
 
     if (self) {
         switch (msg) {
@@ -142,17 +160,11 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 // Hide to system tray instead of exiting the wheel background service.
                 self->HideToTray();
                 return 0;
-            case WM_TIMER:
             case TrayIcon::kWmTrayCallback:
             case WM_COMMAND:
             case (WM_APP + 60):
-            case (WM_APP + 61):
-            case (WM_APP + 62):
-            case (WM_APP + 63):
-                if (self->on_window_msg_ && self->on_window_msg_(msg, wp, lp)) {
-                    return 0;
-                }
-                break;
+                if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
+                return 0;
             default:
                 break;
         }
@@ -164,17 +176,13 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
                                 HICON icon,
                                 const std::filesystem::path& html_path,
                                 MessageHandler on_web_message,
-                                WindowForwarder on_window_msg,
+                                TrayForwarder on_tray_or_cmd,
                                 std::string& err_out) {
-    Shutdown();
-
     hinst_ = hinst;
     html_path_ = html_path;
     on_web_message_ = std::move(on_web_message);
-    on_window_msg_ = std::move(on_window_msg);
-    alive_ = std::make_shared<std::atomic<bool>>(true);
+    on_tray_or_cmd_ = std::move(on_tray_or_cmd);
 
-    HBRUSH bg_brush = CreateSolidBrush(RGB(13, 16, 22));
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &SettingsWindow::WndProc;
@@ -182,16 +190,11 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
     wc.hIcon = icon;
     wc.hIconSm = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = bg_brush;
+    wc.hbrBackground = CreateSolidBrush(RGB(13, 16, 22));
     wc.lpszClassName = kSettingsWndClass;
-    if (!RegisterClassExW(&wc)) {
-        const DWORD gle = GetLastError();
-        if (bg_brush) DeleteObject(bg_brush);
-        if (gle != ERROR_CLASS_ALREADY_EXISTS) {
-            err_out = "RegisterClassExW for settings window failed, gle=" + std::to_string(gle);
-            Shutdown();
-            return false;
-        }
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        err_out = "RegisterClassExW for settings window failed";
+        return false;
     }
     class_registered_ = true;
 
@@ -205,7 +208,6 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
                             nullptr, nullptr, hinst_, this);
     if (!hwnd_) {
         err_out = "CreateWindowExW for settings window failed";
-        Shutdown();
         return false;
     }
 
@@ -222,33 +224,16 @@ void SettingsWindow::InitWebView2() {
     std::error_code ec;
     std::filesystem::create_directories(user_data, ec);
 
-    auto alive = alive_;
-    auto* env_handler = new EnvCompletedHandler([this, alive](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
-        if (!alive || !alive->load(std::memory_order_acquire)) return S_OK;
-        if (FAILED(hr) || !env || !hwnd_) {
-            HD2_DLOG("WV2", "CreateCoreWebView2Environment failed: " + HrHex(hr));
-            return hr;
-        }
+    auto* env_handler = new EnvCompletedHandler([this](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+        if (FAILED(hr) || !env || !hwnd_) return hr;
         env_ = env;
 
         auto* ctrl_handler = new ControllerCompletedHandler(
-            [this, alive](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
-                if (!alive || !alive->load(std::memory_order_acquire)) {
-                    if (ctrl) ctrl->Close();
-                    return S_OK;
-                }
-                if (FAILED(chr) || !ctrl || !hwnd_) {
-                    if (ctrl) ctrl->Close();
-                    HD2_DLOG("WV2", "CreateCoreWebView2Controller failed: " + HrHex(chr));
-                    return chr;
-                }
+            [this](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
+                if (FAILED(chr) || !ctrl || !hwnd_) return chr;
                 controller_ = ctrl;
                 controller_->get_CoreWebView2(&webview_);
-                if (!webview_) {
-                    controller_->Close();
-                    controller_.Reset();
-                    return E_FAIL;
-                }
+                if (!webview_) return E_FAIL;
 
                 Microsoft::WRL::ComPtr<ICoreWebView2Settings> settings;
                 if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
@@ -265,8 +250,7 @@ void SettingsWindow::InitWebView2() {
                 }
 
                 auto* msg_handler = new WebMsgHandler(
-                    [this, alive](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-                        if (!alive || !alive->load(std::memory_order_acquire)) return S_OK;
+                    [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                         LPWSTR raw_json = nullptr;
                         if (SUCCEEDED(args->get_WebMessageAsJson(&raw_json)) && raw_json) {
                             std::string utf8 = WideToUtf8(raw_json);
@@ -281,23 +265,21 @@ void SettingsWindow::InitWebView2() {
                 webview_ready_ = true;
                 ResizeWebView();
                 LoadHtmlIntoWebView();
-                HD2_DLOG("WV2", "WebView2 controller initialized and HTML loaded");
+
+                if (!pending_json_.empty()) {
+                    PostJsonToUi(pending_json_);
+                    pending_json_.clear();
+                }
                 return S_OK;
             });
 
-        const HRESULT chr = env_->CreateCoreWebView2Controller(hwnd_, ctrl_handler);
+        env_->CreateCoreWebView2Controller(hwnd_, ctrl_handler);
         ctrl_handler->Release();
-        if (FAILED(chr)) {
-            HD2_DLOG("WV2", "CreateCoreWebView2Controller call failed: " + HrHex(chr));
-        }
         return S_OK;
     });
 
-    const HRESULT ehr = CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, env_handler);
+    CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, env_handler);
     env_handler->Release();
-    if (FAILED(ehr)) {
-        HD2_DLOG("WV2", "CreateCoreWebView2EnvironmentWithOptions call failed: " + HrHex(ehr));
-    }
 }
 
 void SettingsWindow::LoadHtmlIntoWebView() {
@@ -340,23 +322,9 @@ bool SettingsWindow::IsVisible() const {
     return hwnd_ && IsWindowVisible(hwnd_);
 }
 
-void SettingsWindow::MarkUiReady() {
-    ui_script_ready_ = true;
-    if (!webview_ready_ || !webview_ || pending_json_queue_.empty()) return;
-    auto queued = std::move(pending_json_queue_);
-    pending_json_queue_.clear();
-    for (const auto& payload : queued) {
-        const std::wstring w = Utf8ToWide(payload);
-        webview_->PostWebMessageAsJson(w.c_str());
-    }
-}
-
 void SettingsWindow::PostJsonToUi(const std::string& json_utf8) {
-    if (!webview_ready_ || !ui_script_ready_ || !webview_) {
-        if (pending_json_queue_.size() >= 16) {
-            pending_json_queue_.erase(pending_json_queue_.begin());
-        }
-        pending_json_queue_.push_back(json_utf8);
+    if (!webview_ready_ || !webview_) {
+        pending_json_ = json_utf8;
         return;
     }
     const std::wstring w = Utf8ToWide(json_utf8);
@@ -364,11 +332,6 @@ void SettingsWindow::PostJsonToUi(const std::string& json_utf8) {
 }
 
 void SettingsWindow::Shutdown() {
-    if (alive_) {
-        alive_->store(false, std::memory_order_release);
-    }
-    ui_script_ready_ = false;
-    pending_json_queue_.clear();
     if (webview_ && web_msg_token_.value != 0) {
         webview_->remove_WebMessageReceived(web_msg_token_);
         web_msg_token_.value = 0;
