@@ -1,0 +1,157 @@
+#include "tray_icon.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace hd2 {
+
+TrayIcon::~TrayIcon() {
+    Destroy();
+}
+
+HICON TrayIcon::CreateTacticalIcon() {
+    constexpr int kSz = 32;
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = kSz;
+    bi.bV5Height = -kSz;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP color_bmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (!color_bmp || !bits) return LoadIconW(nullptr, IDI_APPLICATION);
+
+    uint32_t* px = static_cast<uint32_t*>(bits);
+    const float c = (kSz - 1) * 0.5f;
+    for (int y = 0; y < kSz; ++y) {
+        for (int x = 0; x < kSz; ++x) {
+            const float dx = x - c;
+            const float dy = y - c;
+            const float r = std::hypot(dx, dy);
+            uint32_t argb = 0x00000000u;
+            if (r <= 14.5f) {
+                if (r >= 11.5f) {
+                    argb = 0xFFFACC15u;  // Tactical gold ring
+                } else {
+                    argb = 0xFF121620u;  // Charcoal core
+                }
+                // Draw a crisp upward stratagem arrow in the center
+                const bool head = (y >= 7 && y <= 16 && std::fabs(dx) <= (y - 7) * 0.72f);
+                const bool stem = (y > 16 && y <= 23 && std::fabs(dx) <= 2.6f);
+                if (head || stem) {
+                    argb = 0xFFFACC15u;
+                }
+            }
+            px[y * kSz + x] = argb;
+        }
+    }
+
+    HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = color_bmp;
+    ii.hbmMask = mask_bmp;
+    HICON icon = CreateIconIndirect(&ii);
+
+    DeleteObject(color_bmp);
+    DeleteObject(mask_bmp);
+    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb) {
+    owner_hwnd_ = owner_hwnd;
+    cb_ = std::move(cb);
+    icon_ = CreateTacticalIcon();
+
+    nid_ = {};
+    nid_.cbSize = sizeof(NOTIFYICONDATAW);
+    nid_.hWnd = owner_hwnd_;
+    nid_.uID = 1;
+    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid_.uCallbackMessage = kWmTrayCallback;
+    nid_.hIcon = icon_;
+    wcsncpy_s(nid_.szTip, L"HD2 战备轮盘助手 (右键菜单 / 双击设置)", _TRUNCATE);
+
+    added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+    return added_;
+}
+
+void TrayIcon::Destroy() {
+    if (added_) {
+        Shell_NotifyIconW(NIM_DELETE, &nid_);
+        added_ = false;
+    }
+    if (icon_) {
+        DestroyIcon(icon_);
+        icon_ = nullptr;
+    }
+}
+
+void TrayIcon::UpdateTooltip(const std::wstring& tip) {
+    if (!added_) return;
+    nid_.uFlags = NIF_TIP;
+    wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
+void TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& body) {
+    if (!added_) return;
+    nid_.uFlags = NIF_INFO;
+    nid_.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(nid_.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid_.szInfo, body.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
+void TrayIcon::HandleTrayMessage(LPARAM lp, bool is_dynamic_hud_mode) {
+    const UINT evt = LOWORD(lp);
+    if (evt == WM_LBUTTONDBLCLK || evt == WM_LBUTTONUP) {
+        if (cb_.on_open_settings) cb_.on_open_settings();
+    } else if (evt == WM_RBUTTONUP) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"打开设置面板");
+        AppendMenuW(menu, MF_STRING, kCmdToggleMode,
+                    is_dynamic_hud_mode ? L"切换轮盘模式 -> 4自带+6自定义" : L"切换轮盘模式 -> 战局实时全识别");
+        AppendMenuW(menu, MF_STRING, kCmdSyncWiki, L"从 helldivers.wiki.gg 同步战备库");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出程序");
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(owner_hwnd_);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, owner_hwnd_, nullptr);
+        PostMessageW(owner_hwnd_, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+}
+
+bool TrayIcon::HandleCommand(UINT cmd_id) {
+    switch (cmd_id) {
+        case kCmdOpenSettings:
+            if (cb_.on_open_settings) cb_.on_open_settings();
+            return true;
+        case kCmdToggleMode:
+            if (cb_.on_toggle_mode) cb_.on_toggle_mode();
+            return true;
+        case kCmdSyncWiki:
+            if (cb_.on_sync_wiki) cb_.on_sync_wiki();
+            return true;
+        case kCmdQuit:
+            if (cb_.on_quit) cb_.on_quit();
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace hd2

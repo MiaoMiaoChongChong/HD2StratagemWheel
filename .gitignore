@@ -1,0 +1,26 @@
+# Build outputs & release archives
+build/
+release/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.zip
+
+# Local runtime state & personal captures
+config.json
+data/icon_cache/
+*.log
+*.tmp
+
+# Local diagnostic probe & gameplay screenshots
+probe/
+
+# Auto-fetched pinned third-party dependencies (fetched automatically by build.ps1)
+third_party/
+
+# IDE / OS junk
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

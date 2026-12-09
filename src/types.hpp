@@ -1,0 +1,382 @@
+#pragma once
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace hd2 {
+
+inline constexpr double kPi = 3.14159265358979323846;
+
+enum class Direction : uint8_t {
+    Up = 0,
+    Down = 1,
+    Left = 2,
+    Right = 3,
+};
+
+enum class StratagemColor : uint8_t {
+    Yellow = 0,  // Mission / General
+    Red = 1,     // Offensive
+    Blue = 2,    // Supply / Support
+    Green = 3,   // Defensive
+    Unknown = 4,
+};
+
+enum class WheelSourceMode : uint8_t {
+    DynamicHud = 0,     // Default: read all currently available stratagems from Ctrl HUD top-to-bottom
+    Loadout4Plus6 = 1,  // 4 carried loadout slots + 6 custom slots
+};
+
+enum class OpenKeyBehavior : uint8_t {
+    Hold = 0,    // Hold open key to show wheel, release to close/trigger
+    Toggle = 1,  // Tap once to open, tap again to close/trigger
+};
+
+enum class TriggerMode : uint8_t {
+    ReleaseOpenKey = 0,  // Slide + release open key (or 2nd tap in Toggle mode)
+    MouseLeft = 1,       // Slide + click LMB (swallowed)
+    MouseRight = 2,      // Slide + click RMB (swallowed)
+    MouseMiddle = 3,     // Slide + click MMB (swallowed)
+    MouseX1 = 4,         // Slide + click XButton1 (swallowed)
+    MouseX2 = 5,         // Slide + click XButton2 (swallowed)
+    CustomKey = 6,       // Slide + press custom keyboard VK
+};
+
+enum class DirectionKeyPreset : uint8_t {
+    Arrows = 0,  // Up / Down / Left / Right
+    Wasd = 1,    // W / S / A / D
+    Custom = 2,  // User-defined 4 VKs
+};
+
+struct BgraImage {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> bgra;  // Tightly packed width * height * 4
+
+    bool Empty() const {
+        return width <= 0 || height <= 0 ||
+               bgra.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    }
+};
+
+struct StratagemEntry {
+    std::string id;
+    std::string name_en;
+    std::string name_zh;
+    std::vector<Direction> code;
+    StratagemColor color = StratagemColor::Yellow;
+    std::string category;
+    std::string cooldown;
+    std::string wiki_image;
+    std::string source = "wiki";  // "wiki", "custom", "hud_discovered"
+
+    std::string DisplayName() const {
+        return !name_zh.empty() ? name_zh : name_en;
+    }
+};
+
+struct CustomSlotConfig {
+    std::string stratagem_id;
+    UINT hotkey_vk = 0;       // 0 = unbound
+    bool hotkey_enabled = false;
+};
+
+struct RectI {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    bool Valid() const { return w > 0 && h > 0; }
+};
+
+struct AppConfig {
+    WheelSourceMode wheel_source_mode = WheelSourceMode::DynamicHud;
+
+    UINT open_key_vk = VK_LCONTROL;
+    OpenKeyBehavior open_key_behavior = OpenKeyBehavior::Hold;
+    TriggerMode trigger_mode = TriggerMode::ReleaseOpenKey;
+    UINT trigger_custom_vk = VK_SPACE;
+
+    DirectionKeyPreset direction_preset = DirectionKeyPreset::Arrows;
+    UINT dir_up_vk = VK_UP;
+    UINT dir_down_vk = VK_DOWN;
+    UINT dir_left_vk = VK_LEFT;
+    UINT dir_right_vk = VK_RIGHT;
+
+    int key_hold_ms = 30;
+    int key_gap_ms = 30;
+    int post_open_delay_ms = 35;
+    int hud_settle_delay_ms = 160;
+
+    bool only_in_game = true;
+    bool hud_always_visible_poll = false;
+    bool auto_sync_wiki_on_start = true;
+
+    float wheel_deadzone_px = 30.0f;
+    float wheel_max_radius_px = 128.0f;
+    float wheel_scale = 1.0f;
+    float wheel_opacity = 0.88f;
+
+    std::array<std::string, 4> loadout_slots{};
+    std::array<CustomSlotConfig, 6> custom_slots{};
+    UINT loadout_scan_hotkey_vk = VK_F8;
+    RectI loadout_anchor_rect{};
+};
+
+struct WheelItem {
+    std::string stratagem_id;
+    std::string display_name;
+    std::string name_en;
+    std::vector<Direction> code;
+    StratagemColor color = StratagemColor::Yellow;
+    BgraImage icon;         // Optional live cropped icon from HUD (or cached icon)
+    bool db_verified = false;
+    bool fuzzy_repaired = false;
+    bool unknown_new = false;
+    float min_arrow_score = 0.0f;
+};
+
+struct WheelMathResult {
+    float vec_x = 0.0f;
+    float vec_y = 0.0f;
+    float radius = 0.0f;
+    float angle_rad = 0.0f;
+    int sector = -1;
+};
+
+class RadialWheelTracker {
+public:
+    void Configure(int sector_count, float deadzone_px, float max_radius_px) {
+        sector_count_ = std::max(0, sector_count);
+        deadzone_px_ = std::clamp(deadzone_px, 8.0f, 120.0f);
+        max_radius_px_ = std::clamp(max_radius_px, deadzone_px_ + 20.0f, 300.0f);
+        Clamp();
+    }
+
+    void Reset() {
+        vx_ = 0.0f;
+        vy_ = 0.0f;
+    }
+
+    WheelMathResult AddDelta(float dx, float dy) {
+        if (std::isfinite(dx) && std::isfinite(dy)) {
+            vx_ += dx;
+            vy_ += dy;
+            Clamp();
+        }
+        return Evaluate();
+    }
+
+    WheelMathResult Evaluate() const {
+        WheelMathResult r{};
+        r.vec_x = vx_;
+        r.vec_y = vy_;
+        r.radius = std::hypot(vx_, vy_);
+
+        if (sector_count_ <= 0 || r.radius < deadzone_px_) {
+            r.sector = -1;
+            return r;
+        }
+        if (sector_count_ == 1) {
+            r.sector = 0;
+            return r;
+        }
+
+        double angle = std::atan2(static_cast<double>(vx_), static_cast<double>(-vy_));
+        if (angle < 0.0) angle += 2.0 * kPi;
+        r.angle_rad = static_cast<float>(angle);
+
+        const double span = (2.0 * kPi) / static_cast<double>(sector_count_);
+        double shifted = angle + span * 0.5;
+        if (shifted >= 2.0 * kPi) shifted -= 2.0 * kPi;
+        int idx = static_cast<int>(std::floor(shifted / span));
+        r.sector = std::clamp(idx, 0, sector_count_ - 1);
+        return r;
+    }
+
+    float MaxRadius() const { return max_radius_px_; }
+
+private:
+    void Clamp() {
+        const float r = std::hypot(vx_, vy_);
+        if (r > max_radius_px_ && r > 0.0f) {
+            const float s = max_radius_px_ / r;
+            vx_ *= s;
+            vy_ *= s;
+        }
+    }
+
+    int sector_count_ = 0;
+    float deadzone_px_ = 30.0f;
+    float max_radius_px_ = 128.0f;
+    float vx_ = 0.0f;
+    float vy_ = 0.0f;
+};
+
+struct HardwareScanKey {
+    uint16_t scan_code = 0;
+    bool extended = false;
+};
+
+inline HardwareScanKey VkToHardwareScanKey(UINT vk) {
+    // Explicit handling for keys whose extended bit can be ambiguous under MapVirtualKeyW.
+    switch (vk) {
+        case VK_UP:       return {0x48, true};
+        case VK_DOWN:     return {0x50, true};
+        case VK_LEFT:     return {0x4B, true};
+        case VK_RIGHT:    return {0x4D, true};
+        case VK_INSERT:   return {0x52, true};
+        case VK_DELETE:   return {0x53, true};
+        case VK_HOME:     return {0x47, true};
+        case VK_END:      return {0x4F, true};
+        case VK_PRIOR:    return {0x49, true};
+        case VK_NEXT:     return {0x51, true};
+        case VK_LCONTROL: return {0x1D, false};
+        case VK_RCONTROL: return {0x1D, true};
+        case VK_LMENU:    return {0x38, false};
+        case VK_RMENU:    return {0x38, true};
+        case VK_LSHIFT:   return {0x2A, false};
+        case VK_RSHIFT:   return {0x36, false};
+        default: break;
+    }
+    const UINT mapped = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    HardwareScanKey out{};
+    out.scan_code = static_cast<uint16_t>(mapped & 0xFFu);
+    out.extended = ((mapped & 0xFF00u) == 0xE000u || (mapped & 0xFF00u) == 0xE100u);
+    return out;
+}
+
+inline std::string CodeToString(const std::vector<Direction>& code) {
+    std::string s;
+    s.reserve(code.size());
+    for (Direction d : code) {
+        switch (d) {
+            case Direction::Up:    s.push_back('U'); break;
+            case Direction::Down:  s.push_back('D'); break;
+            case Direction::Left:  s.push_back('L'); break;
+            case Direction::Right: s.push_back('R'); break;
+        }
+    }
+    return s;
+}
+
+inline std::vector<Direction> StringToCode(std::string_view s) {
+    std::vector<Direction> out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case 'U': case 'u': out.push_back(Direction::Up); break;
+            case 'D': case 'd': out.push_back(Direction::Down); break;
+            case 'L': case 'l': out.push_back(Direction::Left); break;
+            case 'R': case 'r': out.push_back(Direction::Right); break;
+            default: break;
+        }
+    }
+    return out;
+}
+
+inline std::string CodeToArrowsUtf8(const std::vector<Direction>& code) {
+    std::string out;
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (i > 0) out.push_back(' ');
+        switch (code[i]) {
+            case Direction::Up:    out += "↑"; break;
+            case Direction::Down:  out += "↓"; break;
+            case Direction::Left:  out += "←"; break;
+            case Direction::Right: out += "→"; break;
+        }
+    }
+    return out;
+}
+
+inline const char* ColorToString(StratagemColor c) {
+    switch (c) {
+        case StratagemColor::Red:    return "red";
+        case StratagemColor::Blue:   return "blue";
+        case StratagemColor::Green:  return "green";
+        case StratagemColor::Yellow: return "yellow";
+        default:                     return "unknown";
+    }
+}
+
+inline StratagemColor StringToColor(std::string_view s) {
+    if (s == "red" || s == "offensive" || s == "offense") return StratagemColor::Red;
+    if (s == "blue" || s == "supply") return StratagemColor::Blue;
+    if (s == "green" || s == "defensive" || s == "defense") return StratagemColor::Green;
+    if (s == "yellow" || s == "mission") return StratagemColor::Yellow;
+    return StratagemColor::Unknown;
+}
+
+inline std::wstring Utf8ToWide(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+inline std::string WideToUtf8(std::wstring_view w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+// IEEE-754 binary16 (FP16) -> float conversion for HDR scRGB capture LUT initialization.
+inline float HalfToFloat(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline uint8_t ScRgbLinearToSrgb8(float linear_val, float sdr_white_nits = 240.0f) {
+    if (!std::isfinite(linear_val) || linear_val <= 0.0f) return 0;
+    const float white_scale = std::max(80.0f, sdr_white_nits) / 80.0f;
+    float v = linear_val / white_scale;
+    if (v > 0.85f) {
+        const float excess = v - 0.85f;
+        v = 0.85f + (0.15f * excess) / (0.15f + excess);
+    }
+    v = std::clamp(v, 0.0f, 1.0f);
+    const float srgb = (v <= 0.0031308f)
+                           ? (12.92f * v)
+                           : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::lround(std::clamp(srgb, 0.0f, 1.0f) * 255.0f));
+}
+
+}  // namespace hd2

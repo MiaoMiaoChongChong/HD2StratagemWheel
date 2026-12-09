@@ -1,0 +1,908 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HD2 战备轮盘助手</title>
+<style>
+  :root {
+    --bg: #0d1016;
+    --panel: #141923;
+    --panel-2: #1a2130;
+    --border: #273145;
+    --gold: #facc15;
+    --gold-dim: rgba(250, 204, 21, 0.14);
+    --text: #eef2f7;
+    --muted: #8b97ab;
+    --red: #f25747;
+    --blue: #47b8f5;
+    --green: #52d975;
+    --yellow: #facc15;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 13.5px;
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+  }
+  aside {
+    width: 210px;
+    background: #0a0d12;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 18px 12px;
+    gap: 6px;
+  }
+  .brand {
+    padding: 4px 10px 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    color: var(--gold);
+    letter-spacing: 0.6px;
+  }
+  .brand p {
+    margin: 4px 0 0;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .nav-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    text-align: left;
+    padding: 10px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13.5px;
+    transition: all 0.12s;
+  }
+  .nav-btn:hover { background: var(--panel); color: var(--text); }
+  .nav-btn.active {
+    background: var(--gold-dim);
+    border-color: rgba(250, 204, 21, 0.45);
+    color: var(--gold);
+    font-weight: 600;
+  }
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pill-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--panel);
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #64748b;
+  }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 22px 26px 36px;
+  }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  h2 {
+    margin: 0 0 14px;
+    font-size: 18px;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+  }
+  .card h3 {
+    margin: 0 0 12px;
+    font-size: 14px;
+    color: var(--gold);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .mode-card {
+    background: var(--panel-2);
+    border: 1.5px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    cursor: pointer;
+    transition: all 0.14s;
+  }
+  .mode-card:hover { border-color: rgba(250, 204, 21, 0.5); }
+  .mode-card.selected {
+    border-color: var(--gold);
+    background: rgba(250, 204, 21, 0.08);
+  }
+  .mode-card .title { font-weight: 700; font-size: 14px; margin-bottom: 6px; color: var(--text); }
+  .mode-card.selected .title { color: var(--gold); }
+  .mode-card .desc { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 0;
+    border-bottom: 1px solid rgba(39, 49, 69, 0.55);
+    gap: 12px;
+  }
+  .row:last-child { border-bottom: none; }
+  .row-label { flex: 1; }
+  .row-label .name { font-weight: 600; color: var(--text); }
+  .row-label .sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  select, input[type="text"], input[type="number"] {
+    background: #0d121b;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    outline: none;
+  }
+  select:focus, input:focus { border-color: var(--gold); }
+  input[type="range"] { width: 150px; accent-color: var(--gold); }
+  input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--gold); cursor: pointer; }
+  .btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 7px 14px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13px;
+    transition: all 0.12s;
+  }
+  .btn:hover { border-color: var(--gold); color: var(--gold); }
+  .btn.primary {
+    background: var(--gold);
+    color: #0b0e14;
+    border-color: var(--gold);
+    font-weight: 700;
+  }
+  .btn.primary:hover { filter: brightness(1.06); color: #0b0e14; }
+  .btn.danger { border-color: rgba(242, 87, 71, 0.5); color: var(--red); }
+  .btn.danger:hover { background: rgba(242, 87, 71, 0.12); }
+  .key-btn {
+    min-width: 118px;
+    text-align: center;
+    font-family: Consolas, monospace;
+    background: #0c1018;
+    border: 1px solid var(--border);
+    color: var(--gold);
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .key-btn.recording {
+    border-color: var(--red);
+    color: var(--red);
+    background: rgba(242, 87, 71, 0.12);
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .c-red { background: rgba(242, 87, 71, 0.18); color: var(--red); }
+  .c-blue { background: rgba(71, 184, 245, 0.18); color: var(--blue); }
+  .c-green { background: rgba(82, 217, 117, 0.18); color: var(--green); }
+  .c-yellow { background: rgba(250, 204, 21, 0.18); color: var(--yellow); }
+  .arrows { font-family: "Segoe UI Symbol", Consolas, sans-serif; color: var(--gold); letter-spacing: 2px; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(39, 49, 69, 0.6); }
+  th { color: var(--muted); font-weight: 600; background: #10151f; position: sticky; top: 0; }
+  .table-wrap { max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .log-box {
+    background: #090c11;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    color: #b8c4d6;
+    max-height: 170px;
+    overflow-y: auto;
+    line-height: 1.55;
+    user-select: text;
+  }
+  .slot-row {
+    display: grid;
+    grid-template-columns: 72px 1fr 126px 60px;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(39, 49, 69, 0.5);
+  }
+  .toast {
+    position: fixed;
+    right: 22px;
+    bottom: 20px;
+    background: #1b2434;
+    border: 1px solid var(--gold);
+    color: var(--gold);
+    padding: 9px 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+  .hud-chip-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 8px;
+  }
+  .hud-chip {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+</style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <h1>HD2 战备轮盘</h1>
+      <p>实时 HUD 双向校验 · 免维护库</p>
+    </div>
+    <button class="nav-btn active" onclick="switchTab('overview', this)">总览与实时状态</button>
+    <button class="nav-btn" onclick="switchTab('wheel', this)">轮盘与按键习惯</button>
+    <button class="nav-btn" onclick="switchTab('slots', this)">4+6 槽位与热键</button>
+    <button class="nav-btn" onclick="switchTab('library', this)">战备库与 Wiki 同步</button>
+    <div class="sidebar-footer">
+      <div class="pill-status"><span id="gameDot" class="dot"></span><span id="gameStatusText">等待游戏前台</span></div>
+      <div class="pill-status"><span style="color:var(--gold)">库</span><span id="dbCountText">0 条战备</span></div>
+      <button class="btn" onclick="postNative({type:'preview_wheel'})">预览轮盘效果</button>
+      <button class="btn danger" onclick="postNative({type:'quit'})">退出程序</button>
+    </div>
+  </aside>
+
+  <main>
+    <!-- TAB 1: OVERVIEW -->
+    <section id="tab-overview" class="tab active">
+      <h2>总览与实时识别状态</h2>
+      <div class="card">
+        <h3>
+          <span>最近一次战局 HUD 实时识别结果</span>
+          <span id="hudTimingText" style="color:var(--muted);font-weight:400;font-size:12px;">尚未在战局触发识别</span>
+        </h3>
+        <div id="hudItemsBox" class="hud-chip-grid">
+          <div style="color:var(--muted)">进入游戏按呼出键（默认左 Ctrl）后，此处将显示从左上角 HUD 实时识别出的全部可用战备与双向校验状态。</div>
+        </div>
+      </div>
+
+      <div id="unknownCard" class="card" style="display:none; border-color: var(--gold);">
+        <h3><span>发现战备库未收录的新战备（Day 0 实时兜底已生效）</span></h3>
+        <div id="unknownList"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>快速切换轮盘模式</span>
+          <span style="color:var(--muted);font-size:12px;font-weight:400;">关闭窗口会最小化到右下角系统托盘，游戏内继续生效</span>
+        </h3>
+        <div class="grid-2">
+          <div id="ovModeHud" class="mode-card" onclick="setWheelMode('dynamic_hud')">
+            <div class="title">战局按 Ctrl 实时全识别（默认）</div>
+            <div class="desc">自动读取当前战备栏所有可用战备（含活动免费战备、地狱火/SEAF 等任务战备），从上到下依次填进轮盘，冷却/不可用自动过滤，并自动与战备库双向校验纠偏。</div>
+          </div>
+          <div id="ovMode46" class="mode-card" onclick="setWheelMode('loadout_4_plus_6')">
+            <div class="title">备战 4 自己携带 + 6 自定义孔位</div>
+            <div class="desc">固定将 4 个携带战备 + 6 个自定义孔位填进轮盘，可在空投舱选装界面按扫描热键识别 4 槽或从战局一键同步；6 个自定义槽同时支持独立快捷键一键直搓。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>运行日志</span></h3>
+        <div id="logBox" class="log-box">正在连接原生引擎...</div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WHEEL & KEYS -->
+    <section id="tab-wheel" class="tab">
+      <h2>
+        <span>轮盘与操作习惯设置</span>
+        <button class="btn primary" onclick="saveConfig()">保存并立即生效</button>
+      </h2>
+
+      <div class="card">
+        <h3><span>呼出键与触发时机（完全适配不同玩家习惯）</span></h3>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">战备栏呼出键（与游戏内设置保持一致）</div>
+            <div class="sub">点击右侧按钮后按下键盘任意键录制，默认 Left Ctrl</div>
+          </div>
+          <button id="btnOpenKey" class="key-btn" onclick="startRecordKey('open_key_vk', this)">LCtrl</button>
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">呼出键操作模式</div>
+            <div class="sub">与游戏内「按住 / 切换」战备栏设置对应</div>
+          </div>
+          <select id="selOpenBehavior" onchange="markDirty()">
+            <option value="hold">长按呼出（松开关闭）</option>
+            <option value="toggle">点按切换（按一次开，再按一次关）</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">轮盘确认呼叫时机</div>
+            <div class="sub">选择鼠标点按确认时，会自动拦截该次鼠标点击防止游戏内误开枪/误开镜</div>
+          </div>
+          <select id="selTriggerMode" onchange="onTriggerModeChange(); markDirty()">
+            <option value="0">滑向目标 + 松开呼出键（点按模式下为再次点按）</option>
+            <option value="1">滑向目标 + 点击鼠标左键（防误开枪）</option>
+            <option value="2">滑向目标 + 点击鼠标右键（防误开镜）</option>
+            <option value="3">滑向目标 + 点击鼠标中键</option>
+            <option value="4">滑向目标 + 点击鼠标侧键 X1</option>
+            <option value="5">滑向目标 + 点击鼠标侧键 X2</option>
+            <option value="6">滑向目标 + 按下自定义确认键</option>
+          </select>
+        </div>
+        <div id="rowCustomTriggerKey" class="row" style="display:none;">
+          <div class="row-label">
+            <div class="name">自定义确认按键</div>
+            <div class="sub">滑向轮盘扇区后按下该键立即呼叫</div>
+          </div>
+          <button id="btnCustomTriggerKey" class="key-btn" onclick="startRecordKey('trigger_custom_vk', this)">Space</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>游戏内战备方向输入映射与发键时序</span></h3>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">方向键方案</div>
+            <div class="sub">推荐使用方向键 ↑↓←→，可实现边跑动（WASD）边呼出轮盘搓球完全不停步</div>
+          </div>
+          <select id="selDirPreset" onchange="onDirPresetChange(); markDirty()">
+            <option value="0">方向键 ↑ ↓ ← →（推荐，跑动不断流）</option>
+            <option value="1">WASD（与游戏默认一致）</option>
+            <option value="2">自定义 4 个方向键</option>
+          </select>
+        </div>
+        <div id="customDirGrid" class="grid-2" style="display:none; margin-top:10px;">
+          <div class="row"><div class="row-label"><div class="name">上 (Up)</div></div><button id="btnDirUp" class="key-btn" onclick="startRecordKey('dir_up_vk', this)">Up</button></div>
+          <div class="row"><div class="row-label"><div class="name">下 (Down)</div></div><button id="btnDirDown" class="key-btn" onclick="startRecordKey('dir_down_vk', this)">Down</button></div>
+          <div class="row"><div class="row-label"><div class="name">左 (Left)</div></div><button id="btnDirLeft" class="key-btn" onclick="startRecordKey('dir_left_vk', this)">Left</button></div>
+          <div class="row"><div class="row-label"><div class="name">右 (Right)</div></div><button id="btnDirRight" class="key-btn" onclick="startRecordKey('dir_right_vk', this)">Right</button></div>
+        </div>
+        <div class="row">
+          <div class="row-label"><div class="name">单键按压时长 / 键间间隔（ms）</div><div class="sub">默认 30ms / 30ms（已在 4K 实机验证 100% 稳定）</div></div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="inpHoldMs" type="number" min="12" max="150" style="width:74px" onchange="markDirty()" />
+            <span style="color:var(--muted)">/</span>
+            <input id="inpGapMs" type="number" min="12" max="150" style="width:74px" onchange="markDirty()" />
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-label"><div class="name">HUD 展开后等待抓帧延迟（ms）</div><div class="sub">按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 160ms</div></div>
+          <input id="inpHudDelay" type="number" min="50" max="500" style="width:86px" onchange="markDirty()" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>前台保护与轮盘手感</span></h3>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">仅在 helldivers2.exe 前台时生效（强烈建议保持开启）</div>
+            <div class="sub">按进程镜像名精确判断，切到桌面/浏览器按 Ctrl 绝对不弹轮盘</div>
+          </div>
+          <input id="chkOnlyInGame" type="checkbox" onchange="markDirty()" />
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">游戏 HUD 战备栏常显后台保鲜</div>
+            <div class="sub">若你在游戏设置里开了「战备列表：常显」，开启此项可后台静默刷新，按 Ctrl 零延迟出最新轮盘</div>
+          </div>
+          <input id="chkHudPoll" type="checkbox" onchange="markDirty()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><div class="name">中心死区半径：<span id="lblDeadzone">30</span> px</div><div class="sub">未滑出死区即松手则取消呼叫</div></div>
+          <input id="rngDeadzone" type="range" min="12" max="90" step="2" oninput="lblDeadzone.textContent=this.value;markDirty()" />
+        </div>
+        <div class="row">
+          <div class="row-label"><div class="name">轮盘缩放：<span id="lblScale">1.00</span>x / 不透明度：<span id="lblOpacity">88</span>%</div></div>
+          <div style="display:flex;gap:12px;align-items:center;">
+            <input id="rngScale" type="range" min="0.7" max="1.5" step="0.05" style="width:110px" oninput="lblScale.textContent=Number(this.value).toFixed(2);markDirty()" />
+            <input id="rngOpacity" type="range" min="0.4" max="1.0" step="0.02" style="width:110px" oninput="lblOpacity.textContent=Math.round(this.value*100);markDirty()" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 4+6 SLOTS -->
+    <section id="tab-slots" class="tab">
+      <h2>
+        <span>4 自己携带 + 6 自定义孔位</span>
+        <button class="btn primary" onclick="saveConfig()">保存槽位配置</button>
+      </h2>
+
+      <div class="card">
+        <h3>
+          <span>4 个自己携带战备槽位（4+6 模式下填入轮盘 1~4 号位）</span>
+          <div style="display:flex;gap:8px;">
+            <button class="btn" onclick="postNative({type:'sync_loadout_from_hud'})">从最近战局自动填入</button>
+            <button class="btn" onclick="postNative({type:'clear_loadout_calibration'})">重置选装标定</button>
+          </div>
+        </h3>
+        <div class="row" style="padding-top:0;">
+          <div class="row-label">
+            <div class="name">备战界面一键扫描热键（在空投舱选装界面按下）</div>
+            <div class="sub">使用本地自动缓存的高清游戏原图进行 4 槽匹配，也可直接在下方手动挑选</div>
+          </div>
+          <button id="btnLoadoutScanKey" class="key-btn" onclick="startRecordKey('loadout_scan_hotkey_vk', this)">F8</button>
+        </div>
+        <div id="loadoutSlotsBox"></div>
+      </div>
+
+      <div class="card">
+        <h3><span>6 个自定义固定孔位（4+6 模式占轮盘 5~10 号位；任意模式下均可绑定独立快捷键一键直搓）</span></h3>
+        <div id="customSlotsBox"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LIBRARY & WIKI SYNC -->
+    <section id="tab-library" class="tab">
+      <h2>
+        <span>免维护战备库（直连 helldivers.wiki.gg）</span>
+        <div style="display:flex;gap:8px;">
+          <button id="btnSyncWiki" class="btn primary" onclick="triggerWikiSync()">立即从 Wiki 同步</button>
+        </div>
+      </h2>
+
+      <div class="card">
+        <div class="row" style="padding-top:0;">
+          <div class="row-label">
+            <div class="name">启动时自动检查 helldivers.wiki.gg 更新</div>
+            <div class="sub">上次同步时间：<span id="lblSyncTime">未知</span> · 已缓存游戏原图：<span id="lblIconCount">0</span> 张</div>
+          </div>
+          <input id="chkAutoWiki" type="checkbox" onchange="saveConfig()" />
+        </div>
+        <div style="display:flex;gap:10px;margin:12px 0;">
+          <input id="inpSearchDb" type="text" placeholder="搜索战备中英文名或按键序列 (如 500、URDDD、补给)..." style="flex:1" oninput="renderDbTable()" />
+          <select id="selColorFilter" onchange="renderDbTable()">
+            <option value="">全部分类</option>
+            <option value="red">进攻 (红)</option>
+            <option value="blue">支援 (蓝)</option>
+            <option value="green">防御 (绿)</option>
+            <option value="yellow">任务 (黄)</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>战备名称</th><th>按键序列</th><th>分类</th><th>冷却</th><th>来源</th><th>操作</th></tr>
+            </thead>
+            <tbody id="dbTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>手动新增本地自定义战备（游戏刚出新债券尚未上 Wiki 时应急）</span></h3>
+        <div class="grid-2">
+          <input id="inpNewZh" type="text" placeholder="中文名（例如：新债券重武器）" />
+          <input id="inpNewEn" type="text" placeholder="英文名（可选）" />
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+          <button class="btn" onclick="appendNewCode('U')">↑ 上</button>
+          <button class="btn" onclick="appendNewCode('D')">↓ 下</button>
+          <button class="btn" onclick="appendNewCode('L')">← 左</button>
+          <button class="btn" onclick="appendNewCode('R')">→ 右</button>
+          <button class="btn" onclick="clearNewCode()">清空</button>
+          <select id="selNewColor">
+            <option value="red">红 (进攻)</option>
+            <option value="blue">蓝 (支援)</option>
+            <option value="green">绿 (防御)</option>
+            <option value="yellow">黄 (任务)</option>
+          </select>
+          <span id="lblNewCode" class="arrows" style="min-width:120px;">未输入</span>
+          <button class="btn primary" style="margin-left:auto" onclick="submitCustomStratagem()">添加到本地库</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast">已保存</div>
+
+<script>
+let state = {
+  config: null,
+  stratagems: [],
+  status: {},
+  last_hud_items: [],
+  unknown_discovered: [],
+  logs: []
+};
+let recordingTarget = null;
+let newCodeStr = "";
+
+const VK_NAMES = {
+  0: "未绑定", 1: "鼠标左键", 2: "鼠标右键", 4: "鼠标中键", 5: "鼠标侧键X1", 6: "鼠标侧键X2",
+  8: "Backspace", 9: "Tab", 13: "Enter", 16: "Shift", 17: "Ctrl", 18: "Alt",
+  20: "CapsLock", 27: "Esc", 32: "Space", 33: "PgUp", 34: "PgDn", 35: "End", 36: "Home",
+  37: "Left ←", 38: "Up ↑", 39: "Right →", 40: "Down ↓", 45: "Ins", 46: "Del",
+  160: "LShift", 161: "RShift", 162: "LCtrl", 163: "RCtrl", 164: "LAlt", 165: "RAlt",
+  192: "` ~"
+};
+for (let i = 48; i <= 57; i++) VK_NAMES[i] = String.fromCharCode(i);
+for (let i = 65; i <= 90; i++) VK_NAMES[i] = String.fromCharCode(i);
+for (let i = 96; i <= 105; i++) VK_NAMES[i] = "Num" + (i - 96);
+for (let i = 112; i <= 123; i++) VK_NAMES[i] = "F" + (i - 111);
+
+function vkLabel(vk) { return VK_NAMES[vk] || ("VK_" + vk); }
+function codeToArrows(code) {
+  return (code || "").split("").map(c => ({U:"↑",D:"↓",L:"←",R:"→"}[c] || c)).join(" ");
+}
+function colorName(c) { return {red:"进攻",blue:"支援",green:"防御",yellow:"任务"}[c] || "其他"; }
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(window._toastTid);
+  window._toastTid = setTimeout(() => el.classList.remove("show"), 2200);
+}
+function postNative(obj) {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(obj);
+  }
+}
+function switchTab(id, btn) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab-" + id).classList.add("active");
+  if (btn) btn.classList.add("active");
+}
+function markDirty() {}
+
+function startRecordKey(field, btnEl, slotIdx = -1) {
+  if (recordingTarget && recordingTarget.btn) {
+    recordingTarget.btn.classList.remove("recording");
+  }
+  recordingTarget = { field, btn: btnEl, slotIdx };
+  btnEl.classList.add("recording");
+  btnEl.textContent = "请按键 (Esc取消)";
+}
+
+window.addEventListener("keydown", (e) => {
+  if (!recordingTarget) return;
+  e.preventDefault();
+  e.stopPropagation();
+  let vk = e.keyCode;
+  if (vk === 17) vk = (e.location === 2) ? 163 : 162;
+  if (vk === 16) vk = (e.location === 2) ? 161 : 160;
+  if (vk === 18) vk = (e.location === 2) ? 165 : 164;
+  if (vk === 27) {
+    finishRecord(null);
+    return;
+  }
+  finishRecord(vk);
+}, true);
+
+window.addEventListener("mousedown", (e) => {
+  if (!recordingTarget || recordingTarget.slotIdx < 0) return;
+  if (e.button === 1 || e.button === 3 || e.button === 4) {
+    e.preventDefault();
+    const map = {1: 4, 3: 5, 4: 6};
+    finishRecord(map[e.button]);
+  }
+}, true);
+
+function finishRecord(vk) {
+  const t = recordingTarget;
+  recordingTarget = null;
+  if (!t) return;
+  t.btn.classList.remove("recording");
+  if (vk !== null && state.config) {
+    if (t.slotIdx >= 0) {
+      state.config.custom_slots[t.slotIdx].hotkey_vk = vk;
+      state.config.custom_slots[t.slotIdx].hotkey_enabled = true;
+      renderSlots();
+    } else {
+      state.config[t.field] = vk;
+      t.btn.textContent = vkLabel(vk);
+    }
+    showToast("已录入按键：" + vkLabel(vk) + "（记得点保存）");
+  } else {
+    renderConfigForm();
+    renderSlots();
+  }
+}
+
+function setWheelMode(mode) {
+  if (!state.config) return;
+  state.config.wheel_source_mode = mode;
+  saveConfig();
+}
+
+function onTriggerModeChange() {
+  const v = Number(document.getElementById("selTriggerMode").value);
+  document.getElementById("rowCustomTriggerKey").style.display = (v === 6) ? "flex" : "none";
+}
+function onDirPresetChange() {
+  const v = Number(document.getElementById("selDirPreset").value);
+  document.getElementById("customDirGrid").style.display = (v === 2) ? "grid" : "none";
+}
+
+function renderConfigForm() {
+  const c = state.config;
+  if (!c) return;
+  document.getElementById("ovModeHud").classList.toggle("selected", c.wheel_source_mode !== "loadout_4_plus_6");
+  document.getElementById("ovMode46").classList.toggle("selected", c.wheel_source_mode === "loadout_4_plus_6");
+
+  document.getElementById("btnOpenKey").textContent = vkLabel(c.open_key_vk);
+  document.getElementById("selOpenBehavior").value = c.open_key_behavior || "hold";
+  document.getElementById("selTriggerMode").value = String(c.trigger_mode ?? 0);
+  document.getElementById("btnCustomTriggerKey").textContent = vkLabel(c.trigger_custom_vk || 32);
+  onTriggerModeChange();
+
+  document.getElementById("selDirPreset").value = String(c.direction_preset ?? 0);
+  document.getElementById("btnDirUp").textContent = vkLabel(c.dir_up_vk);
+  document.getElementById("btnDirDown").textContent = vkLabel(c.dir_down_vk);
+  document.getElementById("btnDirLeft").textContent = vkLabel(c.dir_left_vk);
+  document.getElementById("btnDirRight").textContent = vkLabel(c.dir_right_vk);
+  onDirPresetChange();
+
+  document.getElementById("inpHoldMs").value = c.key_hold_ms;
+  document.getElementById("inpGapMs").value = c.key_gap_ms;
+  document.getElementById("inpHudDelay").value = c.hud_settle_delay_ms;
+  document.getElementById("chkOnlyInGame").checked = !!c.only_in_game;
+  document.getElementById("chkHudPoll").checked = !!c.hud_always_visible_poll;
+  document.getElementById("chkAutoWiki").checked = !!c.auto_sync_wiki_on_start;
+
+  document.getElementById("rngDeadzone").value = c.wheel_deadzone_px;
+  document.getElementById("lblDeadzone").textContent = Math.round(c.wheel_deadzone_px);
+  document.getElementById("rngScale").value = c.wheel_scale;
+  document.getElementById("lblScale").textContent = Number(c.wheel_scale).toFixed(2);
+  document.getElementById("rngOpacity").value = c.wheel_opacity;
+  document.getElementById("lblOpacity").textContent = Math.round(c.wheel_opacity * 100);
+  document.getElementById("btnLoadoutScanKey").textContent = vkLabel(c.loadout_scan_hotkey_vk || 0);
+}
+
+function buildStratagemOptionsHtml(selectedId, excludeMission) {
+  let html = `<option value="">-- 未指定 --</option>`;
+  const sorted = [...state.stratagems].sort((a, b) => (a.display_name || a.name_en).localeCompare(b.display_name || b.name_en, "zh"));
+  for (const s of sorted) {
+    if (excludeMission && s.color === "yellow") continue;
+    const sel = (s.id === selectedId) ? "selected" : "";
+    const label = `${s.display_name || s.name_en} [${codeToArrows(s.code)}]`;
+    html += `<option value="${s.id}" ${sel}>${label}</option>`;
+  }
+  return html;
+}
+
+function renderSlots() {
+  const c = state.config;
+  if (!c) return;
+  const lBox = document.getElementById("loadoutSlotsBox");
+  lBox.innerHTML = "";
+  for (let i = 0; i < 4; i++) {
+    const row = document.createElement("div");
+    row.className = "slot-row";
+    row.style.gridTemplateColumns = "90px 1fr";
+    row.innerHTML = `<div style="color:var(--gold);font-weight:600">携带槽位 ${i+1}</div>
+      <select onchange="state.config.loadout_slots[${i}]=this.value">
+        ${buildStratagemOptionsHtml(c.loadout_slots[i] || "", false)}
+      </select>`;
+    lBox.appendChild(row);
+  }
+
+  const cBox = document.getElementById("customSlotsBox");
+  cBox.innerHTML = "";
+  for (let i = 0; i < 6; i++) {
+    const sl = c.custom_slots[i] || {stratagem_id:"", hotkey_vk:0, hotkey_enabled:false};
+    const row = document.createElement("div");
+    row.className = "slot-row";
+    row.innerHTML = `<div style="color:var(--blue);font-weight:600">自定义 ${i+1}</div>
+      <select onchange="state.config.custom_slots[${i}].stratagem_id=this.value">
+        ${buildStratagemOptionsHtml(sl.stratagem_id || "", false)}
+      </select>
+      <button class="key-btn" onclick="startRecordKey('custom', this, ${i})">${vkLabel(sl.hotkey_vk || 0)}</button>
+      <label style="display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;">
+        <input type="checkbox" ${sl.hotkey_enabled ? "checked" : ""} onchange="state.config.custom_slots[${i}].hotkey_enabled=this.checked" />启用
+      </label>`;
+    cBox.appendChild(row);
+  }
+}
+
+function renderDbTable() {
+  const q = (document.getElementById("inpSearchDb").value || "").trim().toLowerCase();
+  const cf = document.getElementById("selColorFilter").value;
+  const tbody = document.getElementById("dbTableBody");
+  tbody.innerHTML = "";
+  for (const s of state.stratagems) {
+    if (cf && s.color !== cf) continue;
+    const hay = `${s.name_zh} ${s.name_en} ${s.code} ${s.id}`.toLowerCase();
+    if (q && !hay.includes(q)) continue;
+    const tr = document.createElement("tr");
+    const delBtn = (s.source !== "wiki")
+      ? `<button class="btn danger" style="padding:3px 8px;font-size:11.5px" onclick="postNative({type:'delete_custom_stratagem',id:'${s.id}'})">删除</button>`
+      : `<span style="color:var(--muted)">-</span>`;
+    tr.innerHTML = `
+      <td><strong>${s.name_zh || s.name_en}</strong>${s.name_zh ? `<div style="font-size:11px;color:var(--muted)">${s.name_en}</div>` : ""}</td>
+      <td class="arrows">${codeToArrows(s.code)}</td>
+      <td><span class="badge c-${s.color}">${colorName(s.color)}</span></td>
+      <td style="color:var(--muted)">${s.cooldown || "-"}</td>
+      <td style="color:var(--muted)">${s.source}</td>
+      <td>${delBtn}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function renderOverview() {
+  const st = state.status || {};
+  document.getElementById("gameDot").classList.toggle("ok", !!st.game_foreground);
+  document.getElementById("gameStatusText").textContent = st.game_foreground ? "已锁定 helldivers2.exe" : "等待游戏前台";
+  document.getElementById("dbCountText").textContent = `${state.stratagems.length} 条战备`;
+  document.getElementById("lblSyncTime").textContent = st.synced_at_utc || "未同步";
+  document.getElementById("lblIconCount").textContent = String(st.cached_icon_count || 0);
+  if (st.last_hud_ms > 0) {
+    document.getElementById("hudTimingText").textContent = `抓帧 ${st.last_capture_ms.toFixed(1)}ms · 识别 ${st.last_hud_ms.toFixed(1)}ms · 共 ${state.last_hud_items.length} 项可用`;
+  }
+
+  const hudBox = document.getElementById("hudItemsBox");
+  if (state.last_hud_items && state.last_hud_items.length > 0) {
+    hudBox.innerHTML = state.last_hud_items.map((it, idx) => `
+      <div class="hud-chip">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="badge c-${it.color}">#${idx+1} ${it.unknown_new ? "新战备" : "已校验"}</span>
+          <span style="font-size:11px;color:var(--muted)">置信 ${Math.round((it.min_score||0)*100)}%</span>
+        </div>
+        <div style="font-weight:700;margin:6px 0 3px;">${it.display_name}</div>
+        <div class="arrows">${codeToArrows(it.code)}</div>
+      </div>`).join("");
+  }
+
+  const unkCard = document.getElementById("unknownCard");
+  const unkList = document.getElementById("unknownList");
+  if (state.unknown_discovered && state.unknown_discovered.length > 0) {
+    unkCard.style.display = "block";
+    unkList.innerHTML = state.unknown_discovered.map((u, idx) => `
+      <div class="row">
+        <div>
+          <span class="badge c-${u.color}">未收录</span>
+          <span class="arrows" style="margin-left:8px;">${codeToArrows(u.code)}</span>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input id="unkName_${idx}" type="text" placeholder="输入中文名入库" style="width:180px" />
+          <button class="btn primary" onclick="saveDiscovered(${idx},'${u.code}','${u.color}')">一键收录</button>
+        </div>
+      </div>`).join("");
+  } else {
+    unkCard.style.display = "none";
+  }
+
+  const logEl = document.getElementById("logBox");
+  if (state.logs && state.logs.length) {
+    logEl.textContent = state.logs.join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+}
+
+function saveDiscovered(idx, code, color) {
+  const nameZh = document.getElementById("unkName_" + idx).value.trim() || ("自定义战备 " + code);
+  postNative({
+    type: "add_custom_stratagem",
+    entry: { name_zh: nameZh, name_en: nameZh, code, color, source: "hud_discovered" }
+  });
+  showToast("已收录到本地战备库：" + nameZh);
+}
+
+function saveConfig() {
+  const c = state.config;
+  if (!c) return;
+  c.open_key_behavior = document.getElementById("selOpenBehavior").value;
+  c.trigger_mode = Number(document.getElementById("selTriggerMode").value);
+  c.direction_preset = Number(document.getElementById("selDirPreset").value);
+  c.key_hold_ms = Number(document.getElementById("inpHoldMs").value) || 30;
+  c.key_gap_ms = Number(document.getElementById("inpGapMs").value) || 30;
+  c.hud_settle_delay_ms = Number(document.getElementById("inpHudDelay").value) || 160;
+  c.only_in_game = document.getElementById("chkOnlyInGame").checked;
+  c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
+  c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
+  c.wheel_deadzone_px = Number(document.getElementById("rngDeadzone").value);
+  c.wheel_scale = Number(document.getElementById("rngScale").value);
+  c.wheel_opacity = Number(document.getElementById("rngOpacity").value);
+
+  postNative({ type: "save_config", config: c });
+  showToast("设置已保存并立即生效");
+}
+
+function triggerWikiSync() {
+  const btn = document.getElementById("btnSyncWiki");
+  btn.disabled = true;
+  btn.textContent = "正在连接 Wiki...";
+  postNative({ type: "sync_wiki" });
+}
+
+function appendNewCode(d) {
+  if (newCodeStr.length >= 10) return;
+  newCodeStr += d;
+  document.getElementById("lblNewCode").textContent = codeToArrows(newCodeStr);
+}
+function clearNewCode() {
+  newCodeStr = "";
+  document.getElementById("lblNewCode").textContent = "未输入";
+}
+function submitCustomStratagem() {
+  const zh = document.getElementById("inpNewZh").value.trim();
+  const en = document.getElementById("inpNewEn").value.trim();
+  const color = document.getElementById("selNewColor").value;
+  if ((!zh && !en) || newCodeStr.length < 2) {
+    showToast("请填写名称并输入至少 2 个方向箭头");
+    return;
+  }
+  postNative({
+    type: "add_custom_stratagem",
+    entry: { name_zh: zh, name_en: en || zh, code: newCodeStr, color, source: "custom" }
+  });
+  document.getElementById("inpNewZh").value = "";
+  document.getElementById("inpNewEn").value = "";
+  clearNewCode();
+  showToast("已新增自定义战备");
+}
+
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener("message", (ev) => {
+    const msg = ev.data;
+    if (!msg) return;
+    if (msg.type === "state") {
+      state.config = msg.config || state.config;
+      state.stratagems = msg.stratagems || state.stratagems;
+      state.status = msg.status || state.status;
+      state.last_hud_items = msg.last_hud_items || [];
+      state.unknown_discovered = msg.unknown_discovered || [];
+      state.logs = msg.logs || [];
+      renderConfigForm();
+      renderSlots();
+      renderDbTable();
+      renderOverview();
+    } else if (msg.type === "wiki_sync_done") {
+      const btn = document.getElementById("btnSyncWiki");
+      btn.disabled = false;
+      btn.textContent = "立即从 Wiki 同步";
+      showToast(msg.ok ? `同步完成：共 ${msg.total} 条（新增 ${msg.added}，更新 ${msg.updated}）` : ("同步失败：" + msg.error));
+    } else if (msg.type === "toast") {
+      showToast(msg.message || "");
+    }
+  });
+  postNative({ type: "init" });
+}
+</script>
+</body>
+</html>
