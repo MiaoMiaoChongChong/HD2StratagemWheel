@@ -7,6 +7,23 @@
 
 ---
 
+## 界面预览
+
+<p align="center">
+  <img src="docs/images/wheel-preview.png" alt="战备轮盘预览效果" width="560" />
+</p>
+<p align="center"><sub>轮盘预览效果（由程序 Direct2D 浮层与本地缓存游戏原图图标直接渲染；实际在游戏内叠加于透明背景之上）</sub></p>
+
+| 总览与实时状态 | 轮盘与操作习惯设置 |
+| :---: | :---: |
+| ![总览与实时状态](docs/images/settings-overview.png) | ![轮盘与操作习惯设置](docs/images/settings-wheel.png) |
+
+| 4 自己携带 + 6 自定义孔位 | 免维护战备库与 Wiki 同步 |
+| :---: | :---: |
+| ![4 自己携带 + 6 自定义孔位](docs/images/settings-slots.png) | ![免维护战备库与 Wiki 同步](docs/images/settings-wiki.png) |
+
+---
+
 ## 核心特性
 
 ### 1. 双轮盘模式自由切换

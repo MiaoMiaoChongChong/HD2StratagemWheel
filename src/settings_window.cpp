@@ -162,6 +162,7 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 return 0;
             case TrayIcon::kWmTrayCallback:
             case WM_COMMAND:
+            case WM_TIMER:
             case (WM_APP + 60):
                 if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
                 return 0;

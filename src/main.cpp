@@ -701,6 +701,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             app.tray.HandleTrayMessage(lp, app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud);
         } else if (msg == WM_COMMAND) {
             app.tray.HandleCommand(LOWORD(wp));
+        } else if (msg == WM_TIMER) {
+            if (wp == kTimerMainTick) app.OnMainTimer();
+            else if (wp == kTimerHudPoll) app.OnHudPollTimer();
         } else if (msg == kWmWikiSyncDone) {
             app.FinishWikiSyncOnMainThread();
         }
@@ -748,22 +751,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.StartWikiSyncAsync();
     }
 
-    SetTimer(nullptr, kTimerMainTick, 16, nullptr);
-    SetTimer(nullptr, kTimerHudPoll, 550, nullptr);
+    // Bind timers to settings HWND so timer IDs match, KillTimer succeeds,
+    // and unrelated WM_TIMER messages (e.g. WebView2/COM) remain dispatched normally.
+    const HWND main_hwnd = app.settings_wnd.Handle();
+    SetTimer(main_hwnd, kTimerMainTick, 16, nullptr);
+    SetTimer(main_hwnd, kTimerHudPoll, 550, nullptr);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_TIMER) {
-            if (msg.wParam == kTimerMainTick) app.OnMainTimer();
-            else if (msg.wParam == kTimerHudPoll) app.OnHudPollTimer();
-        } else {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
-    KillTimer(nullptr, kTimerMainTick);
-    KillTimer(nullptr, kTimerHudPoll);
+    KillTimer(main_hwnd, kTimerMainTick);
+    KillTimer(main_hwnd, kTimerHudPoll);
     app.CloseWheel(false, false);
     app.settings_wnd.Shutdown();
     app.tray.Destroy();
