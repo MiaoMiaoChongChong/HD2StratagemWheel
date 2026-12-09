@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -307,7 +308,10 @@ BidirectionalMatch StratagemDatabase::MatchHudSequence(const std::vector<Directi
                     }
                 }
                 if (diffs == 1 && diff_pos == weak_idx) {
-                    candidates.push_back(&e);
+                    const bool dup = std::any_of(candidates.begin(), candidates.end(), [&](const StratagemEntry* c) {
+                        return c->id == e.id && c->code == e.code;
+                    });
+                    if (!dup) candidates.push_back(&e);
                 }
             }
             if (candidates.size() == 1) {
@@ -344,7 +348,17 @@ void StratagemDatabase::UpsertCustom(const StratagemEntry& entry) {
     if (entry.code.size() < 2) return;
     StratagemEntry copy = entry;
     if (copy.id.empty()) {
-        copy.id = SlugifyId(!copy.name_en.empty() ? copy.name_en : ("custom_" + CodeToString(copy.code)));
+        copy.id = SlugifyId(copy.name_en);
+    }
+    if (copy.id.empty()) {
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : copy.DisplayName()) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned int>((h >> 32) ^ (h & 0xFFFFFFFFull)));
+        copy.id = "custom_" + LowerAscii(CodeToString(copy.code)) + "_" + hex;
     }
     if (copy.source.empty()) copy.source = "custom";
     for (auto& e : entries_) {

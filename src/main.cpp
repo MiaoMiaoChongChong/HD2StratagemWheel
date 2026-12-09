@@ -96,6 +96,7 @@ public:
     bool last_game_fg = false;
 
     std::vector<DiscoveredUnknown> unknown_discovered;
+    std::mutex logs_mtx;
     std::deque<std::string> logs;
 
     std::atomic<bool> wiki_sync_busy{false};
@@ -105,6 +106,7 @@ public:
     hd2::StratagemDatabase pending_wiki_db_snapshot;
 
     void AddLog(const std::string& msg) {
+        std::lock_guard<std::mutex> lk(logs_mtx);
         logs.push_back("[" + TimeStampHms() + "] " + msg);
         while (logs.size() > 80) logs.pop_front();
     }
@@ -426,7 +428,10 @@ public:
         }
 
         nlohmann::json log_arr = nlohmann::json::array();
-        for (const auto& l : logs) log_arr.push_back(l);
+        {
+            std::lock_guard<std::mutex> lk(logs_mtx);
+            for (const auto& l : logs) log_arr.push_back(l);
+        }
 
         nlohmann::json root = {
             {"type", "state"},
@@ -760,8 +765,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     KillTimer(nullptr, kTimerMainTick);
     KillTimer(nullptr, kTimerHudPoll);
     app.CloseWheel(false, false);
-    app.tray.Destroy();
     app.settings_wnd.Shutdown();
+    app.tray.Destroy();
     app.input.Shutdown();
     app.overlay.Shutdown();
     app.capturer.ReleaseDuplication();

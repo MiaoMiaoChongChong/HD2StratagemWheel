@@ -227,10 +227,15 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
         return res;
     }
 
+    // Use a reference (never `&desktop_res`, because WRL ComPtr::operator& calls ReleaseAndGetAddressOf!).
     struct Releaser {
         IDXGIOutputDuplication* dup;
-        ~Releaser() { if (dup) dup->ReleaseFrame(); }
-    } releaser{duplication_.Get()};
+        ComPtr<IDXGIResource>& res;
+        ~Releaser() {
+            res.Reset();
+            if (dup) dup->ReleaseFrame();
+        }
+    } releaser{duplication_.Get(), desktop_res};
 
     ComPtr<ID3D11Texture2D> desktop_tex;
     hr = desktop_res.As(&desktop_tex);
@@ -254,10 +259,16 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     res.full_width = base_w;
     res.full_height = base_h;
 
+    if (sd.Width == 0 || sd.Height == 0) {
+        res.error = "Zero DXGI texture dimensions";
+        return res;
+    }
     const int rel_x = std::clamp<int>(static_cast<int>(base.left - monitor_rect_.left), 0, static_cast<int>(sd.Width) - 1);
     const int rel_y = std::clamp<int>(static_cast<int>(base.top - monitor_rect_.top), 0, static_cast<int>(sd.Height) - 1);
-    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), 64, static_cast<int>(sd.Width) - rel_x);
-    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), 64, static_cast<int>(sd.Height) - rel_y);
+    const int max_w = static_cast<int>(sd.Width) - rel_x;
+    const int max_h = static_cast<int>(sd.Height) - rel_y;
+    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), std::min(64, max_w), max_w);
+    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), std::min(64, max_h), max_h);
 
     if (!EnsureStaging(w, h, sd.Format, err)) {
         res.error = err;
@@ -366,8 +377,8 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
     res.full_width = base_w;
     res.full_height = base_h;
 
-    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), 64, base_w);
-    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), 64, base_h);
+    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), std::min(64, base_w), base_w);
+    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), std::min(64, base_h), base_h);
 
     const auto t0 = std::chrono::steady_clock::now();
     HDC screen_dc = GetDC(nullptr);

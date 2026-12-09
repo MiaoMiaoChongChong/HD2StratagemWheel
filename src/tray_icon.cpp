@@ -10,7 +10,8 @@ TrayIcon::~TrayIcon() {
     Destroy();
 }
 
-HICON TrayIcon::CreateTacticalIcon() {
+HICON TrayIcon::CreateTacticalIcon(bool& owns_out) {
+    owns_out = false;
     constexpr int kSz = 32;
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(BITMAPV5HEADER);
@@ -28,7 +29,10 @@ HICON TrayIcon::CreateTacticalIcon() {
     HDC hdc = GetDC(nullptr);
     HBITMAP color_bmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
     ReleaseDC(nullptr, hdc);
-    if (!color_bmp || !bits) return LoadIconW(nullptr, IDI_APPLICATION);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return LoadIconW(nullptr, IDI_APPLICATION);
+    }
 
     uint32_t* px = static_cast<uint32_t*>(bits);
     const float c = (kSz - 1) * 0.5f;
@@ -63,14 +67,18 @@ HICON TrayIcon::CreateTacticalIcon() {
     HICON icon = CreateIconIndirect(&ii);
 
     DeleteObject(color_bmp);
-    DeleteObject(mask_bmp);
-    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+    if (mask_bmp) DeleteObject(mask_bmp);
+    if (icon) {
+        owns_out = true;
+        return icon;
+    }
+    return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb) {
     owner_hwnd_ = owner_hwnd;
     cb_ = std::move(cb);
-    icon_ = CreateTacticalIcon();
+    icon_ = CreateTacticalIcon(owns_icon_);
 
     nid_ = {};
     nid_.cbSize = sizeof(NOTIFYICONDATAW);
@@ -91,8 +99,9 @@ void TrayIcon::Destroy() {
         added_ = false;
     }
     if (icon_) {
-        DestroyIcon(icon_);
+        if (owns_icon_) DestroyIcon(icon_);
         icon_ = nullptr;
+        owns_icon_ = false;
     }
 }
 

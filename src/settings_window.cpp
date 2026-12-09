@@ -190,11 +190,16 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
     wc.hIcon = icon;
     wc.hIconSm = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(13, 16, 22));
+    HBRUSH bg_brush = CreateSolidBrush(RGB(13, 16, 22));
+    wc.hbrBackground = bg_brush;
     wc.lpszClassName = kSettingsWndClass;
-    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        err_out = "RegisterClassExW for settings window failed";
-        return false;
+    if (!RegisterClassExW(&wc)) {
+        const DWORD gle = GetLastError();
+        if (bg_brush) DeleteObject(bg_brush);
+        if (gle != ERROR_CLASS_ALREADY_EXISTS) {
+            err_out = "RegisterClassExW for settings window failed";
+            return false;
+        }
     }
     class_registered_ = true;
 
