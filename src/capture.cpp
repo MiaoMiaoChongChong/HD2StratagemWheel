@@ -1,5 +1,7 @@
 #include "capture.hpp"
 
+#include "debug_log.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +40,7 @@ void FastScreenCapturer::ReleaseDuplication() {
     context_.Reset();
     device_.Reset();
     current_monitor_ = nullptr;
+    has_valid_frame_ = false;
 }
 
 void FastScreenCapturer::RebuildFp16Lut(float sdr_white_nits) {
@@ -172,6 +175,11 @@ bool FastScreenCapturer::InitForMonitor(HMONITOR monitor, std::string& err_out) 
     }
 
     current_monitor_ = monitor;
+    has_valid_frame_ = false;
+    HD2_DLOG("CAP", "DXGI duplication initialized, monitor=" +
+                        std::to_string(monitor_rect_.right - monitor_rect_.left) + "x" +
+                        std::to_string(monitor_rect_.bottom - monitor_rect_.top) +
+                        " sdr_nits=" + std::to_string(static_cast<int>(sdr_white_nits_)));
     return true;
 }
 
@@ -213,34 +221,87 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
 
     DXGI_OUTDUPL_FRAME_INFO fi{};
     ComPtr<IDXGIResource> desktop_res;
-    HRESULT hr = duplication_->AcquireNextFrame(timeout_ms, &fi, &desktop_res);
-    if (hr == DXGI_ERROR_ACCESS_LOST) {
+    ComPtr<ID3D11Texture2D> desktop_tex;
+
+    // Ensures all frame COM interfaces are released strictly BEFORE ReleaseFrame().
+    struct FrameGuard {
+        IDXGIOutputDuplication* dup = nullptr;
+        ComPtr<IDXGIResource>* res = nullptr;
+        ComPtr<ID3D11Texture2D>* tex = nullptr;
+        bool active = false;
+        void ReleaseNow() {
+            if (tex) tex->Reset();
+            if (res) res->Reset();
+            if (active && dup) {
+                dup->ReleaseFrame();
+                active = false;
+            }
+        }
+        ~FrameGuard() { ReleaseNow(); }
+    } frame_guard{duplication_.Get(), &desktop_res, &desktop_tex, false};
+
+    auto acquire_once = [&](UINT wait_ms) -> HRESULT {
+        frame_guard.ReleaseNow();
+        fi = {};
+        HRESULT ahr = duplication_->AcquireNextFrame(wait_ms, &fi, &desktop_res);
+        if (SUCCEEDED(ahr)) {
+            frame_guard.dup = duplication_.Get();
+            frame_guard.active = true;
+        }
+        return ahr;
+    };
+
+    HRESULT hr = acquire_once(timeout_ms);
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_REMOVED) {
+        HD2_DLOG("CAP", "DXGI AcquireNextFrame transient/device error " + HrHex(hr) + ", reinitializing");
+        frame_guard.ReleaseNow();
         ReleaseDuplication();
         if (!EnsureInitForWindow(target_wnd, err)) {
-            res.error = "ACCESS_LOST reinit failed: " + err;
+            res.error = "DXGI reinit failed: " + err;
             return res;
         }
-        hr = duplication_->AcquireNextFrame(timeout_ms, &fi, &desktop_res);
+        hr = acquire_once(timeout_ms);
     }
     if (FAILED(hr)) {
+        // Release broken duplication on any non-timeout fatal error (e.g., E_ACCESSDENIED / INVALID_CALL / SESSION_DISCONNECTED)
+        // so subsequent captures can cleanly reinitialize instead of staying permanently stuck on GDI.
+        if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
+            HD2_DLOG("CAP", "DXGI AcquireNextFrame failed " + HrHex(hr) + ", releasing duplication");
+            frame_guard.ReleaseNow();
+            ReleaseDuplication();
+        }
         res.error = "AcquireNextFrame failed: " + HrHex(hr);
         return res;
     }
 
-    struct Releaser {
-        IDXGIOutputDuplication* dup;
-        ~Releaser() { if (dup) dup->ReleaseFrame(); }
-    } releaser{duplication_.Get()};
+    // Immediately after DuplicateOutput init, a cursor-only update can return LastPresentTime==0 with an uninitialized black surface.
+    if (!has_valid_frame_ && fi.LastPresentTime.QuadPart == 0) {
+        hr = acquire_once(timeout_ms);
+        if (FAILED(hr) || fi.LastPresentTime.QuadPart == 0) {
+            if (FAILED(hr) && hr != DXGI_ERROR_WAIT_TIMEOUT) {
+                frame_guard.ReleaseNow();
+                ReleaseDuplication();
+            }
+            res.error = "DXGI initial frame had no desktop present yet";
+            return res;
+        }
+    }
+    if (fi.LastPresentTime.QuadPart != 0) {
+        has_valid_frame_ = true;
+    }
 
-    ComPtr<ID3D11Texture2D> desktop_tex;
     hr = desktop_res.As(&desktop_tex);
-    if (FAILED(hr)) {
+    if (FAILED(hr) || !desktop_tex) {
         res.error = "As ID3D11Texture2D failed";
         return res;
     }
 
     D3D11_TEXTURE2D_DESC sd{};
     desktop_tex->GetDesc(&sd);
+    if (sd.Width == 0 || sd.Height == 0) {
+        res.error = "DXGI texture has zero dimensions";
+        return res;
+    }
 
     RECT base = monitor_rect_;
     RECT wnd_rect{};
@@ -254,10 +315,18 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     res.full_width = base_w;
     res.full_height = base_h;
 
-    const int rel_x = std::clamp<int>(static_cast<int>(base.left - monitor_rect_.left), 0, static_cast<int>(sd.Width) - 1);
-    const int rel_y = std::clamp<int>(static_cast<int>(base.top - monitor_rect_.top), 0, static_cast<int>(sd.Height) - 1);
-    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), 64, static_cast<int>(sd.Width) - rel_x);
-    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), 64, static_cast<int>(sd.Height) - rel_y);
+    const int tex_w = static_cast<int>(sd.Width);
+    const int tex_h = static_cast<int>(sd.Height);
+    const int rel_x = std::clamp<int>(static_cast<int>(base.left - monitor_rect_.left), 0, tex_w - 1);
+    const int rel_y = std::clamp<int>(static_cast<int>(base.top - monitor_rect_.top), 0, tex_h - 1);
+    const int max_w = tex_w - rel_x;
+    const int max_h = tex_h - rel_y;
+    if (max_w <= 0 || max_h <= 0) {
+        res.error = "DXGI capture ROI out of bounds";
+        return res;
+    }
+    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), std::min(64, max_w), max_w);
+    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), std::min(64, max_h), max_h);
 
     if (!EnsureStaging(w, h, sd.Format, err)) {
         res.error = err;
@@ -270,12 +339,23 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     };
     context_->CopySubresourceRegion(staging_tex_.Get(), 0, 0, 0, 0, desktop_tex.Get(), 0, &box);
 
+    // Release DXGI frame immediately after GPU copy, before CPU readback.
+    frame_guard.ReleaseNow();
+
     D3D11_MAPPED_SUBRESOURCE mapped{};
     hr = context_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) {
         res.error = "Map staging failed: " + HrHex(hr);
         return res;
     }
+
+    struct MapGuard {
+        ID3D11DeviceContext* ctx = nullptr;
+        ID3D11Resource* res = nullptr;
+        ~MapGuard() {
+            if (ctx && res) ctx->Unmap(res, 0);
+        }
+    } map_guard{context_.Get(), staging_tex_.Get()};
 
     res.image.width = w;
     res.image.height = h;
@@ -328,12 +408,10 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
             }
         }
     } else {
-        context_->Unmap(staging_tex_.Get(), 0);
         res.error = "Unsupported DXGI format";
         return res;
     }
 
-    context_->Unmap(staging_tex_.Get(), 0);
     res.elapsed_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t0).count();
     res.ok = true;
@@ -366,8 +444,8 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
     res.full_width = base_w;
     res.full_height = base_h;
 
-    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), 64, base_w);
-    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), 64, base_h);
+    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), std::min(64, base_w), base_w);
+    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), std::min(64, base_h), base_h);
 
     const auto t0 = std::chrono::steady_clock::now();
     HDC screen_dc = GetDC(nullptr);
@@ -376,6 +454,11 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
         return res;
     }
     HDC mem_dc = CreateCompatibleDC(screen_dc);
+    if (!mem_dc) {
+        ReleaseDC(nullptr, screen_dc);
+        res.error = "CreateCompatibleDC failed";
+        return res;
+    }
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = w;
@@ -386,7 +469,7 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
 
     void* bits = nullptr;
     HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (mem_dc && dib && bits) {
+    if (dib && bits) {
         HGDIOBJ old = SelectObject(mem_dc, dib);
         if (BitBlt(mem_dc, 0, 0, w, h, screen_dc, base.left, base.top, SRCCOPY)) {
             res.image.width = w;
@@ -399,9 +482,11 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
             res.error = "BitBlt failed";
         }
         SelectObject(mem_dc, old);
+    } else {
+        res.error = "CreateDIBSection failed";
     }
     if (dib) DeleteObject(dib);
-    if (mem_dc) DeleteDC(mem_dc);
+    DeleteDC(mem_dc);
     ReleaseDC(nullptr, screen_dc);
 
     res.elapsed_ms = std::chrono::duration<double, std::milli>(
@@ -413,6 +498,7 @@ CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd, float widt
     // Try fast DXGI first (25ms wait for live 60-144Hz game frame); fallback to GDI if desktop is static.
     auto r = CaptureRectDxgi(target_wnd, width_ratio, height_ratio, 35);
     if (r.ok) return r;
+    HD2_DLOG("CAP", "CaptureHudRoi DXGI fallback -> GDI: " + r.error);
     auto g = CaptureRectGdi(target_wnd, width_ratio, height_ratio);
     if (g.ok) return g;
     return r;
@@ -429,28 +515,39 @@ bool FastScreenCapturer::SavePng(const BgraImage& img, const std::filesystem::pa
         err_out = "WIC unavailable or empty image";
         return false;
     }
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
 
     ComPtr<IWICStream> stream;
-    if (FAILED(wic_factory_->CreateStream(&stream))) return false;
-    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
+    if (FAILED(wic_factory_->CreateStream(&stream))) { err_out = "WIC CreateStream failed"; return false; }
+    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) { err_out = "WIC InitializeFromFilename failed"; return false; }
 
     ComPtr<IWICBitmapEncoder> enc;
-    if (FAILED(wic_factory_->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc))) return false;
-    if (FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
+    if (FAILED(wic_factory_->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc))) { err_out = "WIC CreateEncoder failed"; return false; }
+    if (FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache))) { err_out = "WIC Encoder Initialize failed"; return false; }
 
     ComPtr<IWICBitmapFrameEncode> frame;
-    if (FAILED(enc->CreateNewFrame(&frame, nullptr))) return false;
-    if (FAILED(frame->Initialize(nullptr))) return false;
-    if (FAILED(frame->SetSize(static_cast<UINT>(img.width), static_cast<UINT>(img.height)))) return false;
+    if (FAILED(enc->CreateNewFrame(&frame, nullptr))) { err_out = "WIC CreateNewFrame failed"; return false; }
+    if (FAILED(frame->Initialize(nullptr))) { err_out = "WIC Frame Initialize failed"; return false; }
+    if (FAILED(frame->SetSize(static_cast<UINT>(img.width), static_cast<UINT>(img.height)))) { err_out = "WIC SetSize failed"; return false; }
 
     WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-    if (FAILED(frame->SetPixelFormat(&fmt))) return false;
+    if (FAILED(frame->SetPixelFormat(&fmt)) || fmt != GUID_WICPixelFormat32bppBGRA) {
+        err_out = "WIC SetPixelFormat 32bppBGRA unsupported";
+        return false;
+    }
     if (FAILED(frame->WritePixels(static_cast<UINT>(img.height), static_cast<UINT>(img.width) * 4u,
                                   static_cast<UINT>(img.bgra.size()),
-                                  const_cast<BYTE*>(img.bgra.data())))) return false;
-    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return false;
+                                  const_cast<BYTE*>(img.bgra.data())))) {
+        err_out = "WIC WritePixels failed";
+        return false;
+    }
+    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) {
+        err_out = "WIC Commit failed";
+        return false;
+    }
     return true;
 }
 
@@ -466,19 +563,29 @@ bool FastScreenCapturer::LoadPng(const std::filesystem::path& path, BgraImage& o
         return false;
     }
     ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(dec->GetFrame(0, &frame))) return false;
+    if (FAILED(dec->GetFrame(0, &frame))) { err_out = "WIC GetFrame failed"; return false; }
     ComPtr<IWICFormatConverter> conv;
-    if (FAILED(wic_factory_->CreateFormatConverter(&conv))) return false;
+    if (FAILED(wic_factory_->CreateFormatConverter(&conv))) { err_out = "WIC CreateFormatConverter failed"; return false; }
     if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        err_out = "WIC FormatConverter Initialize failed";
+        return false;
+    }
     UINT w = 0, h = 0;
     conv->GetSize(&w, &h);
-    if (w == 0 || h == 0 || w > 8192 || h > 8192) return false;
+    if (w == 0 || h == 0 || w > 8192 || h > 8192) {
+        err_out = "Invalid PNG dimensions";
+        return false;
+    }
     out_img.width = static_cast<int>(w);
     out_img.height = static_cast<int>(h);
     out_img.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-    return SUCCEEDED(conv->CopyPixels(nullptr, w * 4u, static_cast<UINT>(out_img.bgra.size()),
-                                      out_img.bgra.data()));
+    if (FAILED(conv->CopyPixels(nullptr, w * 4u, static_cast<UINT>(out_img.bgra.size()),
+                                out_img.bgra.data()))) {
+        err_out = "WIC CopyPixels failed";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace hd2

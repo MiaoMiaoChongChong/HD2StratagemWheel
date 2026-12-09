@@ -1,5 +1,7 @@
 #include "input_engine.hpp"
 
+#include "debug_log.hpp"
+
 #include <chrono>
 #include <cwctype>
 
@@ -20,6 +22,11 @@ std::wstring BasenameLower(std::wstring_view full_path) {
     return base;
 }
 
+bool IsKeyPhysicallyDown(UINT vk) {
+    if (vk == 0) return false;
+    return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+}
+
 }  // namespace
 
 InputEngine::~InputEngine() {
@@ -27,9 +34,11 @@ InputEngine::~InputEngine() {
 }
 
 bool InputEngine::Initialize(HINSTANCE hinst, InputCallbacks cb, std::string& err_out) {
+    Shutdown();
+
     hinst_ = hinst;
     cb_ = std::move(cb);
-    g_self_ = this;
+    g_self_.store(this, std::memory_order_release);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -38,6 +47,7 @@ bool InputEngine::Initialize(HINSTANCE hinst, InputCallbacks cb, std::string& er
     wc.lpszClassName = kInputMsgClass;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         err_out = "RegisterClassExW for input message window failed";
+        Shutdown();
         return false;
     }
     class_registered_ = true;
@@ -49,6 +59,7 @@ bool InputEngine::Initialize(HINSTANCE hinst, InputCallbacks cb, std::string& er
         Shutdown();
         return false;
     }
+    post_hwnd_.store(msg_hwnd_, std::memory_order_release);
 
     RAWINPUTDEVICE rid{};
     rid.usUsagePage = 0x01;
@@ -61,42 +72,100 @@ bool InputEngine::Initialize(HINSTANCE hinst, InputCallbacks cb, std::string& er
         return false;
     }
 
-    mouse_hook_ = SetWindowsHookExW(WH_MOUSE_LL, &InputEngine::LowLevelMouseProc, hinst_, 0);
-    if (!mouse_hook_) {
-        err_out = "SetWindowsHookExW(WH_MOUSE_LL) failed, gle=" + std::to_string(GetLastError());
-        Shutdown();
-        return false;
+    {
+        std::lock_guard<std::mutex> lk(hook_init_mtx_);
+        hook_init_done_ = false;
+        hook_init_ok_ = false;
+        hook_init_err_.clear();
     }
+    hook_tid_.store(0, std::memory_order_release);
+    hook_thread_ = std::thread(&InputEngine::HookThreadLoop, this);
 
-    kbd_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &InputEngine::LowLevelKeyboardProc, hinst_, 0);
-    if (!kbd_hook_) {
-        err_out = "SetWindowsHookExW(WH_KEYBOARD_LL) failed, gle=" + std::to_string(GetLastError());
-        Shutdown();
-        return false;
+    {
+        std::unique_lock<std::mutex> lk(hook_init_mtx_);
+        hook_init_cv_.wait(lk, [&]() { return hook_init_done_; });
+        if (!hook_init_ok_) {
+            err_out = hook_init_err_;
+            lk.unlock();
+            Shutdown();
+            return false;
+        }
     }
 
     worker_stop_.store(false, std::memory_order_release);
     worker_thread_ = std::thread(&InputEngine::WorkerLoop, this);
+    HD2_DLOG("INPUT", "InputEngine initialized (dedicated hook thread tid=" +
+                          std::to_string(hook_tid_.load(std::memory_order_relaxed)) + ")");
     return true;
+}
+
+void InputEngine::HookThreadLoop() {
+    // Force creation of this thread's Win32 message queue before exposing hook_tid_.
+    MSG tmp{};
+    PeekMessageW(&tmp, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    hook_tid_.store(GetCurrentThreadId(), std::memory_order_release);
+
+    HHOOK mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, &InputEngine::LowLevelMouseProc, hinst_, 0);
+    HHOOK kbd_hook = nullptr;
+    std::string init_err;
+    if (!mouse_hook) {
+        init_err = "SetWindowsHookExW(WH_MOUSE_LL) failed, gle=" + std::to_string(GetLastError());
+    } else {
+        kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &InputEngine::LowLevelKeyboardProc, hinst_, 0);
+        if (!kbd_hook) {
+            init_err = "SetWindowsHookExW(WH_KEYBOARD_LL) failed, gle=" + std::to_string(GetLastError());
+            UnhookWindowsHookEx(mouse_hook);
+            mouse_hook = nullptr;
+        }
+    }
+
+    const bool ok = (mouse_hook != nullptr && kbd_hook != nullptr);
+    {
+        std::lock_guard<std::mutex> lk(hook_init_mtx_);
+        hook_init_ok_ = ok;
+        hook_init_err_ = init_err;
+        hook_init_done_ = true;
+    }
+    hook_init_cv_.notify_one();
+
+    if (!ok) {
+        hook_tid_.store(0, std::memory_order_release);
+        return;
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (kbd_hook) UnhookWindowsHookEx(kbd_hook);
+    if (mouse_hook) UnhookWindowsHookEx(mouse_hook);
+    hook_tid_.store(0, std::memory_order_release);
 }
 
 void InputEngine::Shutdown() {
     SetWheelConfirmGate(false, TriggerMode::ReleaseOpenKey, 0, 0);
+    swallowed_mouse_vk_.store(0, std::memory_order_release);
+    post_hwnd_.store(nullptr, std::memory_order_release);
 
+    // 1. Unhook LL keyboard/mouse FIRST by terminating the dedicated hook thread immediately.
+    if (hook_thread_.joinable()) {
+        const DWORD tid = hook_tid_.load(std::memory_order_acquire);
+        if (tid != 0) {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+        hook_thread_.join();
+    }
+
+    // 2. Wake & join macro worker thread (interruptible wait, exits immediately).
     worker_stop_.store(true, std::memory_order_release);
     job_cv_.notify_all();
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
 
-    if (kbd_hook_) {
-        UnhookWindowsHookEx(kbd_hook_);
-        kbd_hook_ = nullptr;
-    }
-    if (mouse_hook_) {
-        UnhookWindowsHookEx(mouse_hook_);
-        mouse_hook_ = nullptr;
-    }
+    // 3. Tear down RawInput + message window.
     if (msg_hwnd_) {
         RAWINPUTDEVICE rid{};
         rid.usUsagePage = 0x01;
@@ -110,17 +179,42 @@ void InputEngine::Shutdown() {
         UnregisterClassW(kInputMsgClass, hinst_);
         class_registered_ = false;
     }
-    if (g_self_ == this) g_self_ = nullptr;
+    InputEngine* expected = this;
+    g_self_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 }
 
 void InputEngine::ApplyConfig(const AppConfig& cfg) {
     open_key_vk_.store(cfg.open_key_vk ? cfg.open_key_vk : VK_LCONTROL, std::memory_order_relaxed);
     open_key_down_.store(false, std::memory_order_relaxed);
+    custom_confirm_down_.store(false, std::memory_order_relaxed);
     loadout_scan_vk_.store(cfg.loadout_scan_hotkey_vk, std::memory_order_relaxed);
+    loadout_key_down_.store(false, std::memory_order_relaxed);
     for (size_t i = 0; i < 6; ++i) {
         const UINT vk = cfg.custom_slots[i].hotkey_enabled ? cfg.custom_slots[i].hotkey_vk : 0;
         custom_slot_vks_[i].store(vk, std::memory_order_relaxed);
         custom_slot_down_[i].store(false, std::memory_order_relaxed);
+    }
+}
+
+void InputEngine::SyncStuckKeyStates() {
+    if (open_key_down_.load(std::memory_order_relaxed) &&
+        !IsKeyPhysicallyDown(open_key_vk_.load(std::memory_order_relaxed))) {
+        open_key_down_.store(false, std::memory_order_release);
+        HD2_DLOG("INPUT", "Recovered stuck open_key_down_ latch");
+    }
+    if (custom_confirm_down_.load(std::memory_order_relaxed) &&
+        !IsKeyPhysicallyDown(wheel_custom_vk_.load(std::memory_order_relaxed))) {
+        custom_confirm_down_.store(false, std::memory_order_release);
+    }
+    if (loadout_key_down_.load(std::memory_order_relaxed) &&
+        !IsKeyPhysicallyDown(loadout_scan_vk_.load(std::memory_order_relaxed))) {
+        loadout_key_down_.store(false, std::memory_order_release);
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        if (custom_slot_down_[i].load(std::memory_order_relaxed) &&
+            !IsKeyPhysicallyDown(custom_slot_vks_[i].load(std::memory_order_relaxed))) {
+            custom_slot_down_[i].store(false, std::memory_order_release);
+        }
     }
 }
 
@@ -130,6 +224,7 @@ void InputEngine::SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom
         wheel_gate_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
     } else {
         wheel_gate_deadline_ms_.store(0, std::memory_order_release);
+        custom_confirm_down_.store(false, std::memory_order_release);
     }
     wheel_trigger_mode_.store(static_cast<int>(mode), std::memory_order_relaxed);
     wheel_custom_vk_.store(custom_vk, std::memory_order_relaxed);
@@ -148,7 +243,7 @@ void InputEngine::EnqueueMacro(MacroJob job) {
 }
 
 LRESULT CALLBACK InputEngine::MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    InputEngine* self = g_self_;
+    InputEngine* self = g_self_.load(std::memory_order_acquire);
     switch (msg) {
         case WM_INPUT:
             if (self) self->HandleRawInput(reinterpret_cast<HRAWINPUT>(lp));
@@ -189,10 +284,30 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
 }
 
 LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) {
-    InputEngine* self = g_self_;
+    InputEngine* self = g_self_.load(std::memory_order_acquire);
     if (code == HC_ACTION && self && lp != 0) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-        if ((info->flags & LLMHF_INJECTED) == 0 && self->msg_hwnd_) {
+        HWND target_hwnd = self->post_hwnd_.load(std::memory_order_acquire);
+        if ((info->flags & LLMHF_INJECTED) == 0 && target_hwnd) {
+            // Pair a previously swallowed confirm mouse DOWN with its matching UP.
+            UINT btn_up_vk = 0;
+            if (wp == WM_LBUTTONUP) btn_up_vk = VK_LBUTTON;
+            else if (wp == WM_RBUTTONUP) btn_up_vk = VK_RBUTTON;
+            else if (wp == WM_MBUTTONUP) btn_up_vk = VK_MBUTTON;
+            else if (wp == WM_XBUTTONUP) {
+                const WORD xbtn = HIWORD(info->mouseData);
+                btn_up_vk = (xbtn == XBUTTON1) ? VK_XBUTTON1 : ((xbtn == XBUTTON2) ? VK_XBUTTON2 : 0);
+            }
+            if (btn_up_vk != 0) {
+                const UINT swallowed = self->swallowed_mouse_vk_.load(std::memory_order_acquire);
+                if (swallowed == btn_up_vk) {
+                    self->swallowed_mouse_vk_.store(0, std::memory_order_release);
+                    if (GetTickCount64() < self->swallowed_mouse_deadline_ms_.load(std::memory_order_acquire)) {
+                        return 1;
+                    }
+                }
+            }
+
             // Map mouse button down events to VK for unified confirm & custom hotkey support.
             UINT btn_vk = 0;
             if (wp == WM_LBUTTONDOWN) btn_vk = VK_LBUTTON;
@@ -204,9 +319,10 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
             }
 
             if (btn_vk != 0) {
+                const uint64_t now = GetTickCount64();
                 // 1. Surgical swallow ONLY for the configured confirm mouse button while wheel is open!
                 if (self->wheel_gate_active_.load(std::memory_order_acquire) &&
-                    GetTickCount64() < self->wheel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                    now < self->wheel_gate_deadline_ms_.load(std::memory_order_acquire)) {
                     const auto tm = static_cast<TriggerMode>(self->wheel_trigger_mode_.load(std::memory_order_relaxed));
                     const bool is_confirm_btn =
                         (tm == TriggerMode::MouseLeft && btn_vk == VK_LBUTTON) ||
@@ -215,14 +331,16 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
                         (tm == TriggerMode::MouseX1 && btn_vk == VK_XBUTTON1) ||
                         (tm == TriggerMode::MouseX2 && btn_vk == VK_XBUTTON2);
                     if (is_confirm_btn) {
-                        PostMessageW(self->msg_hwnd_, kWmWheelConfirm, 0, 0);
+                        self->swallowed_mouse_deadline_ms_.store(now + 3000, std::memory_order_release);
+                        self->swallowed_mouse_vk_.store(btn_vk, std::memory_order_release);
+                        PostMessageW(target_hwnd, kWmWheelConfirm, 0, 0);
                         return 1;  // Swallow click so it doesn't fire weapon / ADS
                     }
                 } else {
                     // 2. Check custom slot hotkeys bound to mouse side/middle buttons (never swallow)
                     for (size_t i = 0; i < 6; ++i) {
                         if (self->custom_slot_vks_[i].load(std::memory_order_relaxed) == btn_vk) {
-                            PostMessageW(self->msg_hwnd_, kWmCustomSlot, static_cast<WPARAM>(i), 0);
+                            PostMessageW(target_hwnd, kWmCustomSlot, static_cast<WPARAM>(i), 0);
                             break;
                         }
                     }
@@ -234,34 +352,42 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
 }
 
 LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM lp) {
-    InputEngine* self = g_self_;
+    InputEngine* self = g_self_.load(std::memory_order_acquire);
     if (code == HC_ACTION && self && lp != 0) {
         const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
-        if ((info->flags & LLKHF_INJECTED) == 0 && self->msg_hwnd_) {
+        HWND target_hwnd = self->post_hwnd_.load(std::memory_order_acquire);
+        if ((info->flags & LLKHF_INJECTED) == 0 && target_hwnd) {
             const bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             const bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
             const UINT vk = info->vkCode;
 
+            // Always release custom_confirm_down_ latch when that key comes back up.
+            const UINT confirm_vk = self->wheel_custom_vk_.load(std::memory_order_relaxed);
+            if (is_up && confirm_vk != 0 && vk == confirm_vk) {
+                self->custom_confirm_down_.store(false, std::memory_order_release);
+            }
+
             // Open-wheel key (e.g. Left Ctrl) — NEVER swallow so game opens/closes its own stratagem list naturally!
             if (vk == self->open_key_vk_.load(std::memory_order_relaxed)) {
                 if (is_down && !self->open_key_down_.exchange(true, std::memory_order_acq_rel)) {
-                    PostMessageW(self->msg_hwnd_, kWmOpenKey, 1, 0);
+                    PostMessageW(target_hwnd, kWmOpenKey, 1, 0);
                 } else if (is_up && self->open_key_down_.exchange(false, std::memory_order_acq_rel)) {
-                    PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
+                    PostMessageW(target_hwnd, kWmOpenKey, 0, 0);
                 }
             } else if (is_down &&
+                       confirm_vk != 0 && vk == confirm_vk &&
                        self->wheel_gate_active_.load(std::memory_order_acquire) &&
                        GetTickCount64() < self->wheel_gate_deadline_ms_.load(std::memory_order_acquire) &&
-                       static_cast<TriggerMode>(self->wheel_trigger_mode_.load(std::memory_order_relaxed)) == TriggerMode::CustomKey &&
-                       vk == self->wheel_custom_vk_.load(std::memory_order_relaxed) && vk != 0) {
-                PostMessageW(self->msg_hwnd_, kWmWheelConfirm, 0, 0);
-                // Don't swallow movement keys; swallow only dedicated non-WASD confirm keys if desired -> safe to observe only.
+                       static_cast<TriggerMode>(self->wheel_trigger_mode_.load(std::memory_order_relaxed)) == TriggerMode::CustomKey) {
+                if (!self->custom_confirm_down_.exchange(true, std::memory_order_acq_rel)) {
+                    PostMessageW(target_hwnd, kWmWheelConfirm, 0, 0);
+                }
             } else {
                 // Loadout scan hotkey (default F8)
                 const UINT scan_vk = self->loadout_scan_vk_.load(std::memory_order_relaxed);
                 if (scan_vk != 0 && vk == scan_vk) {
                     if (is_down && !self->loadout_key_down_.exchange(true, std::memory_order_acq_rel)) {
-                        PostMessageW(self->msg_hwnd_, kWmLoadoutScan, 0, 0);
+                        PostMessageW(target_hwnd, kWmLoadoutScan, 0, 0);
                     } else if (is_up) {
                         self->loadout_key_down_.store(false, std::memory_order_release);
                     }
@@ -271,7 +397,7 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                     const UINT cvk = self->custom_slot_vks_[i].load(std::memory_order_relaxed);
                     if (cvk != 0 && vk == cvk) {
                         if (is_down && !self->custom_slot_down_[i].exchange(true, std::memory_order_acq_rel)) {
-                            PostMessageW(self->msg_hwnd_, kWmCustomSlot, static_cast<WPARAM>(i), 0);
+                            PostMessageW(target_hwnd, kWmCustomSlot, static_cast<WPARAM>(i), 0);
                         } else if (is_up) {
                             self->custom_slot_down_[i].store(false, std::memory_order_release);
                         }
@@ -304,6 +430,14 @@ bool InputEngine::SendHardwareKey(const HardwareScanKey& hk, bool key_up, DWORD&
 }
 
 void InputEngine::WorkerLoop() {
+    auto wait_ms = [&](int ms) -> bool {
+        if (ms <= 0) return !worker_stop_.load(std::memory_order_acquire);
+        std::unique_lock<std::mutex> lk(job_mtx_);
+        return !job_cv_.wait_for(lk, std::chrono::milliseconds(ms), [&]() {
+            return worker_stop_.load(std::memory_order_acquire);
+        });
+    };
+
     while (!worker_stop_.load(std::memory_order_acquire)) {
         MacroJob job;
         {
@@ -317,6 +451,10 @@ void InputEngine::WorkerLoop() {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
+        const int hold_ms = std::clamp(job.key_hold_ms, 10, 250);
+        const int gap_ms = std::clamp(job.key_gap_ms, 10, 250);
+        const int post_open_ms = std::clamp(job.post_open_delay_ms, 10, 300);
+
         const HardwareScanKey open_hk = VkToHardwareScanKey(job.open_key_vk);
         const HardwareScanKey dir_hks[4] = {
             VkToHardwareScanKey(job.dir_up_vk),
@@ -325,7 +463,12 @@ void InputEngine::WorkerLoop() {
             VkToHardwareScanKey(job.dir_right_vk),
         };
 
+        auto fg_allowed = [&]() -> bool {
+            return !job.require_game_fg || IsForegroundHelldivers2();
+        };
+
         bool ok = true;
+        bool aborted_focus = false;
         DWORD gle = 0;
         bool open_key_pressed_by_us = false;
 
@@ -337,20 +480,27 @@ void InputEngine::WorkerLoop() {
             }
         };
 
-        if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) {
-            Sleep(static_cast<DWORD>(job.post_open_delay_ms));
-            if (SendHardwareKey(open_hk, false, gle)) {
+        if (!fg_allowed()) {
+            ok = false;
+            aborted_focus = true;
+        } else if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) {
+            if (!wait_ms(post_open_ms) || !fg_allowed()) {
+                ok = false;
+                aborted_focus = !worker_stop_.load(std::memory_order_acquire);
+            } else if (SendHardwareKey(open_hk, false, gle)) {
                 open_key_pressed_by_us = true;
-                Sleep(static_cast<DWORD>(job.post_open_delay_ms));
+                if (!wait_ms(post_open_ms)) ok = false;
             } else {
                 ok = false;
             }
         } else if (job.open_action == MacroOpenAction::TapToggleOpenKey) {
-            Sleep(static_cast<DWORD>(job.post_open_delay_ms));
-            if (SendHardwareKey(open_hk, false, gle)) {
-                Sleep(static_cast<DWORD>(job.key_hold_ms));
+            if (!wait_ms(post_open_ms) || !fg_allowed()) {
+                ok = false;
+                aborted_focus = !worker_stop_.load(std::memory_order_acquire);
+            } else if (SendHardwareKey(open_hk, false, gle)) {
+                wait_ms(hold_ms);
                 SendHardwareKey(open_hk, true, gle);
-                Sleep(static_cast<DWORD>(job.post_open_delay_ms));
+                if (!wait_ms(post_open_ms)) ok = false;
             } else {
                 ok = false;
             }
@@ -362,33 +512,50 @@ void InputEngine::WorkerLoop() {
                     ok = false;
                     break;
                 }
-                const HardwareScanKey& hk = dir_hks[static_cast<size_t>(job.code[i])];
+                if (!fg_allowed()) {
+                    ok = false;
+                    aborted_focus = true;
+                    break;
+                }
+                const size_t dir_idx = static_cast<size_t>(job.code[i]);
+                if (dir_idx >= 4) {
+                    ok = false;
+                    gle = ERROR_INVALID_DATA;
+                    break;
+                }
+                const HardwareScanKey& hk = dir_hks[dir_idx];
                 if (!SendHardwareKey(hk, false, gle)) {
                     ok = false;
                     break;
                 }
-                Sleep(static_cast<DWORD>(job.key_hold_ms));
+                wait_ms(hold_ms);
                 if (!SendHardwareKey(hk, true, gle)) {
                     ok = false;
                     break;
                 }
                 if (i + 1 < job.code.size()) {
-                    Sleep(static_cast<DWORD>(job.key_gap_ms));
+                    if (!wait_ms(gap_ms)) {
+                        ok = false;
+                        break;
+                    }
                 }
             }
         }
 
         if (open_key_pressed_by_us) {
-            Sleep(static_cast<DWORD>(job.key_gap_ms));
+            if (!worker_stop_.load(std::memory_order_acquire)) {
+                wait_ms(gap_ms);
+            }
             ensure_release();
         }
 
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0).count();
+        std::string status = ok ? "OK" : (aborted_focus ? "ABORT_FOCUS_LOST" : ("FAIL gle=" + std::to_string(gle)));
+        std::string info = job.label + " [" + CodeToString(job.code) + "] " + status +
+                           " (" + std::to_string(static_cast<int>(ms)) + "ms)";
+        HD2_DLOG("MACRO", info);
         if (cb_.on_macro_done) {
-            std::string info = job.label + " [" + CodeToString(job.code) + "] " +
-                               (ok ? "OK" : ("FAIL gle=" + std::to_string(gle))) +
-                               " (" + std::to_string(static_cast<int>(ms)) + "ms)";
             cb_.on_macro_done(ok, info);
         }
     }

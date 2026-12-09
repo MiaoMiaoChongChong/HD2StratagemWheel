@@ -60,6 +60,7 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"only_in_game", cfg.only_in_game},
         {"hud_always_visible_poll", cfg.hud_always_visible_poll},
         {"auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start},
+        {"debug_log_enabled", cfg.debug_log_enabled},
         {"wheel_deadzone_px", cfg.wheel_deadzone_px},
         {"wheel_max_radius_px", cfg.wheel_max_radius_px},
         {"wheel_scale", cfg.wheel_scale},
@@ -76,27 +77,42 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
     };
 }
 
+namespace {
+
+template <typename T>
+T SafeJsonValue(const nlohmann::json& j, const char* key, const T& fallback) {
+    auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return fallback;
+    try {
+        return it->get<T>();
+    } catch (...) {
+        return fallback;
+    }
+}
+
+}  // namespace
+
 void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     if (!j.is_object()) return;
 
-    const std::string mode_str = j.value("wheel_source_mode", "dynamic_hud");
+    const std::string mode_str = SafeJsonValue<std::string>(j, "wheel_source_mode", "dynamic_hud");
     cfg.wheel_source_mode = (mode_str == "loadout_4_plus_6")
                                 ? WheelSourceMode::Loadout4Plus6
                                 : WheelSourceMode::DynamicHud;
 
-    cfg.open_key_vk = j.value("open_key_vk", cfg.open_key_vk);
+    cfg.open_key_vk = SafeJsonValue<UINT>(j, "open_key_vk", cfg.open_key_vk);
     if (cfg.open_key_vk == 0) cfg.open_key_vk = VK_LCONTROL;
 
-    const std::string beh = j.value("open_key_behavior", "hold");
+    const std::string beh = SafeJsonValue<std::string>(j, "open_key_behavior", "hold");
     cfg.open_key_behavior = (beh == "toggle") ? OpenKeyBehavior::Toggle : OpenKeyBehavior::Hold;
 
-    const int tm = j.value("trigger_mode", static_cast<int>(cfg.trigger_mode));
+    const int tm = SafeJsonValue<int>(j, "trigger_mode", static_cast<int>(cfg.trigger_mode));
     if (tm >= 0 && tm <= static_cast<int>(TriggerMode::CustomKey)) {
         cfg.trigger_mode = static_cast<TriggerMode>(tm);
     }
-    cfg.trigger_custom_vk = j.value("trigger_custom_vk", cfg.trigger_custom_vk);
+    cfg.trigger_custom_vk = SafeJsonValue<UINT>(j, "trigger_custom_vk", cfg.trigger_custom_vk);
 
-    const int dp = j.value("direction_preset", static_cast<int>(cfg.direction_preset));
+    const int dp = SafeJsonValue<int>(j, "direction_preset", static_cast<int>(cfg.direction_preset));
     if (dp >= 0 && dp <= static_cast<int>(DirectionKeyPreset::Custom)) {
         cfg.direction_preset = static_cast<DirectionKeyPreset>(dp);
     }
@@ -112,26 +128,30 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         cfg.dir_left_vk = 'A';
         cfg.dir_right_vk = 'D';
     } else {
-        cfg.dir_up_vk = j.value("dir_up_vk", cfg.dir_up_vk);
-        cfg.dir_down_vk = j.value("dir_down_vk", cfg.dir_down_vk);
-        cfg.dir_left_vk = j.value("dir_left_vk", cfg.dir_left_vk);
-        cfg.dir_right_vk = j.value("dir_right_vk", cfg.dir_right_vk);
+        cfg.dir_up_vk = SafeJsonValue<UINT>(j, "dir_up_vk", cfg.dir_up_vk);
+        cfg.dir_down_vk = SafeJsonValue<UINT>(j, "dir_down_vk", cfg.dir_down_vk);
+        cfg.dir_left_vk = SafeJsonValue<UINT>(j, "dir_left_vk", cfg.dir_left_vk);
+        cfg.dir_right_vk = SafeJsonValue<UINT>(j, "dir_right_vk", cfg.dir_right_vk);
     }
 
-    cfg.key_hold_ms = std::clamp(j.value("key_hold_ms", cfg.key_hold_ms), 12, 150);
-    cfg.key_gap_ms = std::clamp(j.value("key_gap_ms", cfg.key_gap_ms), 12, 150);
-    cfg.post_open_delay_ms = std::clamp(j.value("post_open_delay_ms", cfg.post_open_delay_ms), 15, 200);
-    cfg.hud_settle_delay_ms = std::clamp(j.value("hud_settle_delay_ms", cfg.hud_settle_delay_ms), 50, 500);
+    cfg.key_hold_ms = std::clamp(SafeJsonValue<int>(j, "key_hold_ms", cfg.key_hold_ms), 12, 150);
+    cfg.key_gap_ms = std::clamp(SafeJsonValue<int>(j, "key_gap_ms", cfg.key_gap_ms), 12, 150);
+    cfg.post_open_delay_ms = std::clamp(SafeJsonValue<int>(j, "post_open_delay_ms", cfg.post_open_delay_ms), 15, 200);
+    cfg.hud_settle_delay_ms = std::clamp(SafeJsonValue<int>(j, "hud_settle_delay_ms", cfg.hud_settle_delay_ms), 50, 500);
 
-    cfg.only_in_game = j.value("only_in_game", cfg.only_in_game);
-    cfg.hud_always_visible_poll = j.value("hud_always_visible_poll", cfg.hud_always_visible_poll);
-    cfg.auto_sync_wiki_on_start = j.value("auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
+    cfg.only_in_game = SafeJsonValue<bool>(j, "only_in_game", cfg.only_in_game);
+    cfg.hud_always_visible_poll = SafeJsonValue<bool>(j, "hud_always_visible_poll", cfg.hud_always_visible_poll);
+    cfg.auto_sync_wiki_on_start = SafeJsonValue<bool>(j, "auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
+    cfg.debug_log_enabled = SafeJsonValue<bool>(j, "debug_log_enabled", cfg.debug_log_enabled);
 
-    cfg.wheel_deadzone_px = std::clamp(j.value("wheel_deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
-    cfg.wheel_max_radius_px = std::clamp(j.value("wheel_max_radius_px", cfg.wheel_max_radius_px),
-                                         cfg.wheel_deadzone_px + 20.0f, 280.0f);
-    cfg.wheel_scale = std::clamp(j.value("wheel_scale", cfg.wheel_scale), 0.65f, 1.60f);
-    cfg.wheel_opacity = std::clamp(j.value("wheel_opacity", cfg.wheel_opacity), 0.35f, 1.00f);
+    const float dz = SafeJsonValue<float>(j, "wheel_deadzone_px", cfg.wheel_deadzone_px);
+    cfg.wheel_deadzone_px = std::isfinite(dz) ? std::clamp(dz, 10.0f, 120.0f) : 30.0f;
+    const float mr = SafeJsonValue<float>(j, "wheel_max_radius_px", cfg.wheel_max_radius_px);
+    cfg.wheel_max_radius_px = std::isfinite(mr) ? std::clamp(mr, cfg.wheel_deadzone_px + 20.0f, 280.0f) : 128.0f;
+    const float sc = SafeJsonValue<float>(j, "wheel_scale", cfg.wheel_scale);
+    cfg.wheel_scale = std::isfinite(sc) ? std::clamp(sc, 0.65f, 1.60f) : 1.0f;
+    const float op = SafeJsonValue<float>(j, "wheel_opacity", cfg.wheel_opacity);
+    cfg.wheel_opacity = std::isfinite(op) ? std::clamp(op, 0.35f, 1.00f) : 0.88f;
 
     if (j.contains("loadout_slots") && j["loadout_slots"].is_array()) {
         const auto& arr = j["loadout_slots"];
@@ -144,19 +164,22 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         const auto& arr = j["custom_slots"];
         for (size_t i = 0; i < 6 && i < arr.size(); ++i) {
             if (!arr[i].is_object()) continue;
-            cfg.custom_slots[i].stratagem_id = arr[i].value("stratagem_id", cfg.custom_slots[i].stratagem_id);
-            cfg.custom_slots[i].hotkey_vk = arr[i].value("hotkey_vk", cfg.custom_slots[i].hotkey_vk);
-            cfg.custom_slots[i].hotkey_enabled = arr[i].value("hotkey_enabled", cfg.custom_slots[i].hotkey_enabled);
+            cfg.custom_slots[i].stratagem_id =
+                SafeJsonValue<std::string>(arr[i], "stratagem_id", cfg.custom_slots[i].stratagem_id);
+            cfg.custom_slots[i].hotkey_vk =
+                SafeJsonValue<UINT>(arr[i], "hotkey_vk", cfg.custom_slots[i].hotkey_vk);
+            cfg.custom_slots[i].hotkey_enabled =
+                SafeJsonValue<bool>(arr[i], "hotkey_enabled", cfg.custom_slots[i].hotkey_enabled);
         }
     }
 
-    cfg.loadout_scan_hotkey_vk = j.value("loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
+    cfg.loadout_scan_hotkey_vk = SafeJsonValue<UINT>(j, "loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
     if (j.contains("loadout_anchor_rect") && j["loadout_anchor_rect"].is_object()) {
         const auto& r = j["loadout_anchor_rect"];
-        cfg.loadout_anchor_rect.x = r.value("x", 0);
-        cfg.loadout_anchor_rect.y = r.value("y", 0);
-        cfg.loadout_anchor_rect.w = r.value("w", 0);
-        cfg.loadout_anchor_rect.h = r.value("h", 0);
+        cfg.loadout_anchor_rect.x = std::clamp(SafeJsonValue<int>(r, "x", 0), -16384, 16384);
+        cfg.loadout_anchor_rect.y = std::clamp(SafeJsonValue<int>(r, "y", 0), -16384, 16384);
+        cfg.loadout_anchor_rect.w = std::clamp(SafeJsonValue<int>(r, "w", 0), 0, 8192);
+        cfg.loadout_anchor_rect.h = std::clamp(SafeJsonValue<int>(r, "h", 0), 0, 8192);
     }
 }
 
@@ -187,8 +210,10 @@ bool SaveConfigFile(const std::filesystem::path& path, const AppConfig& cfg, std
             err_out = "Cannot open temp config file for writing";
             return false;
         }
-        ofs << ConfigToJson(cfg).dump(2);
+        ofs << ConfigToJson(cfg).dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
         if (!ofs.good()) {
+            ofs.close();
+            DeleteFileW(tmp.c_str());
             err_out = "Failed writing config file";
             return false;
         }

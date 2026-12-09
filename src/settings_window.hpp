@@ -5,16 +5,19 @@
 #include <WebView2.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace hd2 {
 
 class SettingsWindow {
 public:
     using MessageHandler = std::function<void(const std::string& json_utf8)>;
-    using TrayForwarder = std::function<void(UINT msg, WPARAM wp, LPARAM lp)>;
+    using WindowForwarder = std::function<bool(UINT msg, WPARAM wp, LPARAM lp)>;
 
     SettingsWindow() = default;
     ~SettingsWindow();
@@ -26,12 +29,15 @@ public:
                     HICON icon,
                     const std::filesystem::path& html_path,
                     MessageHandler on_web_message,
-                    TrayForwarder on_tray_or_cmd,
+                    WindowForwarder on_window_msg,
                     std::string& err_out);
 
     void ShowAndFocus();
     void HideToTray();
     bool IsVisible() const;
+
+    // Called once the UI SPA posts its "init" handshake so queued messages are flushed safely.
+    void MarkUiReady();
 
     // Sends JSON payload to the WebView2 SPA via PostWebMessageAsJson.
     void PostJsonToUi(const std::string& json_utf8);
@@ -50,14 +56,17 @@ private:
     bool class_registered_ = false;
     std::filesystem::path html_path_;
     MessageHandler on_web_message_;
-    TrayForwarder on_tray_or_cmd_;
+    WindowForwarder on_window_msg_;
+
+    std::shared_ptr<std::atomic<bool>> alive_;
 
     Microsoft::WRL::ComPtr<ICoreWebView2Environment> env_;
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     EventRegistrationToken web_msg_token_{};
     bool webview_ready_ = false;
-    std::string pending_json_;
+    bool ui_script_ready_ = false;
+    std::vector<std::string> pending_json_queue_;
 };
 
 }  // namespace hd2

@@ -57,6 +57,7 @@ private:
     RECT monitor_rect_{};
     float sdr_white_nits_ = 240.0f;
     float lut_built_for_nits_ = -1.0f;
+    bool has_valid_frame_ = false;
     std::array<uint8_t, 65536> fp16_to_srgb_lut_{};
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;

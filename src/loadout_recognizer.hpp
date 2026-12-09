@@ -6,6 +6,7 @@
 
 #include <array>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,8 +31,9 @@ public:
     void CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
                    const std::string& stratagem_id, const BgraImage& icon);
 
-    // Returns cached icon if available.
-    const BgraImage* GetCachedIcon(const std::string& stratagem_id) const;
+    // Thread-safe copy of a cached icon if available.
+    bool CopyCachedIcon(const std::string& stratagem_id, BgraImage& out_icon) const;
+    int CachedIconCount() const;
 
     // Scans a full-screen Hellpod Loadout capture to locate the 4 carried stratagems.
     // Uses calibrated anchor_rect if valid, or attempts multi-scale calibration against cached reinforce icon.
@@ -49,6 +51,9 @@ private:
     };
 
     static std::array<float, 32 * 32 * 3> BuildFeature(const BgraImage& img);
+    static std::array<float, 32 * 32 * 3> BuildFeatureFromRect(const BgraImage& src, int x, int y, int w, int h);
+
+    mutable std::mutex cache_mtx_;
     std::unordered_map<std::string, IconFeature> icon_cache_;
 };
 

@@ -33,6 +33,7 @@ struct MacroJob {
     int key_gap_ms = 30;
     int post_open_delay_ms = 35;
     MacroOpenAction open_action = MacroOpenAction::HoldOpenKeyDuring;
+    bool require_game_fg = true;
     std::string label;
 };
 
@@ -59,6 +60,9 @@ public:
     // Refreshes atomic hook filter settings from current AppConfig (call from main thread after config edit).
     void ApplyConfig(const AppConfig& cfg);
 
+    // Reconciles latched key-down flags with physical OS key state (recovers from missed WM_KEYUP across UAC/UIPI).
+    void SyncStuckKeyStates();
+
     // Controls whether wheel-confirm click/key swallowing is currently active (with hard safety timeout).
     void SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom_vk, uint64_t max_duration_ms = 12000);
 
@@ -74,17 +78,26 @@ private:
     static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wp, LPARAM lp);
 
+    void HookThreadLoop();
     void HandleRawInput(HRAWINPUT hraw);
     void WorkerLoop();
     static bool SendHardwareKey(const HardwareScanKey& hk, bool key_up, DWORD& err_out);
 
-    static inline InputEngine* g_self_ = nullptr;
+    static inline std::atomic<InputEngine*> g_self_{nullptr};
 
     HINSTANCE hinst_ = nullptr;
     HWND msg_hwnd_ = nullptr;
+    std::atomic<HWND> post_hwnd_{nullptr};
     bool class_registered_ = false;
-    HHOOK kbd_hook_ = nullptr;
-    HHOOK mouse_hook_ = nullptr;
+
+    // Dedicated ultra-lightweight thread for WH_KEYBOARD_LL and WH_MOUSE_LL so UI/WebView/capture never stalls hooks.
+    std::thread hook_thread_;
+    std::atomic<DWORD> hook_tid_{0};
+    std::mutex hook_init_mtx_;
+    std::condition_variable hook_init_cv_;
+    bool hook_init_done_ = false;
+    bool hook_init_ok_ = false;
+    std::string hook_init_err_;
 
     InputCallbacks cb_{};
 
@@ -97,6 +110,11 @@ private:
     std::atomic<int> wheel_trigger_mode_{static_cast<int>(TriggerMode::ReleaseOpenKey)};
     std::atomic<UINT> wheel_custom_vk_{0};
     std::atomic<uint64_t> wheel_gate_deadline_ms_{0};
+    std::atomic<bool> custom_confirm_down_{false};
+
+    // Pairs swallowed mouse button DOWN with its matching UP so the game never receives an orphaned release.
+    std::atomic<UINT> swallowed_mouse_vk_{0};
+    std::atomic<uint64_t> swallowed_mouse_deadline_ms_{0};
 
     std::array<std::atomic<UINT>, 6> custom_slot_vks_{};
     std::array<std::atomic<bool>, 6> custom_slot_down_{};

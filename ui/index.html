@@ -361,13 +361,13 @@
         <div class="row">
           <div class="row-label">
             <div class="name">轮盘确认呼叫时机</div>
-            <div class="sub">选择鼠标点按确认时，会自动拦截该次鼠标点击防止游戏内误开枪/误开镜</div>
+            <div class="sub">选择鼠标点按确认时，会自动拦截该次鼠标点击防止游戏内误开枪/误瞄准/误开镜</div>
           </div>
           <select id="selTriggerMode" onchange="onTriggerModeChange(); markDirty()">
             <option value="0">滑向目标 + 松开呼出键（点按模式下为再次点按）</option>
             <option value="1">滑向目标 + 点击鼠标左键（防误开枪）</option>
-            <option value="2">滑向目标 + 点击鼠标右键（防误开镜）</option>
-            <option value="3">滑向目标 + 点击鼠标中键</option>
+            <option value="2">滑向目标 + 点击鼠标右键（防误瞄准）</option>
+            <option value="3">滑向目标 + 点击鼠标中键（防误开镜）</option>
             <option value="4">滑向目标 + 点击鼠标侧键 X1</option>
             <option value="5">滑向目标 + 点击鼠标侧键 X2</option>
             <option value="6">滑向目标 + 按下自定义确认键</option>
@@ -430,6 +430,13 @@
             <div class="sub">若你在游戏设置里开了「战备列表：常显」，开启此项可后台静默刷新，按 Ctrl 零延迟出最新轮盘</div>
           </div>
           <input id="chkHudPoll" type="checkbox" onchange="markDirty()" />
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name">启用调试日志文件（debug.log）</div>
+            <div class="sub">默认关闭（零磁盘 I/O）；排查闪退、抓帧或发键异常时打开，日志自动写入程序同级目录 debug.log（上限 4MB 自动轮转）</div>
+          </div>
+          <input id="chkDebugLog" type="checkbox" onchange="markDirty()" />
         </div>
         <div class="row">
           <div class="row-label"><div class="name">中心死区半径：<span id="lblDeadzone">30</span> px</div><div class="sub">未滑出死区即松手则取消呼叫</div></div>
@@ -551,6 +558,16 @@ let state = {
 };
 let recordingTarget = null;
 let newCodeStr = "";
+let formDirty = false;
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 const VK_NAMES = {
   0: "未绑定", 1: "鼠标左键", 2: "鼠标右键", 4: "鼠标中键", 5: "鼠标侧键X1", 6: "鼠标侧键X2",
@@ -588,7 +605,7 @@ function switchTab(id, btn) {
   document.getElementById("tab-" + id).classList.add("active");
   if (btn) btn.classList.add("active");
 }
-function markDirty() {}
+function markDirty() { formDirty = true; }
 
 function startRecordKey(field, btnEl, slotIdx = -1) {
   if (recordingTarget && recordingTarget.btn) {
@@ -632,10 +649,12 @@ function finishRecord(vk) {
     if (t.slotIdx >= 0) {
       state.config.custom_slots[t.slotIdx].hotkey_vk = vk;
       state.config.custom_slots[t.slotIdx].hotkey_enabled = true;
+      formDirty = true;
       renderSlots();
     } else {
       state.config[t.field] = vk;
       t.btn.textContent = vkLabel(vk);
+      formDirty = true;
     }
     showToast("已录入按键：" + vkLabel(vk) + "（记得点保存）");
   } else {
@@ -684,6 +703,7 @@ function renderConfigForm() {
   document.getElementById("chkOnlyInGame").checked = !!c.only_in_game;
   document.getElementById("chkHudPoll").checked = !!c.hud_always_visible_poll;
   document.getElementById("chkAutoWiki").checked = !!c.auto_sync_wiki_on_start;
+  document.getElementById("chkDebugLog").checked = !!c.debug_log_enabled;
 
   document.getElementById("rngDeadzone").value = c.wheel_deadzone_px;
   document.getElementById("lblDeadzone").textContent = Math.round(c.wheel_deadzone_px);
@@ -700,8 +720,8 @@ function buildStratagemOptionsHtml(selectedId, excludeMission) {
   for (const s of sorted) {
     if (excludeMission && s.color === "yellow") continue;
     const sel = (s.id === selectedId) ? "selected" : "";
-    const label = `${s.display_name || s.name_en} [${codeToArrows(s.code)}]`;
-    html += `<option value="${s.id}" ${sel}>${label}</option>`;
+    const label = escapeHtml(`${s.display_name || s.name_en} [${codeToArrows(s.code)}]`);
+    html += `<option value="${escapeHtml(s.id)}" ${sel}>${label}</option>`;
   }
   return html;
 }
@@ -716,7 +736,7 @@ function renderSlots() {
     row.className = "slot-row";
     row.style.gridTemplateColumns = "90px 1fr";
     row.innerHTML = `<div style="color:var(--gold);font-weight:600">携带槽位 ${i+1}</div>
-      <select onchange="state.config.loadout_slots[${i}]=this.value">
+      <select onchange="state.config.loadout_slots[${i}]=this.value;markDirty()">
         ${buildStratagemOptionsHtml(c.loadout_slots[i] || "", false)}
       </select>`;
     lBox.appendChild(row);
@@ -729,12 +749,12 @@ function renderSlots() {
     const row = document.createElement("div");
     row.className = "slot-row";
     row.innerHTML = `<div style="color:var(--blue);font-weight:600">自定义 ${i+1}</div>
-      <select onchange="state.config.custom_slots[${i}].stratagem_id=this.value">
+      <select onchange="state.config.custom_slots[${i}].stratagem_id=this.value;markDirty()">
         ${buildStratagemOptionsHtml(sl.stratagem_id || "", false)}
       </select>
-      <button class="key-btn" onclick="startRecordKey('custom', this, ${i})">${vkLabel(sl.hotkey_vk || 0)}</button>
+      <button class="key-btn" onclick="startRecordKey('custom', this, ${i})">${escapeHtml(vkLabel(sl.hotkey_vk || 0))}</button>
       <label style="display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;">
-        <input type="checkbox" ${sl.hotkey_enabled ? "checked" : ""} onchange="state.config.custom_slots[${i}].hotkey_enabled=this.checked" />启用
+        <input type="checkbox" ${sl.hotkey_enabled ? "checked" : ""} onchange="state.config.custom_slots[${i}].hotkey_enabled=this.checked;markDirty()" />启用
       </label>`;
     cBox.appendChild(row);
   }
@@ -750,16 +770,29 @@ function renderDbTable() {
     const hay = `${s.name_zh} ${s.name_en} ${s.code} ${s.id}`.toLowerCase();
     if (q && !hay.includes(q)) continue;
     const tr = document.createElement("tr");
-    const delBtn = (s.source !== "wiki")
-      ? `<button class="btn danger" style="padding:3px 8px;font-size:11.5px" onclick="postNative({type:'delete_custom_stratagem',id:'${s.id}'})">删除</button>`
-      : `<span style="color:var(--muted)">-</span>`;
+    const safeColor = ["red", "blue", "green", "yellow"].includes(s.color) ? s.color : "yellow";
     tr.innerHTML = `
-      <td><strong>${s.name_zh || s.name_en}</strong>${s.name_zh ? `<div style="font-size:11px;color:var(--muted)">${s.name_en}</div>` : ""}</td>
-      <td class="arrows">${codeToArrows(s.code)}</td>
-      <td><span class="badge c-${s.color}">${colorName(s.color)}</span></td>
-      <td style="color:var(--muted)">${s.cooldown || "-"}</td>
-      <td style="color:var(--muted)">${s.source}</td>
-      <td>${delBtn}</td>`;
+      <td><strong>${escapeHtml(s.name_zh || s.name_en)}</strong>${s.name_zh ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(s.name_en)}</div>` : ""}</td>
+      <td class="arrows">${escapeHtml(codeToArrows(s.code))}</td>
+      <td><span class="badge c-${safeColor}">${escapeHtml(colorName(safeColor))}</span></td>
+      <td style="color:var(--muted)">${escapeHtml(s.cooldown || "-")}</td>
+      <td style="color:var(--muted)">${escapeHtml(s.source)}</td>
+      <td></td>`;
+    const opTd = tr.lastElementChild;
+    if (s.source !== "wiki") {
+      const btn = document.createElement("button");
+      btn.className = "btn danger";
+      btn.style.padding = "3px 8px";
+      btn.style.fontSize = "11.5px";
+      btn.textContent = "删除";
+      btn.addEventListener("click", () => postNative({ type: "delete_custom_stratagem", id: s.id }));
+      opTd.appendChild(btn);
+    } else {
+      const span = document.createElement("span");
+      span.style.color = "var(--muted)";
+      span.textContent = "-";
+      opTd.appendChild(span);
+    }
     tbody.appendChild(tr);
   }
 }
@@ -771,40 +804,60 @@ function renderOverview() {
   document.getElementById("dbCountText").textContent = `${state.stratagems.length} 条战备`;
   document.getElementById("lblSyncTime").textContent = st.synced_at_utc || "未同步";
   document.getElementById("lblIconCount").textContent = String(st.cached_icon_count || 0);
+  const syncBtn = document.getElementById("btnSyncWiki");
+  if (syncBtn) {
+    syncBtn.disabled = !!st.wiki_sync_busy;
+    syncBtn.textContent = st.wiki_sync_busy ? "正在连接 Wiki..." : "立即从 Wiki 同步";
+  }
   if (st.last_hud_ms > 0) {
     document.getElementById("hudTimingText").textContent = `抓帧 ${st.last_capture_ms.toFixed(1)}ms · 识别 ${st.last_hud_ms.toFixed(1)}ms · 共 ${state.last_hud_items.length} 项可用`;
   }
 
   const hudBox = document.getElementById("hudItemsBox");
   if (state.last_hud_items && state.last_hud_items.length > 0) {
-    hudBox.innerHTML = state.last_hud_items.map((it, idx) => `
+    hudBox.innerHTML = state.last_hud_items.map((it, idx) => {
+      const safeColor = ["red", "blue", "green", "yellow"].includes(it.color) ? it.color : "yellow";
+      return `
       <div class="hud-chip">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="badge c-${it.color}">#${idx+1} ${it.unknown_new ? "新战备" : "已校验"}</span>
+          <span class="badge c-${safeColor}">#${idx+1} ${it.unknown_new ? "新战备" : "已校验"}</span>
           <span style="font-size:11px;color:var(--muted)">置信 ${Math.round((it.min_score||0)*100)}%</span>
         </div>
-        <div style="font-weight:700;margin:6px 0 3px;">${it.display_name}</div>
-        <div class="arrows">${codeToArrows(it.code)}</div>
-      </div>`).join("");
+        <div style="font-weight:700;margin:6px 0 3px;">${escapeHtml(it.display_name)}</div>
+        <div class="arrows">${escapeHtml(codeToArrows(it.code))}</div>
+      </div>`;
+    }).join("");
   }
 
   const unkCard = document.getElementById("unknownCard");
   const unkList = document.getElementById("unknownList");
-  if (state.unknown_discovered && state.unknown_discovered.length > 0) {
-    unkCard.style.display = "block";
-    unkList.innerHTML = state.unknown_discovered.map((u, idx) => `
-      <div class="row">
-        <div>
-          <span class="badge c-${u.color}">未收录</span>
-          <span class="arrows" style="margin-left:8px;">${codeToArrows(u.code)}</span>
-        </div>
-        <div style="display:flex;gap:8px;">
-          <input id="unkName_${idx}" type="text" placeholder="输入中文名入库" style="width:180px" />
-          <button class="btn primary" onclick="saveDiscovered(${idx},'${u.code}','${u.color}')">一键收录</button>
-        </div>
-      </div>`).join("");
-  } else {
-    unkCard.style.display = "none";
+  const editingUnk = document.activeElement && unkList.contains(document.activeElement);
+  if (!editingUnk) {
+    if (state.unknown_discovered && state.unknown_discovered.length > 0) {
+      unkCard.style.display = "block";
+      unkList.innerHTML = "";
+      state.unknown_discovered.forEach((u, idx) => {
+        const safeColor = ["red", "blue", "green", "yellow"].includes(u.color) ? u.color : "yellow";
+        const row = document.createElement("div");
+        row.className = "row";
+        row.innerHTML = `
+          <div>
+            <span class="badge c-${safeColor}">未收录</span>
+            <span class="arrows" style="margin-left:8px;">${escapeHtml(codeToArrows(u.code))}</span>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <input id="unkName_${idx}" type="text" placeholder="输入中文名入库" style="width:180px" />
+          </div>`;
+        const btn = document.createElement("button");
+        btn.className = "btn primary";
+        btn.textContent = "一键收录";
+        btn.addEventListener("click", () => saveDiscovered(idx, u.code, safeColor));
+        row.lastElementChild.appendChild(btn);
+        unkList.appendChild(row);
+      });
+    } else {
+      unkCard.style.display = "none";
+    }
   }
 
   const logEl = document.getElementById("logBox");
@@ -835,10 +888,12 @@ function saveConfig() {
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
+  c.debug_log_enabled = document.getElementById("chkDebugLog").checked;
   c.wheel_deadzone_px = Number(document.getElementById("rngDeadzone").value);
   c.wheel_scale = Number(document.getElementById("rngScale").value);
   c.wheel_opacity = Number(document.getElementById("rngOpacity").value);
 
+  formDirty = false;
   postNative({ type: "save_config", config: c });
   showToast("设置已保存并立即生效");
 }
@@ -882,14 +937,17 @@ if (window.chrome && window.chrome.webview) {
     const msg = ev.data;
     if (!msg) return;
     if (msg.type === "state") {
-      state.config = msg.config || state.config;
+      const hadConfig = !!state.config;
       state.stratagems = msg.stratagems || state.stratagems;
       state.status = msg.status || state.status;
       state.last_hud_items = msg.last_hud_items || [];
       state.unknown_discovered = msg.unknown_discovered || [];
       state.logs = msg.logs || [];
-      renderConfigForm();
-      renderSlots();
+      if (!hadConfig || (!formDirty && !recordingTarget)) {
+        state.config = msg.config || state.config;
+        renderConfigForm();
+        renderSlots();
+      }
       renderDbTable();
       renderOverview();
     } else if (msg.type === "wiki_sync_done") {

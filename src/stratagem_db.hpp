@@ -2,6 +2,7 @@
 
 #include "types.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -48,10 +49,15 @@ public:
     bool DeleteCustom(std::string_view id);
 
     // Parses raw JSON response from https://helldivers.wiki.gg/api.php?action=cargoquery&tables=Stratagems...
-    // Merges into entries_ while preserving existing Chinese translations and custom user entries.
+    // Merges atomically into entries_ while preserving existing Chinese translations and custom user entries.
     WikiSyncResult MergeWikiCargoJson(const std::string& raw_json);
 
-    // Direct HTTPS GET against helldivers.wiki.gg via WinHTTP (zero external HTTP libs).
+    // Fetches raw Cargo API JSON from helldivers.wiki.gg via WinHTTP (thread-safe static helper, no DB mutation).
+    static bool FetchWikiCargoJson(std::string& out_json,
+                                   std::string& err_out,
+                                   const std::atomic<bool>* cancel_flag = nullptr);
+
+    // Direct HTTPS GET + atomic merge against helldivers.wiki.gg via WinHTTP.
     WikiSyncResult SyncFromHelldiversWiki();
 
 private:
