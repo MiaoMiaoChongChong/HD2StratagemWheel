@@ -27,8 +27,10 @@ public:
                     const std::filesystem::path& html_path,
                     MessageHandler on_web_message,
                     TrayForwarder on_tray_or_cmd,
-                    std::string& err_out);
+                    std::string& err_out,
+                    const std::wstring& initial_title = L"HD2 战备轮盘助手 — 设置面板");
 
+    void SetTitle(const std::wstring& title);
     void ShowAndFocus();
     void HideToTray();
     bool IsVisible() const;

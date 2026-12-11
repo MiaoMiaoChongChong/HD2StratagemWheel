@@ -37,7 +37,8 @@ public:
     // Uses calibrated anchor_rect if valid, or attempts multi-scale calibration against cached reinforce icon.
     LoadoutScanResult RecognizeLoadout(const BgraImage& full_frame,
                                        const RectI& saved_anchor,
-                                       const StratagemDatabase& db) const;
+                                       const StratagemDatabase& db,
+                                       UiLanguage lang = UiLanguage::ZhCn) const;
 
     // Normalized cross-correlation on 32x32 grayscale+RGB descriptor between two icons.
     static float CompareIcons(const BgraImage& a, const BgraImage& b);

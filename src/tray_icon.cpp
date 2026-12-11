@@ -75,9 +75,10 @@ HICON TrayIcon::CreateTacticalIcon(bool& owns_out) {
     return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb) {
+bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb, UiLanguage lang) {
     owner_hwnd_ = owner_hwnd;
     cb_ = std::move(cb);
+    lang_ = lang;
     icon_ = CreateTacticalIcon(owns_icon_);
 
     nid_ = {};
@@ -87,10 +88,20 @@ bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb) {
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kWmTrayCallback;
     nid_.hIcon = icon_;
-    wcsncpy_s(nid_.szTip, L"HD2 战备轮盘助手 (右键菜单 / 双击设置)", _TRUNCATE);
+    const wchar_t* tip = IsEnglish(lang_)
+                             ? L"HD2 Stratagem Wheel (Right-click menu / Click for settings)"
+                             : L"HD2 战备轮盘助手 (右键菜单 / 双击设置)";
+    wcsncpy_s(nid_.szTip, tip, _TRUNCATE);
 
     added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
     return added_;
+}
+
+void TrayIcon::SetLanguage(UiLanguage lang) {
+    lang_ = lang;
+    UpdateTooltip(IsEnglish(lang_)
+                      ? L"HD2 Stratagem Wheel (Right-click menu / Click for settings)"
+                      : L"HD2 战备轮盘助手 (右键菜单 / 双击设置)");
 }
 
 void TrayIcon::Destroy() {
@@ -128,12 +139,16 @@ void TrayIcon::HandleTrayMessage(LPARAM lp, bool is_dynamic_hud_mode) {
     } else if (evt == WM_RBUTTONUP) {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        AppendMenuW(menu, MF_STRING, kCmdOpenSettings, L"打开设置面板");
-        AppendMenuW(menu, MF_STRING, kCmdToggleMode,
-                    is_dynamic_hud_mode ? L"切换轮盘模式 -> 4自带+6自定义" : L"切换轮盘模式 -> 战局实时全识别");
-        AppendMenuW(menu, MF_STRING, kCmdSyncWiki, L"从 helldivers.wiki.gg 同步战备库");
+        const bool en = IsEnglish(lang_);
+        AppendMenuW(menu, MF_STRING, kCmdOpenSettings, en ? L"Open Settings" : L"打开设置面板");
+        const wchar_t* toggle_label = en
+            ? (is_dynamic_hud_mode ? L"Switch Mode -> 4 Loadout + 6 Custom" : L"Switch Mode -> Live HUD Scan")
+            : (is_dynamic_hud_mode ? L"切换轮盘模式 -> 4自带+6自定义" : L"切换轮盘模式 -> 战局实时全识别");
+        AppendMenuW(menu, MF_STRING, kCmdToggleMode, toggle_label);
+        AppendMenuW(menu, MF_STRING, kCmdSyncWiki,
+                    en ? L"Sync Stratagems from helldivers.wiki.gg" : L"从 helldivers.wiki.gg 同步战备库");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdQuit, L"退出程序");
+        AppendMenuW(menu, MF_STRING, kCmdQuit, en ? L"Quit" : L"退出程序");
 
         POINT pt{};
         GetCursorPos(&pt);

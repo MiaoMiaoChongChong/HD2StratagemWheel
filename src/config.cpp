@@ -7,6 +7,7 @@ namespace hd2 {
 
 AppConfig DefaultConfig() {
     AppConfig cfg{};
+    cfg.language = UiLanguage::ZhCn;
     cfg.wheel_source_mode = WheelSourceMode::DynamicHud;
     cfg.open_key_vk = VK_LCONTROL;
     cfg.open_key_behavior = OpenKeyBehavior::Hold;
@@ -43,6 +44,7 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
 
     return nlohmann::json{
         {"schema_version", 1},
+        {"language", LanguageToString(cfg.language)},
         {"wheel_source_mode", cfg.wheel_source_mode == WheelSourceMode::Loadout4Plus6 ? "loadout_4_plus_6" : "dynamic_hud"},
         {"open_key_vk", cfg.open_key_vk},
         {"open_key_behavior", cfg.open_key_behavior == OpenKeyBehavior::Toggle ? "toggle" : "hold"},
@@ -78,6 +80,10 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
 
 void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     if (!j.is_object()) return;
+
+    if (j.contains("language") && j["language"].is_string()) {
+        cfg.language = StringToLanguage(j["language"].get<std::string>());
+    }
 
     const std::string mode_str = j.value("wheel_source_mode", "dynamic_hud");
     cfg.wheel_source_mode = (mode_str == "loadout_4_plus_6")

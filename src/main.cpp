@@ -105,6 +105,22 @@ public:
     std::string pending_wiki_json_body;
     hd2::StratagemDatabase pending_wiki_db_snapshot;
 
+    bool IsEn() const { return hd2::IsEnglish(cfg.language); }
+    const char* Tr(const char* zh, const char* en) const { return IsEn() ? en : zh; }
+    const wchar_t* TrW(const wchar_t* zh, const wchar_t* en) const { return IsEn() ? en : zh; }
+
+    std::wstring SettingsWindowTitle() const {
+        return TrW(L"HD2 战备轮盘助手 — 设置面板", L"HD2 Stratagem Wheel — Settings");
+    }
+
+    void ApplyLanguageToNativeUi() {
+        settings_wnd.SetTitle(SettingsWindowTitle());
+        tray.SetLanguage(cfg.language);
+        if (wheel_active) {
+            RenderWheel();
+        }
+    }
+
     void AddLog(const std::string& msg) {
         std::lock_guard<std::mutex> lk(logs_mtx);
         logs.push_back("[" + TimeStampHms() + "] " + msg);
@@ -126,8 +142,9 @@ public:
             if (!e) return;
             hd2::WheelItem it{};
             it.stratagem_id = e->id;
-            it.display_name = e->DisplayName();
+            it.name_zh = e->name_zh;
             it.name_en = e->name_en;
+            it.display_name = e->DisplayName(cfg.language);
             it.code = e->code;
             it.color = e->color;
             it.db_verified = true;
@@ -239,7 +256,8 @@ public:
             job.key_hold_ms = cfg.key_hold_ms;
             job.key_gap_ms = cfg.key_gap_ms;
             job.post_open_delay_ms = cfg.post_open_delay_ms;
-            job.label = chosen.display_name;
+            const std::string chosen_name = chosen.LocalizedName(cfg.language);
+            job.label = chosen_name;
 
             if (!triggered_by_release_or_2nd_tap) {
                 // Player confirmed via LMB/RMB/CustomKey while game stratagem list is ALREADY open!
@@ -252,7 +270,7 @@ public:
                 job.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
             }
             input.EnqueueMacro(std::move(job));
-            AddLog("轮盘呼叫: " + chosen.display_name + " [" + hd2::CodeToString(chosen.code) + "]");
+            AddLog(std::string(Tr("轮盘呼叫: ", "Wheel call: ")) + chosen_name + " [" + hd2::CodeToString(chosen.code) + "]");
             PushStateToUi();
         }
     }
@@ -280,9 +298,10 @@ public:
         job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
                               ? hd2::MacroOpenAction::TapToggleOpenKey
                               : hd2::MacroOpenAction::HoldOpenKeyDuring;
-        job.label = "快捷槽" + std::to_string(slot_idx + 1) + ":" + e->DisplayName();
+        const std::string strat_name = e->DisplayName(cfg.language);
+        job.label = std::string(Tr("快捷槽", "Slot ")) + std::to_string(slot_idx + 1) + ":" + strat_name;
         input.EnqueueMacro(std::move(job));
-        AddLog("一键快捷呼叫: " + e->DisplayName() + " [" + hd2::CodeToString(e->code) + "]");
+        AddLog(std::string(Tr("一键快捷呼叫: ", "Hotkey call: ")) + strat_name + " [" + hd2::CodeToString(e->code) + "]");
         PushStateToUi();
     }
 
@@ -291,11 +310,11 @@ public:
         if (!IsGameAllowed(&fg)) return;
         const auto cap = capturer.CaptureFullFrame(fg);
         if (!cap.ok || cap.image.Empty()) {
-            AddLog("备战界面截屏失败: " + cap.error);
+            AddLog(std::string(Tr("备战界面截屏失败: ", "Loadout capture failed: ")) + cap.error);
             PushStateToUi();
             return;
         }
-        const auto res = loadout_rec.RecognizeLoadout(cap.image, cfg.loadout_anchor_rect, db);
+        const auto res = loadout_rec.RecognizeLoadout(cap.image, cfg.loadout_anchor_rect, db, cfg.language);
         if (res.calibrated_now && res.anchor_rect.Valid()) {
             cfg.loadout_anchor_rect = res.anchor_rect;
         }
@@ -319,20 +338,21 @@ public:
         st.max_radius_px = cfg.wheel_max_radius_px;
         st.scale = cfg.wheel_scale;
         st.opacity = cfg.wheel_opacity;
+        st.language = cfg.language;
         st.mode_badge = (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud)
-                            ? L"战局实时识别 · 双向校验"
-                            : L"备战 4自带 + 6自定义";
+                            ? TrW(L"战局实时识别 · 双向校验", L"Live HUD Scan · Verified")
+                            : TrW(L"备战 4自带 + 6自定义", L"Loadout 4 + 6 Custom");
         if (wheel_preview_mode) {
-            st.hint_text = L"预览模式（2.5秒后自动隐藏）";
+            st.hint_text = TrW(L"预览模式（2.5秒后自动隐藏）", L"Preview mode (auto-hides in 2.5s)");
         } else {
             switch (cfg.trigger_mode) {
-                case hd2::TriggerMode::ReleaseOpenKey: st.hint_text = L"滑动选区 · 松手呼叫"; break;
-                case hd2::TriggerMode::MouseLeft:      st.hint_text = L"滑动选区 · 点左键呼叫"; break;
-                case hd2::TriggerMode::MouseRight:     st.hint_text = L"滑动选区 · 点右键呼叫"; break;
-                case hd2::TriggerMode::MouseMiddle:    st.hint_text = L"滑动选区 · 点中键呼叫"; break;
-                case hd2::TriggerMode::MouseX1:        st.hint_text = L"滑动选区 · 点侧键X1呼叫"; break;
-                case hd2::TriggerMode::MouseX2:        st.hint_text = L"滑动选区 · 点侧键X2呼叫"; break;
-                case hd2::TriggerMode::CustomKey:      st.hint_text = L"滑动选区 · 按确认键呼叫"; break;
+                case hd2::TriggerMode::ReleaseOpenKey: st.hint_text = TrW(L"滑动选区 · 松手呼叫", L"Move to select · Release to call"); break;
+                case hd2::TriggerMode::MouseLeft:      st.hint_text = TrW(L"滑动选区 · 点左键呼叫", L"Move to select · Left click to call"); break;
+                case hd2::TriggerMode::MouseRight:     st.hint_text = TrW(L"滑动选区 · 点右键呼叫", L"Move to select · Right click to call"); break;
+                case hd2::TriggerMode::MouseMiddle:    st.hint_text = TrW(L"滑动选区 · 点中键呼叫", L"Move to select · Middle click to call"); break;
+                case hd2::TriggerMode::MouseX1:        st.hint_text = TrW(L"滑动选区 · 点侧键X1呼叫", L"Move to select · Click Mouse X1"); break;
+                case hd2::TriggerMode::MouseX2:        st.hint_text = TrW(L"滑动选区 · 点侧键X2呼叫", L"Move to select · Click Mouse X2"); break;
+                case hd2::TriggerMode::CustomKey:      st.hint_text = TrW(L"滑动选区 · 按确认键呼叫", L"Move to select · Press confirm key"); break;
             }
         }
         overlay.Render(st);
@@ -341,7 +361,8 @@ public:
 
     void StartWikiSyncAsync() {
         if (wiki_sync_busy.exchange(true)) return;
-        AddLog("开始直连 helldivers.wiki.gg 同步战备库...");
+        AddLog(Tr("开始直连 helldivers.wiki.gg 同步战备库...",
+                  "Syncing stratagem database from helldivers.wiki.gg..."));
         PushStateToUi();
 
         hd2::StratagemDatabase copy_db = db;
@@ -371,11 +392,17 @@ public:
         if (res.ok) {
             std::string save_err;
             db.SaveToFile(db_path, save_err);
-            AddLog("Wiki 同步成功: 共 " + std::to_string(res.total_count) +
-                   " 条战备 (新增 " + std::to_string(res.added_count) +
-                   ", 更新 " + std::to_string(res.updated_count) + ")");
+            if (IsEn()) {
+                AddLog("Wiki sync complete: " + std::to_string(res.total_count) +
+                       " stratagems (" + std::to_string(res.added_count) +
+                       " added, " + std::to_string(res.updated_count) + " updated)");
+            } else {
+                AddLog("Wiki 同步成功: 共 " + std::to_string(res.total_count) +
+                       " 条战备 (新增 " + std::to_string(res.added_count) +
+                       ", 更新 " + std::to_string(res.updated_count) + ")");
+            }
         } else {
-            AddLog("Wiki 同步失败: " + res.error);
+            AddLog(std::string(Tr("Wiki 同步失败: ", "Wiki sync failed: ")) + res.error);
         }
 
         nlohmann::json msg = {
@@ -397,7 +424,7 @@ public:
                 {"id", e.id},
                 {"name_en", e.name_en},
                 {"name_zh", e.name_zh},
-                {"display_name", e.DisplayName()},
+                {"display_name", e.DisplayName(cfg.language)},
                 {"code", hd2::CodeToString(e.code)},
                 {"color", hd2::ColorToString(e.color)},
                 {"category", e.category},
@@ -410,7 +437,9 @@ public:
         for (const auto& it : cached_hud_items) {
             hud_arr.push_back({
                 {"id", it.stratagem_id},
-                {"display_name", it.display_name},
+                {"name_en", it.name_en},
+                {"name_zh", it.name_zh},
+                {"display_name", it.LocalizedName(cfg.language)},
                 {"code", hd2::CodeToString(it.code)},
                 {"color", hd2::ColorToString(it.color)},
                 {"db_verified", it.db_verified},
@@ -457,12 +486,23 @@ public:
             const std::string type = msg.value("type", "");
             if (type == "init") {
                 PushStateToUi();
+            } else if (type == "set_language" && msg.contains("language") && msg["language"].is_string()) {
+                const hd2::UiLanguage next_lang = hd2::StringToLanguage(msg["language"].get<std::string>());
+                if (next_lang != cfg.language) {
+                    cfg.language = next_lang;
+                    std::string err;
+                    hd2::SaveConfigFile(config_path, cfg, err);
+                    ApplyLanguageToNativeUi();
+                    AddLog(Tr("界面语言已切换为简体中文", "Language switched to English"));
+                }
+                PushStateToUi();
             } else if (type == "save_config" && msg.contains("config")) {
                 hd2::ConfigFromJson(msg["config"], cfg);
                 std::string err;
                 hd2::SaveConfigFile(config_path, cfg, err);
                 input.ApplyConfig(cfg);
-                AddLog("设置已保存");
+                ApplyLanguageToNativeUi();
+                AddLog(Tr("设置已保存", "Settings saved"));
                 PushStateToUi();
             } else if (type == "sync_wiki") {
                 StartWikiSyncAsync();
@@ -470,7 +510,8 @@ public:
                 const auto& j = msg["entry"];
                 hd2::StratagemEntry e;
                 e.name_zh = j.value("name_zh", "");
-                e.name_en = j.value("name_en", e.name_zh);
+                e.name_en = j.value("name_en", "");
+                if (e.name_en.empty()) e.name_en = e.name_zh;
                 e.code = hd2::StringToCode(j.value("code", ""));
                 e.color = hd2::StringToColor(j.value("color", "yellow"));
                 e.source = j.value("source", "custom");
@@ -483,7 +524,7 @@ public:
                         unknown_discovered.end());
                     std::string err;
                     db.SaveToFile(db_path, err);
-                    AddLog("已添加本地战备: " + e.DisplayName() + " [" + code_str + "]");
+                    AddLog(std::string(Tr("已添加本地战备: ", "Added custom stratagem: ")) + e.DisplayName(cfg.language) + " [" + code_str + "]");
                     PushStateToUi();
                 }
             } else if (type == "delete_custom_stratagem") {
@@ -491,7 +532,7 @@ public:
                 if (db.DeleteCustom(id)) {
                     std::string err;
                     db.SaveToFile(db_path, err);
-                    AddLog("已删除自定义战备: " + id);
+                    AddLog(std::string(Tr("已删除自定义战备: ", "Deleted custom stratagem: ")) + id);
                     PushStateToUi();
                 }
             } else if (type == "sync_loadout_from_hud") {
@@ -504,18 +545,28 @@ public:
                 if (filled > 0) {
                     std::string err;
                     hd2::SaveConfigFile(config_path, cfg, err);
-                    AddLog("已从最近战局同步 " + std::to_string(filled) + " 个携带战备");
-                    settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", "已同步 " + std::to_string(filled) + " 个自带战备"}}.dump());
+                    const std::string n_str = std::to_string(filled);
+                    AddLog(IsEn() ? ("Synced " + n_str + " loadout stratagem(s) from the last HUD scan")
+                                  : ("已从最近战局同步 " + n_str + " 个携带战备"));
+                    const std::string toast = IsEn() ? ("Synced " + n_str + " loadout stratagem(s)")
+                                                     : ("已同步 " + n_str + " 个自带战备");
+                    settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                     PushStateToUi();
                 } else {
-                    settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", "暂无战局识别记录，请先进战局按一次 Ctrl"}}.dump());
+                    const char* toast = Tr("暂无战局识别记录，请先进战局按一次 Ctrl",
+                                           "No HUD scan recorded yet. Open your stratagem list in-mission first.");
+                    settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                 }
             } else if (type == "clear_loadout_calibration") {
                 cfg.loadout_anchor_rect = {};
                 std::string err;
                 hd2::SaveConfigFile(config_path, cfg, err);
-                AddLog("已重置备战界面标定，下次按扫描热键将重新自动标定");
-                settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", "已重置选装界面标定"}}.dump());
+                AddLog(Tr("已重置备战界面标定，下次按扫描热键将重新自动标定",
+                          "Loadout screen calibration reset. It will recalibrate on the next scan hotkey press."));
+                settings_wnd.PostJsonToUi(nlohmann::json{
+                    {"type", "toast"},
+                    {"message", Tr("已重置选装界面标定", "Loadout calibration reset")},
+                }.dump());
                 PushStateToUi();
             } else if (type == "preview_wheel") {
                 wheel_active = true;
@@ -616,14 +667,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         hd2::SaveConfigFile(app.config_path, app.cfg, err);
     }
     if (!app.db.LoadFromFile(app.db_path, err)) {
-        app.AddLog("初始战备库未找到，将在联网后自动从 Wiki 同步");
+        app.AddLog(app.Tr("初始战备库未找到，将在联网后自动从 Wiki 同步",
+                          "Local stratagem database not found; will sync from Wiki once online"));
     } else {
-        app.AddLog("已加载本地战备库: " + std::to_string(app.db.Entries().size()) + " 条");
+        const std::string count_str = std::to_string(app.db.Entries().size());
+        app.AddLog(app.IsEn() ? ("Loaded local stratagem database: " + count_str + " entries")
+                              : ("已加载本地战备库: " + count_str + " 条"));
     }
     app.cached_icon_count = app.loadout_rec.LoadIconCache(app.capturer, app.icon_cache_dir);
 
     if (!app.overlay.Initialize(hinst, err)) {
-        if (!smoke_mode) MessageBoxW(nullptr, hd2::Utf8ToWide("浮层初始化失败: " + err).c_str(), L"HD2 战备轮盘", MB_ICONERROR);
+        if (!smoke_mode) {
+            const std::string msg = std::string(app.Tr("浮层初始化失败: ", "Overlay initialization failed: ")) + err;
+            MessageBoxW(nullptr, hd2::Utf8ToWide(msg).c_str(), app.TrW(L"HD2 战备轮盘", L"HD2 Stratagem Wheel"), MB_ICONERROR);
+        }
         if (single_mutex) CloseHandle(single_mutex);
         return 1;
     }
@@ -668,12 +725,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     };
     icb.on_macro_done = [&](bool ok, const std::string& info) {
         if (!ok) {
-            app.AddLog("发键异常: " + info);
+            app.AddLog(std::string(app.Tr("发键异常: ", "Input error: ")) + info);
         }
     };
 
     if (!app.input.Initialize(hinst, std::move(icb), err)) {
-        if (!smoke_mode) MessageBoxW(nullptr, hd2::Utf8ToWide("输入引擎初始化失败: " + err).c_str(), L"HD2 战备轮盘", MB_ICONERROR);
+        if (!smoke_mode) {
+            const std::string msg = std::string(app.Tr("输入引擎初始化失败: ", "Input engine initialization failed: ")) + err;
+            MessageBoxW(nullptr, hd2::Utf8ToWide(msg).c_str(), app.TrW(L"HD2 战备轮盘", L"HD2 Stratagem Wheel"), MB_ICONERROR);
+        }
         app.overlay.Shutdown();
         if (single_mutex) CloseHandle(single_mutex);
         return 2;
@@ -712,8 +772,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     if (!app.settings_wnd.Initialize(
             hinst, nullptr, app.html_path,
             [&](const std::string& json_utf8) { app.HandleWebMessage(json_utf8); },
-            on_tray_or_cmd, err)) {
-        MessageBoxW(nullptr, hd2::Utf8ToWide("设置窗口初始化失败: " + err).c_str(), L"HD2 战备轮盘", MB_ICONERROR);
+            on_tray_or_cmd, err, app.SettingsWindowTitle())) {
+        const std::string msg = std::string(app.Tr("设置窗口初始化失败: ", "Settings window initialization failed: ")) + err;
+        MessageBoxW(nullptr, hd2::Utf8ToWide(msg).c_str(), app.TrW(L"HD2 战备轮盘", L"HD2 Stratagem Wheel"), MB_ICONERROR);
         app.input.Shutdown();
         app.overlay.Shutdown();
         if (single_mutex) CloseHandle(single_mutex);
@@ -731,13 +792,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
                                         : hd2::WheelSourceMode::DynamicHud;
         std::string serr;
         hd2::SaveConfigFile(app.config_path, app.cfg, serr);
-        app.AddLog(std::string("托盘切换模式 -> ") +
-                   (app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud ? "战局实时全识别" : "4自带+6自定义"));
+        const bool is_dyn = (app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud);
+        app.AddLog(app.IsEn()
+                       ? (std::string("Tray switched mode -> ") + (is_dyn ? "Live HUD Scan" : "4 Loadout + 6 Custom"))
+                       : (std::string("托盘切换模式 -> ") + (is_dyn ? "战局实时全识别" : "4自带+6自定义")));
         app.PushStateToUi();
     };
     tcb.on_sync_wiki = [&]() { app.StartWikiSyncAsync(); };
     tcb.on_quit = [&]() { PostQuitMessage(0); };
-    app.tray.Create(app.settings_wnd.Handle(), std::move(tcb));
+    app.tray.Create(app.settings_wnd.Handle(), std::move(tcb), app.cfg.language);
 
     // Attach our tactical icon to the settings window title bar & taskbar too.
     if (HICON ic = app.tray.IconHandle()) {
@@ -746,7 +809,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     }
 
     app.settings_wnd.ShowAndFocus();
-    app.AddLog("系统就绪 (仅 helldivers2.exe 前台生效: " + std::string(app.cfg.only_in_game ? "开" : "关") + ")");
+    app.AddLog(app.IsEn()
+                   ? ("Ready (active only when helldivers2.exe is focused: " + std::string(app.cfg.only_in_game ? "ON" : "OFF") + ")")
+                   : ("系统就绪 (仅 helldivers2.exe 前台生效: " + std::string(app.cfg.only_in_game ? "开" : "关") + ")"));
     if (app.cfg.auto_sync_wiki_on_start) {
         app.StartWikiSyncAsync();
     }

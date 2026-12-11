@@ -16,6 +16,27 @@ namespace hd2 {
 
 inline constexpr double kPi = 3.14159265358979323846;
 
+enum class UiLanguage : uint8_t {
+    ZhCn = 0,
+    En = 1,
+};
+
+inline bool IsEnglish(UiLanguage lang) {
+    return lang == UiLanguage::En;
+}
+
+inline const char* LanguageToString(UiLanguage lang) {
+    return (lang == UiLanguage::En) ? "en" : "zh-CN";
+}
+
+inline UiLanguage StringToLanguage(std::string_view s) {
+    if (s.size() >= 2 && (s[0] == 'e' || s[0] == 'E') && (s[1] == 'n' || s[1] == 'N') &&
+        (s.size() == 2 || s[2] == '-' || s[2] == '_')) {
+        return UiLanguage::En;
+    }
+    return UiLanguage::ZhCn;
+}
+
 enum class Direction : uint8_t {
     Up = 0,
     Down = 1,
@@ -79,7 +100,10 @@ struct StratagemEntry {
     std::string wiki_image;
     std::string source = "wiki";  // "wiki", "custom", "hud_discovered"
 
-    std::string DisplayName() const {
+    std::string DisplayName(UiLanguage lang = UiLanguage::ZhCn) const {
+        if (lang == UiLanguage::En) {
+            return !name_en.empty() ? name_en : name_zh;
+        }
         return !name_zh.empty() ? name_zh : name_en;
     }
 };
@@ -99,6 +123,7 @@ struct RectI {
 };
 
 struct AppConfig {
+    UiLanguage language = UiLanguage::ZhCn;
     WheelSourceMode wheel_source_mode = WheelSourceMode::DynamicHud;
 
     UINT open_key_vk = VK_LCONTROL;
@@ -135,6 +160,7 @@ struct AppConfig {
 struct WheelItem {
     std::string stratagem_id;
     std::string display_name;
+    std::string name_zh;
     std::string name_en;
     std::vector<Direction> code;
     StratagemColor color = StratagemColor::Yellow;
@@ -143,6 +169,8 @@ struct WheelItem {
     bool fuzzy_repaired = false;
     bool unknown_new = false;
     float min_arrow_score = 0.0f;
+
+    std::string LocalizedName(UiLanguage lang) const;
 };
 
 struct WheelMathResult {
@@ -296,6 +324,20 @@ inline std::string CodeToArrowsUtf8(const std::vector<Direction>& code) {
         }
     }
     return out;
+}
+
+inline std::string WheelItem::LocalizedName(UiLanguage lang) const {
+    if (unknown_new) {
+        return std::string(IsEnglish(lang) ? "Unknown " : "未知新战备 ") + CodeToArrowsUtf8(code);
+    }
+    if (IsEnglish(lang)) {
+        if (!name_en.empty()) return name_en;
+        if (!name_zh.empty()) return name_zh;
+    } else {
+        if (!name_zh.empty()) return name_zh;
+        if (!name_en.empty()) return name_en;
+    }
+    return display_name;
 }
 
 inline const char* ColorToString(StratagemColor c) {

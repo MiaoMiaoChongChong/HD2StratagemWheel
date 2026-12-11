@@ -16,6 +16,7 @@ add_executable(HD2StratagemWheel WIN32
     src/input_engine.cpp
     src/tray_icon.cpp
     src/settings_window.cpp
+    src/app.rc
 )
 
 target_include_directories(HD2StratagemWheel PRIVATE

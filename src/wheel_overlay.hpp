@@ -19,6 +19,7 @@ struct WheelRenderState {
     float max_radius_px = 128.0f;
     float scale = 1.0f;
     float opacity = 0.88f;
+    UiLanguage language = UiLanguage::ZhCn;
     std::wstring mode_badge;
     std::wstring hint_text;
 };
@@ -63,9 +64,12 @@ private:
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> rt_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_factory_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_center_title_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_center_title_en_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_center_code_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_sector_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_sector_en_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_en_;
 };
 
 }  // namespace hd2

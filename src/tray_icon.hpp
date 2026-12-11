@@ -1,5 +1,7 @@
 #pragma once
 
+#include "types.hpp"
+
 #include <windows.h>
 #include <shellapi.h>
 
@@ -29,8 +31,9 @@ public:
     TrayIcon(const TrayIcon&) = delete;
     TrayIcon& operator=(const TrayIcon&) = delete;
 
-    bool Create(HWND owner_hwnd, TrayCallbacks cb);
+    bool Create(HWND owner_hwnd, TrayCallbacks cb, UiLanguage lang = UiLanguage::ZhCn);
     void Destroy();
+    void SetLanguage(UiLanguage lang);
     void UpdateTooltip(const std::wstring& tip);
     void ShowBalloon(const std::wstring& title, const std::wstring& body);
 
@@ -48,6 +51,7 @@ private:
     bool owns_icon_ = false;
     NOTIFYICONDATAW nid_{};
     bool added_ = false;
+    UiLanguage lang_ = UiLanguage::ZhCn;
     TrayCallbacks cb_{};
 };
 

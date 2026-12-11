@@ -178,7 +178,8 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
                                 const std::filesystem::path& html_path,
                                 MessageHandler on_web_message,
                                 TrayForwarder on_tray_or_cmd,
-                                std::string& err_out) {
+                                std::string& err_out,
+                                const std::wstring& initial_title) {
     hinst_ = hinst;
     html_path_ = html_path;
     on_web_message_ = std::move(on_web_message);
@@ -204,12 +205,26 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
     }
     class_registered_ = true;
 
-    const int w = 1040;
-    const int h = 740;
-    const int sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-    const int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
+        if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+    }
+    const int work_w = (work.right - work.left) > 640 ? static_cast<int>(work.right - work.left) : 640;
+    const int work_h = (work.bottom - work.top) > 480 ? static_cast<int>(work.bottom - work.top) : 480;
+    const UINT sys_dpi = GetDpiForSystem();
+    const int dpi = (sys_dpi > 0) ? static_cast<int>(sys_dpi) : 96;
+    const int max_w = static_cast<int>(work_w * 0.90f);
+    const int max_h = static_cast<int>(work_h * 0.90f);
+    const int scaled_w = MulDiv(1080, dpi, 96);
+    const int scaled_h = MulDiv(760, dpi, 96);
+    const int w = (scaled_w < max_w) ? scaled_w : max_w;
+    const int h = (scaled_h < max_h) ? scaled_h : max_h;
+    const int sx = work.left + (work_w - w) / 2;
+    const int sy = work.top + (work_h - h) / 2;
 
-    hwnd_ = CreateWindowExW(0, kSettingsWndClass, L"HD2 战备轮盘助手 — 设置面板",
+    hwnd_ = CreateWindowExW(0, kSettingsWndClass, initial_title.c_str(),
                             WS_OVERLAPPEDWINDOW, sx, sy, w, h,
                             nullptr, nullptr, hinst_, this);
     if (!hwnd_) {
@@ -298,9 +313,12 @@ void SettingsWindow::LoadHtmlIntoWebView() {
         webview_->NavigateToString(html_w.c_str());
     } else {
         const std::wstring fallback =
-            L"<html><body style='background:#0d1016;color:#facc15;font-family:sans-serif;padding:32px'>"
+            L"<html><body style='background:#0d1016;color:#facc15;font-family:\"Segoe UI\",sans-serif;padding:32px'>"
             L"<h2>未找到界面文件 ui/index.html</h2>"
-            L"<p>请确认程序同级目录存在 ui\\index.html。</p></body></html>";
+            L"<p>请确认程序同级目录存在 ui\\index.html。</p>"
+            L"<hr style='border-color:#273145;margin:20px 0'/>"
+            L"<h2>UI file not found: ui/index.html</h2>"
+            L"<p>Please make sure ui\\index.html exists next to the executable.</p></body></html>";
         webview_->NavigateToString(fallback.c_str());
     }
 }
@@ -310,6 +328,10 @@ void SettingsWindow::ResizeWebView() {
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     controller_->put_Bounds(rc);
+}
+
+void SettingsWindow::SetTitle(const std::wstring& title) {
+    if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
 void SettingsWindow::ShowAndFocus() {

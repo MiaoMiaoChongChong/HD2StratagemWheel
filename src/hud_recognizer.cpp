@@ -495,8 +495,9 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
 
         if (bm.matched && bm.entry) {
             item.stratagem_id = bm.entry->id;
-            item.display_name = bm.entry->DisplayName();
+            item.name_zh = bm.entry->name_zh;
             item.name_en = bm.entry->name_en;
+            item.display_name = bm.entry->DisplayName();
             item.code = bm.entry->code;
             item.color = (obs_color != StratagemColor::Unknown) ? obs_color : bm.entry->color;
             item.db_verified = true;
@@ -506,8 +507,9 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         } else if (min_sc >= 0.70f) {
             // Day-0 unknown/new stratagem or modified code: pass through directly with live cropped icon!
             item.stratagem_id = "hud_" + CodeToString(raw_code);
-            item.display_name = std::string("未知新战备 ") + CodeToArrowsUtf8(raw_code);
-            item.name_en = "Unknown (" + CodeToString(raw_code) + ")";
+            item.name_zh = std::string("未知新战备 ") + CodeToArrowsUtf8(raw_code);
+            item.name_en = std::string("Unknown ") + CodeToArrowsUtf8(raw_code);
+            item.display_name = item.name_zh;
             item.code = raw_code;
             item.color = (obs_color != StratagemColor::Unknown) ? obs_color : StratagemColor::Yellow;
             item.db_verified = false;

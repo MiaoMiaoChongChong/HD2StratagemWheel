@@ -47,22 +47,37 @@ bool WheelOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
         return false;
     }
 
-    auto make_fmt = [&](float size, DWRITE_FONT_WEIGHT weight,
+    auto make_fmt = [&](const wchar_t* family, const wchar_t* locale, float size,
+                        DWRITE_FONT_WEIGHT weight, bool with_ellipsis, float line_spacing,
                         Microsoft::WRL::ComPtr<IDWriteTextFormat>& out) -> bool {
         if (FAILED(dwrite_factory_->CreateTextFormat(
-                L"Microsoft YaHei UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &out))) {
+                family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, locale, &out))) {
             return false;
         }
         out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (line_spacing > 0.0f) {
+            out->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_spacing, line_spacing * 0.8f);
+        }
+        if (with_ellipsis) {
+            DWRITE_TRIMMING trimming{};
+            trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+            Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dwrite_factory_->CreateEllipsisTrimmingSign(out.Get(), &ellipsis))) {
+                out->SetTrimming(&trimming, ellipsis.Get());
+            }
+        }
         return true;
     };
 
-    if (!make_fmt(15.5f, DWRITE_FONT_WEIGHT_BOLD, font_center_title_) ||
-        !make_fmt(16.0f, DWRITE_FONT_WEIGHT_BOLD, font_center_code_) ||
-        !make_fmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, font_sector_) ||
-        !make_fmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, font_badge_)) {
+    if (!make_fmt(L"Microsoft YaHei UI", L"zh-CN", 15.5f, DWRITE_FONT_WEIGHT_BOLD, false, 0.0f, font_center_title_) ||
+        !make_fmt(L"Segoe UI", L"en-US", 13.0f, DWRITE_FONT_WEIGHT_BOLD, true, 14.5f, font_center_title_en_) ||
+        !make_fmt(L"Microsoft YaHei UI", L"zh-CN", 16.0f, DWRITE_FONT_WEIGHT_BOLD, false, 0.0f, font_center_code_) ||
+        !make_fmt(L"Microsoft YaHei UI", L"zh-CN", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, 0.0f, font_sector_) ||
+        !make_fmt(L"Segoe UI", L"en-US", 10.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, 11.4f, font_sector_en_) ||
+        !make_fmt(L"Microsoft YaHei UI", L"zh-CN", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, false, 0.0f, font_badge_) ||
+        !make_fmt(L"Segoe UI", L"en-US", 11.8f, DWRITE_FONT_WEIGHT_NORMAL, false, 0.0f, font_badge_en_)) {
         err_out = "CreateTextFormat failed";
         return false;
     }
@@ -228,6 +243,11 @@ void WheelOverlay::Render(const WheelRenderState& state) {
     // Main outer tactical disc
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_disc.Get());
 
+    const bool is_en = IsEnglish(state.language);
+    IDWriteTextFormat* center_title_fmt = is_en ? font_center_title_en_.Get() : font_center_title_.Get();
+    IDWriteTextFormat* sector_fmt = is_en ? font_sector_en_.Get() : font_sector_.Get();
+    IDWriteTextFormat* badge_fmt = is_en ? font_badge_en_.Get() : font_badge_.Get();
+
     const int n = static_cast<int>(state.items.size());
     const int active = (state.math.sector >= 0 && state.math.sector < n) ? state.math.sector : -1;
 
@@ -300,7 +320,7 @@ void WheelOverlay::Render(const WheelRenderState& state) {
             const double mid = (n == 1) ? (-kPi * 0.5) : (i * span - kPi * 0.5);
             const float ix = cx + item_r * static_cast<float>(std::cos(mid));
             const float iy = cy + item_r * static_cast<float>(std::sin(mid));
-            const float box_y = iy - 10.0f;
+            const float box_y = iy - (is_en ? 12.0f : 10.0f);
             const D2D1_RECT_F icon_rc = D2D1::RectF(
                 ix - icon_sz * 0.5f, box_y - icon_sz * 0.5f,
                 ix + icon_sz * 0.5f, box_y + icon_sz * 0.5f);
@@ -331,11 +351,18 @@ void WheelOverlay::Render(const WheelRenderState& state) {
                                icon_rc, br_text.Get());
             }
 
-            const std::wstring short_name = TruncateWide(Utf8ToWide(item.display_name), (n <= 8) ? 8 : 6);
-            const D2D1_RECT_F lbl_rc = D2D1::RectF(ix - 54.0f, box_y + icon_sz * 0.5f + 2.0f,
-                                                   ix + 54.0f, box_y + icon_sz * 0.5f + 24.0f);
+            const std::wstring raw_name = Utf8ToWide(item.LocalizedName(state.language));
+            const size_t max_sector_chars = is_en
+                                                ? ((n <= 6) ? 24u : ((n <= 8) ? 20u : 15u))
+                                                : ((n <= 8) ? 8u : 6u);
+            const std::wstring short_name = TruncateWide(raw_name, max_sector_chars);
+            const float lbl_half_w = is_en ? ((n <= 8) ? 58.0f : 50.0f) : 54.0f;
+            const float lbl_h = is_en ? 26.0f : 22.0f;
+            const D2D1_RECT_F lbl_rc = D2D1::RectF(ix - lbl_half_w, box_y + icon_sz * 0.5f + 2.0f,
+                                                   ix + lbl_half_w, box_y + icon_sz * 0.5f + 2.0f + lbl_h);
             rt_->DrawTextW(short_name.c_str(), static_cast<UINT32>(short_name.size()),
-                           font_sector_.Get(), lbl_rc, (i == active) ? br_gold.Get() : br_text.Get());
+                           sector_fmt, lbl_rc, (i == active) ? br_gold.Get() : br_text.Get(),
+                           is_en ? D2D1_DRAW_TEXT_OPTIONS_CLIP : D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     }
 
@@ -347,24 +374,30 @@ void WheelOverlay::Render(const WheelRenderState& state) {
 
     // Center content: selected stratagem name + arrows OR deadzone/scanning state
     if (n == 0) {
-        const wchar_t* msg = L"正在识别\n战备栏...";
-        rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), font_center_title_.Get(),
+        const wchar_t* msg = is_en ? L"Scanning\nHUD..." : L"正在识别\n战备栏...";
+        rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), center_title_fmt,
                        D2D1::RectF(cx - 80.0f, cy - 35.0f, cx + 80.0f, cy + 35.0f), br_sub.Get());
     } else if (active < 0) {
-        const wchar_t* msg = L"滑动选择战备\n松手取消";
-        rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), font_sector_.Get(),
+        const wchar_t* msg = is_en ? L"Move to select\nRelease to cancel" : L"滑动选择战备\n松手取消";
+        rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), is_en ? badge_fmt : font_sector_.Get(),
                        D2D1::RectF(cx - 80.0f, cy - 30.0f, cx + 80.0f, cy + 30.0f), br_sub.Get());
     } else {
         const auto& sel = state.items[active];
-        const std::wstring name_w = TruncateWide(Utf8ToWide(sel.display_name), 11);
+        const std::wstring name_w = TruncateWide(Utf8ToWide(sel.LocalizedName(state.language)), is_en ? 34u : 11u);
         const std::wstring arrows_w = Utf8ToWide(CodeToArrowsUtf8(sel.code));
-        const wchar_t* tag = sel.unknown_new ? L"实时新战备" : (sel.fuzzy_repaired ? L"库纠偏校验" : L"双向校验");
+        const wchar_t* tag = is_en
+            ? (sel.unknown_new ? L"New Stratagem" : (sel.fuzzy_repaired ? L"Auto-repaired" : L"DB Verified"))
+            : (sel.unknown_new ? L"实时新战备" : (sel.fuzzy_repaired ? L"库纠偏校验" : L"双向校验"));
 
-        rt_->DrawTextW(name_w.c_str(), static_cast<UINT32>(name_w.size()), font_center_title_.Get(),
-                       D2D1::RectF(cx - 82.0f, cy - 52.0f, cx + 82.0f, cy - 10.0f), br_text.Get());
+        const D2D1_RECT_F title_rc = is_en
+            ? D2D1::RectF(cx - 78.0f, cy - 58.0f, cx + 78.0f, cy - 10.0f)
+            : D2D1::RectF(cx - 82.0f, cy - 52.0f, cx + 82.0f, cy - 10.0f);
+        rt_->DrawTextW(name_w.c_str(), static_cast<UINT32>(name_w.size()), center_title_fmt,
+                       title_rc, br_text.Get(),
+                       is_en ? D2D1_DRAW_TEXT_OPTIONS_CLIP : D2D1_DRAW_TEXT_OPTIONS_NONE);
         rt_->DrawTextW(arrows_w.c_str(), static_cast<UINT32>(arrows_w.size()), font_center_code_.Get(),
                        D2D1::RectF(cx - 84.0f, cy - 10.0f, cx + 84.0f, cy + 26.0f), br_gold.Get());
-        rt_->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), font_badge_.Get(),
+        rt_->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), badge_fmt,
                        D2D1::RectF(cx - 75.0f, cy + 26.0f, cx + 75.0f, cy + 52.0f), br_sub.Get());
     }
 
@@ -384,7 +417,7 @@ void WheelOverlay::Render(const WheelRenderState& state) {
         rt_->FillRoundedRectangle(pill, br_pill.Get());
         rt_->DrawRoundedRectangle(pill, br_line.Get(), 1.0f);
         rt_->DrawTextW(state.mode_badge.c_str(), static_cast<UINT32>(state.mode_badge.size()),
-                       font_badge_.Get(), D2D1::RectF(cx - 155.0f, 10.0f, cx + 155.0f, 38.0f), br_sub.Get());
+                       badge_fmt, D2D1::RectF(cx - 155.0f, 10.0f, cx + 155.0f, 38.0f), br_sub.Get());
     }
 
     // Bottom hint pill
@@ -393,7 +426,7 @@ void WheelOverlay::Render(const WheelRenderState& state) {
         rt_->FillRoundedRectangle(pill, br_pill.Get());
         rt_->DrawRoundedRectangle(pill, br_line.Get(), 1.0f);
         rt_->DrawTextW(state.hint_text.c_str(), static_cast<UINT32>(state.hint_text.size()),
-                       font_badge_.Get(), D2D1::RectF(cx - 175.0f, kVirt - 38.0f, cx + 175.0f, kVirt - 10.0f), br_sub.Get());
+                       badge_fmt, D2D1::RectF(cx - 175.0f, kVirt - 38.0f, cx + 175.0f, kVirt - 10.0f), br_sub.Get());
     }
 
     rt_->EndDraw();
@@ -420,9 +453,12 @@ void WheelOverlay::Shutdown() {
     ReleaseBackbuffer();
     rt_.Reset();
     font_center_title_.Reset();
+    font_center_title_en_.Reset();
     font_center_code_.Reset();
     font_sector_.Reset();
+    font_sector_en_.Reset();
     font_badge_.Reset();
+    font_badge_en_.Reset();
     dwrite_factory_.Reset();
     d2d_factory_.Reset();
     if (hwnd_) {

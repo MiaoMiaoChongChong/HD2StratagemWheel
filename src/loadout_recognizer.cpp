@@ -98,10 +98,13 @@ const BgraImage* LoadoutRecognizer::GetCachedIcon(const std::string& stratagem_i
 
 LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_frame,
                                                       const RectI& saved_anchor,
-                                                      const StratagemDatabase& db) const {
+                                                      const StratagemDatabase& db,
+                                                      UiLanguage lang) const {
+    const bool en = IsEnglish(lang);
     LoadoutScanResult res{};
     if (full_frame.Empty()) {
-        res.message = "截屏为空，无法识别选装界面";
+        res.message = en ? "Empty screenshot; cannot scan the loadout screen"
+                         : "截屏为空，无法识别选装界面";
         return res;
     }
 
@@ -112,7 +115,9 @@ LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_fram
     if (!anchor.Valid()) {
         auto ref_it = icon_cache_.find("reinforce");
         if (ref_it == icon_cache_.end()) {
-            res.message = "尚未缓存增援(reinforce)基准图标且未标定选装区域。请先在战局按 Ctrl 识别一次或手动在设置页挑选 4 个携带战备。";
+            res.message = en
+                ? "Reinforce anchor icon is not cached yet and loadout region is uncalibrated. Open the stratagem HUD once in-mission to cache icons, or pick your 4 loadout slots manually in Settings."
+                : "尚未缓存增援(reinforce)基准图标且未标定选装区域。请先在战局按 Ctrl 识别一次或手动在设置页挑选 4 个携带战备。";
             return res;
         }
 
@@ -141,7 +146,9 @@ LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_fram
             }
         }
         if (best_sc < 0.65f) {
-            res.message = "未在当前画面检测到空投舱选装界面的增援锚点 (最高分=" + std::to_string(best_sc) + ")";
+            res.message = en
+                ? ("Could not detect the Reinforce anchor on the Hellpod loadout screen (best score=" + std::to_string(best_sc) + ")")
+                : ("未在当前画面检测到空投舱选装界面的增援锚点 (最高分=" + std::to_string(best_sc) + ")");
             return res;
         }
         anchor = best_rc;
@@ -150,8 +157,11 @@ LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_fram
 
     res.anchor_rect = anchor;
     if (icon_cache_.size() < 4) {
-        res.message = "本地图标缓存不足 (" + std::to_string(icon_cache_.size()) +
-                      " 个)。进入战局使用动态轮盘时会自动缓存高清游戏原图，也可在设置页手动选择 4 个携带战备。";
+        res.message = en
+            ? ("Not enough cached icons (" + std::to_string(icon_cache_.size()) +
+               "). In-game icons are cached automatically when using the live wheel, or select your 4 loadout slots manually in Settings.")
+            : ("本地图标缓存不足 (" + std::to_string(icon_cache_.size()) +
+               " 个)。进入战局使用动态轮盘时会自动缓存高清游戏原图，也可在设置页手动选择 4 个携带战备。");
         return res;
     }
 
@@ -192,9 +202,15 @@ LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_fram
     }
 
     res.ok = (matched_count > 0);
-    res.message = res.ok
-                      ? ("选装界面识别完成，匹配 " + std::to_string(matched_count) + "/4 个战备")
-                      : "选装槽位未匹配到已知缓存图标，请先在战局自动缓存图标或手动选择";
+    if (en) {
+        res.message = res.ok
+                          ? ("Loadout scan complete: matched " + std::to_string(matched_count) + "/4 stratagems")
+                          : "No loadout slots matched cached icons. Use the wheel in-mission to cache icons first, or pick them manually.";
+    } else {
+        res.message = res.ok
+                          ? ("选装界面识别完成，匹配 " + std::to_string(matched_count) + "/4 个战备")
+                          : "选装槽位未匹配到已知缓存图标，请先在战局自动缓存图标或手动选择";
+    }
     return res;
 }
 
