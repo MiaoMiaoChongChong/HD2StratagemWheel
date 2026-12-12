@@ -404,6 +404,25 @@ bool InputEngine::IsForegroundHelldivers2(HWND* out_hwnd, std::wstring* out_exe_
     GetWindowThreadProcessId(fg, &pid);
     if (pid == 0) return false;
 
+    // Cache foreground (HWND, PID) -> process name so 62.5Hz timer ticks do NOT spam
+    // OpenProcess() against EAC-protected helldivers2.exe while focus stays unchanged.
+    struct FgCache {
+        std::mutex mtx;
+        HWND hwnd = nullptr;
+        DWORD pid = 0;
+        std::wstring exe_name;
+        bool is_hd2 = false;
+    };
+    static FgCache cache;
+
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        if (cache.hwnd == fg && cache.pid == pid && !cache.exe_name.empty()) {
+            if (out_exe_name) *out_exe_name = cache.exe_name;
+            return cache.is_hd2;
+        }
+    }
+
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) return false;
 
@@ -414,8 +433,16 @@ bool InputEngine::IsForegroundHelldivers2(HWND* out_hwnd, std::wstring* out_exe_
     if (!ok || len == 0) return false;
 
     const std::wstring exe = BasenameLower(std::wstring_view(path_buf, len));
+    const bool is_hd2 = (exe == L"helldivers2.exe");
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        cache.hwnd = fg;
+        cache.pid = pid;
+        cache.exe_name = exe;
+        cache.is_hd2 = is_hd2;
+    }
     if (out_exe_name) *out_exe_name = exe;
-    return exe == L"helldivers2.exe";
+    return is_hd2;
 }
 
 bool InputEngine::IsProcessElevated() {

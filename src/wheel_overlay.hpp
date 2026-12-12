@@ -36,6 +36,7 @@ public:
     void Shutdown();
 
     void CenterOnMonitorOf(HWND ref_wnd, float user_scale);
+    bool OverlapsHudRoi(HWND ref_wnd, float width_ratio = 0.26f, float height_ratio = 0.66f) const;
     void Render(const WheelRenderState& state);
     void Hide();
 

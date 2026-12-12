@@ -102,11 +102,10 @@ bool WheelOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
         return false;
     }
 
-    // Prevent the wheel from ever appearing inside HUD screen captures.
-    SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
-
+    // Keep overlay purely software-rendered (zero GPU/D3D11 driver contact) and avoid
+    // WDA_EXCLUDEFROMCAPTURE so DWM stays on normal composition paths.
     const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f, 96.0f);
     if (FAILED(d2d_factory_->CreateDCRenderTarget(&props, &rt_))) {
@@ -181,6 +180,34 @@ void WheelOverlay::CenterOnMonitorOf(HWND ref_wnd, float user_scale) {
 
     win_x_ = mi.rcMonitor.left + (mon_w - win_w_) / 2;
     win_y_ = mi.rcMonitor.top + (mon_h - win_h_) / 2;
+}
+
+bool WheelOverlay::OverlapsHudRoi(HWND ref_wnd, float width_ratio, float height_ratio) const {
+    if (!visible_ || win_w_ <= 0 || win_h_ <= 0) return false;
+    HMONITOR mon = ref_wnd
+                       ? MonitorFromWindow(ref_wnd, MONITOR_DEFAULTTONEAREST)
+                       : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+
+    RECT base = mi.rcMonitor;
+    RECT wnd_rect{};
+    if (ref_wnd && IsWindow(ref_wnd) && GetWindowRect(ref_wnd, &wnd_rect)) {
+        RECT inter{};
+        if (IntersectRect(&inter, &wnd_rect, &mi.rcMonitor)) base = inter;
+    }
+    const int base_w = std::max<int>(1, static_cast<int>(base.right - base.left));
+    const int base_h = std::max<int>(1, static_cast<int>(base.bottom - base.top));
+    const RECT roi{
+        base.left,
+        base.top,
+        base.left + std::clamp<int>(static_cast<int>(base_w * width_ratio), std::min(64, base_w), base_w),
+        base.top + std::clamp<int>(static_cast<int>(base_h * height_ratio), std::min(64, base_h), base_h),
+    };
+    const RECT wheel_rc{win_x_, win_y_, win_x_ + win_w_, win_y_ + win_h_};
+    RECT overlap{};
+    return IntersectRect(&overlap, &roi, &wheel_rc) != FALSE;
 }
 
 D2D1_COLOR_F WheelOverlay::CategoryAccent(StratagemColor c, float alpha) const {
@@ -439,13 +466,14 @@ void WheelOverlay::Render(const WheelRenderState& state) {
     bf.SourceConstantAlpha = 255;
     bf.AlphaFormat = AC_SRC_ALPHA;
 
+    // Commit fresh alpha bitmap first, then only invoke SetWindowPos(HWND_TOPMOST) on initial show
+    // instead of churning DWM z-order at 60Hz while the mouse moves.
+    UpdateLayeredWindow(hwnd_, nullptr, &pt_dst, &sz, mem_dc_, &pt_src, 0, &bf, ULW_ALPHA);
     if (!visible_) {
-        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd_, HWND_TOPMOST, win_x_, win_y_, win_w_, win_h_,
+                     SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
         visible_ = true;
     }
-    SetWindowPos(hwnd_, HWND_TOPMOST, win_x_, win_y_, win_w_, win_h_,
-                 SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-    UpdateLayeredWindow(hwnd_, nullptr, &pt_dst, &sz, mem_dc_, &pt_src, 0, &bf, ULW_ALPHA);
 }
 
 void WheelOverlay::Shutdown() {

@@ -159,7 +159,18 @@ public:
     }
 
     bool RunHudScanNow(HWND fg_wnd) {
-        const auto cap = capturer.CaptureHudRoi(fg_wnd, 0.26f, 0.66f);
+        // Only hide wheel briefly during capture on narrow aspect ratios (e.g. 4:3 / 16:10 at high scale)
+        // where the centered wheel actually overlaps the top-left 26% x 66% HUD region.
+        const bool temporarily_hid_wheel = wheel_active && overlay.OverlapsHudRoi(fg_wnd, 0.26f, 0.66f);
+        if (temporarily_hid_wheel) {
+            overlay.Hide();
+            Sleep(16);
+        }
+
+        const auto cap = capturer.CaptureHudRoi(fg_wnd, 0.26f, 0.66f, cfg.capture_backend);
+        if (temporarily_hid_wheel && wheel_active) {
+            dirty_render = true;
+        }
         if (!cap.ok || cap.image.Empty()) return false;
         last_capture_ms = cap.elapsed_ms;
 
@@ -308,7 +319,7 @@ public:
     void RunLoadoutScanHotkey() {
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
-        const auto cap = capturer.CaptureFullFrame(fg);
+        const auto cap = capturer.CaptureFullFrame(fg, cfg.capture_backend);
         if (!cap.ok || cap.image.Empty()) {
             AddLog(std::string(Tr("备战界面截屏失败: ", "Loadout capture failed: ")) + cap.error);
             PushStateToUi();
@@ -498,6 +509,9 @@ public:
                 PushStateToUi();
             } else if (type == "save_config" && msg.contains("config")) {
                 hd2::ConfigFromJson(msg["config"], cfg);
+                if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
+                    capturer.ReleaseDuplication();
+                }
                 std::string err;
                 hd2::SaveConfigFile(config_path, cfg, err);
                 input.ApplyConfig(cfg);
@@ -567,6 +581,20 @@ public:
                     {"type", "toast"},
                     {"message", Tr("已重置选装界面标定", "Loadout calibration reset")},
                 }.dump());
+                PushStateToUi();
+            } else if (type == "clear_icon_cache") {
+                const int removed = loadout_rec.ClearIconCache(icon_cache_dir);
+                cached_icon_count = CountIconCacheFiles();
+                cached_hud_items.clear();
+                cached_hud_tick = 0;
+                const std::string n_str = std::to_string(removed);
+                AddLog(IsEn()
+                           ? ("Cleared " + n_str + " cached icon(s). Icons will re-cache automatically during your next HUD scan.")
+                           : ("已清理 " + n_str + " 张游戏图标缓存，下次进战局按呼出键将自动重新缓存"));
+                const std::string toast = IsEn()
+                                              ? ("Cleared " + n_str + " cached icon(s)")
+                                              : ("已清理 " + n_str + " 张图标缓存");
+                settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                 PushStateToUi();
             } else if (type == "preview_wheel") {
                 wheel_active = true;

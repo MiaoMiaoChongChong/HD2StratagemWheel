@@ -30,6 +30,9 @@ public:
     void CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
                    const std::string& stratagem_id, const BgraImage& icon);
 
+    // Clears all cached icons in memory and deletes cached .png files from icon_cache_dir.
+    int ClearIconCache(const std::filesystem::path& icon_cache_dir);
+
     // Returns cached icon if available.
     const BgraImage* GetCachedIcon(const std::string& stratagem_id) const;
 

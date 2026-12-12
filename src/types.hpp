@@ -78,6 +78,20 @@ enum class DirectionKeyPreset : uint8_t {
     Custom = 2,  // User-defined 4 VKs
 };
 
+enum class CaptureBackend : uint8_t {
+    GdiSafe = 0,   // Default: pure GDI BitBlt (avoids persistent DXGI/D3D11 GPU driver conflict)
+    DxgiFast = 1,  // Optional: DXGI Desktop Duplication (FP16 HDR tonemapping fallback)
+};
+
+inline const char* CaptureBackendToString(CaptureBackend b) {
+    return (b == CaptureBackend::DxgiFast) ? "dxgi" : "gdi";
+}
+
+inline CaptureBackend StringToCaptureBackend(std::string_view s) {
+    if (s == "dxgi" || s == "DXGI") return CaptureBackend::DxgiFast;
+    return CaptureBackend::GdiSafe;
+}
+
 struct BgraImage {
     int width = 0;
     int height = 0;
@@ -145,6 +159,7 @@ struct AppConfig {
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
     bool auto_sync_wiki_on_start = true;
+    CaptureBackend capture_backend = CaptureBackend::GdiSafe;
 
     float wheel_deadzone_px = 30.0f;
     float wheel_max_radius_px = 128.0f;

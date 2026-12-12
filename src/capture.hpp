@@ -32,11 +32,16 @@ public:
     FastScreenCapturer(const FastScreenCapturer&) = delete;
     FastScreenCapturer& operator=(const FastScreenCapturer&) = delete;
 
-    // Captures top-left HUD ROI (default 26% x 66%) via DXGI + 64KB FP16 LUT, falling back cleanly to GDI if static timeout.
-    CaptureFrameResult CaptureHudRoi(HWND target_wnd, float width_ratio = 0.26f, float height_ratio = 0.66f);
+    // Captures top-left HUD ROI (default 26% x 66%).
+    // Defaults to GdiSafe (zero D3D11/DXGI GPU contact); DxgiFast tries DXGI first with GDI fallback.
+    CaptureFrameResult CaptureHudRoi(HWND target_wnd,
+                                     float width_ratio = 0.26f,
+                                     float height_ratio = 0.66f,
+                                     CaptureBackend backend = CaptureBackend::GdiSafe);
 
     // Captures full monitor/window (used for Loadout 4-slot screen scan).
-    CaptureFrameResult CaptureFullFrame(HWND target_wnd);
+    CaptureFrameResult CaptureFullFrame(HWND target_wnd,
+                                        CaptureBackend backend = CaptureBackend::GdiSafe);
 
     bool SavePng(const BgraImage& img, const std::filesystem::path& path, std::string& err_out);
     bool LoadPng(const std::filesystem::path& path, BgraImage& out_img, std::string& err_out);

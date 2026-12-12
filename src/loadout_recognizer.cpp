@@ -91,6 +91,22 @@ void LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::files
     capturer.SavePng(icon, icon_cache_dir / (stratagem_id + ".png"), err);
 }
 
+int LoadoutRecognizer::ClearIconCache(const std::filesystem::path& icon_cache_dir) {
+    icon_cache_.clear();
+    int removed = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(icon_cache_dir, ec)) return 0;
+    for (const auto& entry : std::filesystem::directory_iterator(icon_cache_dir, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == L".png") {
+            std::error_code rm_ec;
+            if (std::filesystem::remove(entry.path(), rm_ec) && !rm_ec) {
+                ++removed;
+            }
+        }
+    }
+    return removed;
+}
+
 const BgraImage* LoadoutRecognizer::GetCachedIcon(const std::string& stratagem_id) const {
     auto it = icon_cache_.find(stratagem_id);
     return (it != icon_cache_.end()) ? &it->second.img : nullptr;

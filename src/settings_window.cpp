@@ -245,6 +245,20 @@ void SettingsWindow::InitWebView2() {
     std::error_code ec;
     std::filesystem::create_directories(user_data, ec);
 
+    // Disable WebView2 GPU hardware acceleration (scoped to this process only) so the settings
+    // panel does not keep a Chromium GPU process attached to the graphics driver while gaming.
+    wchar_t existing_args[1024]{};
+    const DWORD existing_len = GetEnvironmentVariableW(
+        L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", existing_args, _countof(existing_args));
+    std::wstring args = (existing_len > 0 && existing_len < _countof(existing_args))
+                            ? std::wstring(existing_args, existing_len)
+                            : std::wstring();
+    if (args.find(L"--disable-gpu") == std::wstring::npos) {
+        if (!args.empty()) args += L" ";
+        args += L"--disable-gpu";
+        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args.c_str());
+    }
+
     auto* env_handler = new EnvCompletedHandler([this](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
         if (FAILED(hr) || !env || !hwnd_) return hr;
         env_ = env;
@@ -284,6 +298,7 @@ void SettingsWindow::InitWebView2() {
                 msg_handler->Release();
 
                 webview_ready_ = true;
+                controller_->put_IsVisible(IsWindowVisible(hwnd_) ? TRUE : FALSE);
                 ResizeWebView();
                 LoadHtmlIntoWebView();
 
@@ -339,10 +354,12 @@ void SettingsWindow::ShowAndFocus() {
     if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
     else ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
+    if (controller_) controller_->put_IsVisible(TRUE);
     ResizeWebView();
 }
 
 void SettingsWindow::HideToTray() {
+    if (controller_) controller_->put_IsVisible(FALSE);
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
 }
 

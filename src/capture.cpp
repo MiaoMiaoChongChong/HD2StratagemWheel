@@ -214,15 +214,18 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     DXGI_OUTDUPL_FRAME_INFO fi{};
     ComPtr<IDXGIResource> desktop_res;
     HRESULT hr = duplication_->AcquireNextFrame(timeout_ms, &fi, &desktop_res);
-    if (hr == DXGI_ERROR_ACCESS_LOST) {
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_REMOVED) {
         ReleaseDuplication();
         if (!EnsureInitForWindow(target_wnd, err)) {
-            res.error = "ACCESS_LOST reinit failed: " + err;
+            res.error = "DXGI reinit failed: " + err;
             return res;
         }
         hr = duplication_->AcquireNextFrame(timeout_ms, &fi, &desktop_res);
     }
     if (FAILED(hr)) {
+        if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
+            ReleaseDuplication();
+        }
         res.error = "AcquireNextFrame failed: " + HrHex(hr);
         return res;
     }
@@ -284,6 +287,11 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     D3D11_MAPPED_SUBRESOURCE mapped{};
     hr = context_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            releaser.res.Reset();
+            releaser.dup = nullptr;
+            ReleaseDuplication();
+        }
         res.error = "Map staging failed: " + HrHex(hr);
         return res;
     }
@@ -420,8 +428,14 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
     return res;
 }
 
-CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd, float width_ratio, float height_ratio) {
-    // Try fast DXGI first (25ms wait for live 60-144Hz game frame); fallback to GDI if desktop is static.
+CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd,
+                                                     float width_ratio,
+                                                     float height_ratio,
+                                                     CaptureBackend backend) {
+    if (backend == CaptureBackend::GdiSafe) {
+        return CaptureRectGdi(target_wnd, width_ratio, height_ratio);
+    }
+    // Optional DXGI mode: try DXGI first, fallback to GDI if static timeout/error.
     auto r = CaptureRectDxgi(target_wnd, width_ratio, height_ratio, 35);
     if (r.ok) return r;
     auto g = CaptureRectGdi(target_wnd, width_ratio, height_ratio);
@@ -429,7 +443,10 @@ CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd, float widt
     return r;
 }
 
-CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd) {
+CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd, CaptureBackend backend) {
+    if (backend == CaptureBackend::GdiSafe) {
+        return CaptureRectGdi(target_wnd, 1.0f, 1.0f);
+    }
     auto r = CaptureRectDxgi(target_wnd, 1.0f, 1.0f, 80);
     if (r.ok) return r;
     return CaptureRectGdi(target_wnd, 1.0f, 1.0f);
