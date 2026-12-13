@@ -509,6 +509,17 @@
         </div>
         <div class="row">
           <div class="row-label">
+            <div class="name"><span data-i18n="debugCapRowName">HUD 识别调试抓帧留档（排查亮背景/漏识）</span><span style="color:var(--muted);font-weight:400;margin-left:6px;font-size:12px;">(<span data-i18n="debugCapCountPrefix">已留档 </span><span id="lblDebugCapCount">0</span><span data-i18n="debugCapCountSuffix"> 份</span>)</span></div>
+            <div class="sub" data-i18n="debugCapRowSub">开启后每次呼出轮盘识别时自动保存左上角 ROI 截图与诊断 JSON 到 debug_captures/（自动循环保留最近 40 份，切换即生效）</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn" onclick="postNative({type:'open_debug_captures_dir'})" data-i18n="openDebugDirBtn">打开目录</button>
+            <button class="btn danger" onclick="postNative({type:'clear_debug_captures'})" data-i18n="clearDebugCapBtn">清空</button>
+            <input id="chkDebugHudCapture" type="checkbox" onchange="saveConfig()" />
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-label">
             <div class="name"><span data-i18n="deadzonePrefix">中心死区半径：</span><span id="lblDeadzone">30</span> px</div>
             <div class="sub" data-i18n="deadzoneSub">未滑出死区即松手则取消呼叫</div>
           </div>
@@ -717,6 +728,12 @@ const I18N = {
     cachedCountPrefix: "已缓存 ",
     clearCacheRowSub: "缓存不会自动覆盖；切换截屏方式后若使用备战界面 F8 扫描，建议手动清理一次，下次进战局按呼出键会自动重新缓存",
     clearIconCacheBtn: "清理图标缓存",
+    debugCapRowName: "HUD 识别调试抓帧留档（排查亮背景/漏识）",
+    debugCapCountPrefix: "已留档 ",
+    debugCapCountSuffix: " 份",
+    debugCapRowSub: "开启后每次呼出轮盘识别时自动保存左上角 ROI 截图与诊断 JSON 到 debug_captures/（自动循环保留最近 40 份，切换即生效）",
+    openDebugDirBtn: "打开目录",
+    clearDebugCapBtn: "清空",
     deadzonePrefix: "中心死区半径：",
     deadzoneSub: "未滑出死区即松手则取消呼叫",
     scalePrefix: "轮盘缩放：",
@@ -873,6 +890,12 @@ const I18N = {
     cachedCountPrefix: "Cached: ",
     clearCacheRowSub: "Cached icons are never auto-overwritten. After switching capture backends, clear once if you use F8 Loadout Scan; icons re-cache automatically in-mission.",
     clearIconCacheBtn: "Clear Icon Cache",
+    debugCapRowName: "HUD Debug Capture Archive (for bright-sky/miss diagnosis)",
+    debugCapCountPrefix: "Saved: ",
+    debugCapCountSuffix: "",
+    debugCapRowSub: "Saves each HUD scan's top-left ROI PNG + diagnostic JSON to debug_captures/ (rolling cap of 40; applies immediately when toggled).",
+    openDebugDirBtn: "Open Folder",
+    clearDebugCapBtn: "Clear",
     deadzonePrefix: "Center deadzone radius: ",
     deadzoneSub: "Release inside the deadzone to cancel",
     scalePrefix: "Wheel scale: ",
@@ -1182,6 +1205,7 @@ function renderConfigForm() {
   document.getElementById("chkOnlyInGame").checked = !!c.only_in_game;
   document.getElementById("chkHudPoll").checked = !!c.hud_always_visible_poll;
   document.getElementById("selCaptureBackend").value = (c.capture_backend === "dxgi") ? "dxgi" : "gdi";
+  document.getElementById("chkDebugHudCapture").checked = !!c.debug_save_hud_captures;
   document.getElementById("chkAutoWiki").checked = !!c.auto_sync_wiki_on_start;
 
   document.getElementById("rngDeadzone").value = c.wheel_deadzone_px;
@@ -1287,6 +1311,8 @@ function renderOverview() {
   document.getElementById("lblIconCount").textContent = String(st.cached_icon_count || 0);
   const lblSettingsIcon = document.getElementById("lblIconCountSettings");
   if (lblSettingsIcon) lblSettingsIcon.textContent = String(st.cached_icon_count || 0);
+  const lblDebugCap = document.getElementById("lblDebugCapCount");
+  if (lblDebugCap) lblDebugCap.textContent = String(st.debug_capture_count || 0);
   document.getElementById("hudTimingText").textContent = (st.last_hud_ms > 0)
     ? d.hudTiming(st.last_capture_ms || 0, st.last_hud_ms, state.last_hud_items.length)
     : d.hudNotTriggered;
@@ -1358,6 +1384,7 @@ function saveConfig() {
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.capture_backend = document.getElementById("selCaptureBackend").value === "dxgi" ? "dxgi" : "gdi";
+  c.debug_save_hud_captures = document.getElementById("chkDebugHudCapture").checked;
   c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
   c.wheel_deadzone_px = Number(document.getElementById("rngDeadzone").value);
   c.wheel_scale = Number(document.getElementById("rngScale").value);

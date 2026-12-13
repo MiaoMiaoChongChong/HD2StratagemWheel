@@ -10,6 +10,7 @@ release/
 # Local runtime state & personal captures
 config.json
 data/icon_cache/
+debug_captures/
 *.log
 *.tmp
 

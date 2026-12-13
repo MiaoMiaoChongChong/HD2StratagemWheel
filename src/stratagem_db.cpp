@@ -344,6 +344,120 @@ BidirectionalMatch StratagemDatabase::MatchHudSequence(const std::vector<Directi
     return out;
 }
 
+BidirectionalMatch StratagemDatabase::MatchHudSlots(const std::vector<HudSlotObservation>& slots,
+                                                    StratagemColor observed_color) const {
+    BidirectionalMatch out{};
+    const size_t len = slots.size();
+    if (len < 3) return out;
+
+    bool all_valid = true;
+    std::vector<Direction> raw_code;
+    std::vector<float> best_scores;
+    raw_code.reserve(len);
+    best_scores.reserve(len);
+    for (const auto& s : slots) {
+        if (!s.valid) {
+            all_valid = false;
+            raw_code.push_back(Direction::Up);
+            best_scores.push_back(0.0f);
+        } else {
+            raw_code.push_back(s.best_dir);
+            best_scores.push_back(s.dir_scores[static_cast<size_t>(s.best_dir)]);
+        }
+    }
+
+    // 1. Exact sequence match if every slot has a valid direction.
+    if (all_valid) {
+        const StratagemEntry* best_exact = nullptr;
+        for (const auto& e : entries_) {
+            if (e.code == raw_code) {
+                if (!best_exact) {
+                    best_exact = &e;
+                } else if (observed_color != StratagemColor::Unknown &&
+                           e.color == observed_color && best_exact->color != observed_color) {
+                    best_exact = &e;
+                }
+            }
+        }
+        if (best_exact) {
+            out.matched = true;
+            out.fuzzy_repaired = false;
+            out.entry = best_exact;
+            return out;
+        }
+    }
+
+    // 2. Soft-score recovery using continuous 4-direction NCC scores across all slots.
+    //    Allows up to 1 strong-slot mismatch and up to 2 total slot mismatches (e.g. '就位' cross-fade
+    //    overlapping slots 0-1), deduplicating identical codes and preferring observed border color.
+    struct Cand {
+        const StratagemEntry* entry = nullptr;
+        float total_score = -1e9f;
+        int total_diffs = 0;
+        int first_diff = -1;
+    };
+    std::vector<Cand> cands;
+    for (const auto& e : entries_) {
+        if (e.code.size() != len) continue;
+        int strong_diffs = 0;
+        int total_diffs = 0;
+        int first_diff = -1;
+        float total_score = 0.0f;
+        for (size_t i = 0; i < len; ++i) {
+            const size_t d_i = static_cast<size_t>(e.code[i]);
+            if (slots[i].valid) {
+                total_score += slots[i].dir_scores[d_i];
+                if (slots[i].best_dir != e.code[i]) {
+                    ++total_diffs;
+                    if (first_diff < 0) first_diff = static_cast<int>(i);
+                    if (slots[i].strong) ++strong_diffs;
+                }
+            } else {
+                ++total_diffs;
+                if (first_diff < 0) first_diff = static_cast<int>(i);
+            }
+        }
+        if (strong_diffs <= 1 && total_diffs <= 2) {
+            // Merge duplicate code entries (preferring matching observed color) so duplicate wiki rows
+            // don't artificially collapse the runner-up margin to 0.
+            auto existing = std::find_if(cands.begin(), cands.end(), [&](const Cand& c) {
+                return c.entry->code == e.code;
+            });
+            if (existing == cands.end()) {
+                cands.push_back({&e, total_score, total_diffs, first_diff});
+            } else if (observed_color != StratagemColor::Unknown &&
+                       e.color == observed_color && existing->entry->color != observed_color) {
+                existing->entry = &e;
+            }
+        }
+    }
+
+    if (cands.empty()) return out;
+
+    // Slight tie-break bonus if icon border color matches the database category.
+    auto rank_score = [&](const Cand& c) -> float {
+        float s = c.total_score - 0.04f * static_cast<float>(c.total_diffs);
+        if (observed_color != StratagemColor::Unknown && c.entry->color == observed_color) {
+            s += 0.06f;
+        }
+        return s;
+    };
+
+    std::sort(cands.begin(), cands.end(), [&](const Cand& a, const Cand& b) {
+        return rank_score(a) > rank_score(b);
+    });
+
+    const float best_avg = cands[0].total_score / static_cast<float>(len);
+    const float margin = (cands.size() >= 2) ? (rank_score(cands[0]) - rank_score(cands[1])) : 1.0f;
+    if (margin >= 0.14f || (cands.size() == 1 && best_avg >= 0.62f)) {
+        out.matched = true;
+        out.fuzzy_repaired = true;
+        out.entry = cands[0].entry;
+        out.repaired_index = cands[0].first_diff;
+    }
+    return out;
+}
+
 void StratagemDatabase::UpsertCustom(const StratagemEntry& entry) {
     if (entry.code.size() < 2) return;
     StratagemEntry copy = entry;

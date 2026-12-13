@@ -10,13 +10,16 @@
 #include "wheel_overlay.hpp"
 
 #include <nlohmann/json.hpp>
+#include <shellapi.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -56,6 +59,15 @@ std::string TimeStampHms() {
     return std::string(buf);
 }
 
+std::string TimeStampFileCompact() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04u%02u%02u_%02u%02u%02u_%03u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return std::string(buf);
+}
+
 struct DiscoveredUnknown {
     std::string code;
     hd2::StratagemColor color = hd2::StratagemColor::Yellow;
@@ -67,6 +79,7 @@ public:
     std::filesystem::path config_path;
     std::filesystem::path db_path;
     std::filesystem::path icon_cache_dir;
+    std::filesystem::path debug_capture_dir;
     std::filesystem::path html_path;
 
     hd2::AppConfig cfg;
@@ -85,6 +98,8 @@ public:
     uint64_t wheel_opened_tick = 0;
     uint64_t preview_end_tick = 0;
     bool pending_hud_refresh = false;
+    int hud_scan_attempts = 0;
+    uint64_t next_hud_scan_tick = 0;
     bool dirty_render = false;
 
     std::vector<hd2::WheelItem> active_items;
@@ -93,6 +108,9 @@ public:
     double last_capture_ms = 0.0;
     double last_hud_ms = 0.0;
     int cached_icon_count = 0;
+    int debug_capture_count = 0;
+    uint64_t last_poll_debug_save_tick = 0;
+    int last_poll_debug_item_count = -1;
     bool last_game_fg = false;
 
     std::vector<DiscoveredUnknown> unknown_discovered;
@@ -158,7 +176,7 @@ public:
         return items;
     }
 
-    bool RunHudScanNow(HWND fg_wnd) {
+    bool RunHudScanNow(HWND fg_wnd, bool from_wheel_open) {
         // Only hide wheel briefly during capture on narrow aspect ratios (e.g. 4:3 / 16:10 at high scale)
         // where the centered wheel actually overlaps the top-left 26% x 66% HUD region.
         const bool temporarily_hid_wheel = wheel_active && overlay.OverlapsHudRoi(fg_wnd, 0.26f, 0.66f);
@@ -171,11 +189,32 @@ public:
         if (temporarily_hid_wheel && wheel_active) {
             dirty_render = true;
         }
-        if (!cap.ok || cap.image.Empty()) return false;
+        if (!cap.ok || cap.image.Empty()) {
+            if (cfg.debug_save_hud_captures && from_wheel_open) {
+                AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + cap.error);
+            }
+            return false;
+        }
         last_capture_ms = cap.elapsed_ms;
 
         const auto rec = hud_rec.Recognize(cap.image, cap.full_width, cap.full_height, db);
         last_hud_ms = rec.elapsed_ms;
+
+        if (cfg.debug_save_hud_captures) {
+            const uint64_t now_tick = GetTickCount64();
+            const int n_items = static_cast<int>(rec.items.size());
+            const bool should_save = from_wheel_open ||
+                                     ((now_tick - last_poll_debug_save_tick) >= 3000 &&
+                                      (n_items == 0 || n_items != last_poll_debug_item_count));
+            if (should_save) {
+                SaveHudDebugCapture(cap, rec, from_wheel_open);
+                if (!from_wheel_open) {
+                    last_poll_debug_save_tick = now_tick;
+                    last_poll_debug_item_count = n_items;
+                }
+            }
+        }
+
         if (!rec.ok || rec.items.empty()) return false;
 
         // Automatically cache official in-game cropped icons for verified stratagems.
@@ -211,6 +250,158 @@ public:
         return n;
     }
 
+    int CountDebugCaptureFiles() const {
+        std::error_code ec;
+        if (!std::filesystem::exists(debug_capture_dir, ec)) return 0;
+        int n = 0;
+        for (const auto& e : std::filesystem::directory_iterator(debug_capture_dir, ec)) {
+            if (e.is_regular_file(ec) && e.path().extension() == L".png") ++n;
+        }
+        return n;
+    }
+
+    int ClearDebugCaptures() {
+        int removed = 0;
+        std::error_code ec;
+        if (!std::filesystem::exists(debug_capture_dir, ec)) return 0;
+        for (const auto& e : std::filesystem::directory_iterator(debug_capture_dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const auto ext = e.path().extension();
+            if (ext == L".png" || ext == L".json") {
+                std::error_code rm_ec;
+                if (std::filesystem::remove(e.path(), rm_ec) && !rm_ec && ext == L".png") {
+                    ++removed;
+                }
+            }
+        }
+        debug_capture_count = CountDebugCaptureFiles();
+        return removed;
+    }
+
+    void PruneOldDebugCaptures(size_t max_keep) const {
+        std::error_code ec;
+        if (!std::filesystem::exists(debug_capture_dir, ec)) return;
+        std::vector<std::filesystem::path> pngs;
+        for (const auto& e : std::filesystem::directory_iterator(debug_capture_dir, ec)) {
+            if (e.is_regular_file(ec) && e.path().extension() == L".png") {
+                pngs.push_back(e.path());
+            }
+        }
+        if (pngs.size() <= max_keep) return;
+        std::sort(pngs.begin(), pngs.end());
+        const size_t to_remove = pngs.size() - max_keep;
+        for (size_t i = 0; i < to_remove; ++i) {
+            std::error_code rm_ec;
+            std::filesystem::remove(pngs[i], rm_ec);
+            auto meta = pngs[i];
+            meta.replace_extension(L".json");
+            std::filesystem::remove(meta, rm_ec);
+        }
+    }
+
+    void SaveHudDebugCapture(const hd2::CaptureFrameResult& cap,
+                             const hd2::HudRecognitionResult& rec,
+                             bool from_wheel_open) {
+        std::error_code ec;
+        std::filesystem::create_directories(debug_capture_dir, ec);
+
+        const std::string ts = TimeStampFileCompact();
+        const std::string backend_tag = cap.used_dxgi ? "dxgi" : "gdi";
+        const std::string stem = "hud_" + ts + "_" + backend_tag +
+                                 "_items" + std::to_string(rec.items.size()) +
+                                 "_blobs" + std::to_string(rec.detected_arrow_blobs);
+        const auto png_path = debug_capture_dir / (stem + ".png");
+        const auto json_path = debug_capture_dir / (stem + ".json");
+
+        std::string save_err;
+        const bool png_ok = capturer.SavePng(cap.image, png_path, save_err);
+
+        nlohmann::json items_arr = nlohmann::json::array();
+        for (const auto& it : rec.items) {
+            items_arr.push_back({
+                {"id", it.stratagem_id},
+                {"name_zh", it.name_zh},
+                {"name_en", it.name_en},
+                {"code", hd2::CodeToString(it.code)},
+                {"color", hd2::ColorToString(it.color)},
+                {"db_verified", it.db_verified},
+                {"fuzzy_repaired", it.fuzzy_repaired},
+                {"unknown_new", it.unknown_new},
+                {"min_arrow_score", it.min_arrow_score},
+            });
+        }
+
+        nlohmann::json blobs_arr = nlohmann::json::array();
+        for (const auto& b : rec.debug_blobs) {
+            blobs_arr.push_back({
+                {"x0", b.x0},
+                {"y0", b.y0},
+                {"x1", b.x1},
+                {"y1", b.y1},
+                {"dir", hd2::CodeToString({b.dir})},
+                {"score", b.score},
+                {"margin", b.margin},
+            });
+        }
+
+        const double mask_ratio = (rec.scan_pixels > 0)
+                                      ? (static_cast<double>(rec.mask_pixels) / static_cast<double>(rec.scan_pixels))
+                                      : 0.0;
+        const uint64_t held_ms = (from_wheel_open && wheel_opened_tick > 0)
+                                     ? (GetTickCount64() - wheel_opened_tick)
+                                     : 0;
+
+        nlohmann::json meta = {
+            {"timestamp", ts},
+            {"source", from_wheel_open ? "wheel_open" : "hud_poll"},
+            {"png_file", stem + ".png"},
+            {"png_saved", png_ok},
+            {"configured_backend", hd2::CaptureBackendToString(cfg.capture_backend)},
+            {"used_dxgi", cap.used_dxgi},
+            {"full_width", cap.full_width},
+            {"full_height", cap.full_height},
+            {"roi_width", cap.image.width},
+            {"roi_height", cap.image.height},
+            {"capture_ms", cap.elapsed_ms},
+            {"recognize_ms", rec.elapsed_ms},
+            {"hud_settle_delay_ms", cfg.hud_settle_delay_ms},
+            {"wheel_held_ms", held_ms},
+            {"scan_pixels", rec.scan_pixels},
+            {"mask_pixels", rec.mask_pixels},
+            {"mask_ratio", mask_ratio},
+            {"mean_lum", rec.mean_lum},
+            {"p50_lum", rec.p50_lum},
+            {"p90_lum", rec.p90_lum},
+            {"p99_lum", rec.p99_lum},
+            {"detected_arrow_blobs", rec.detected_arrow_blobs},
+            {"candidate_rows", rec.candidate_rows},
+            {"item_count", rec.items.size()},
+            {"items", std::move(items_arr)},
+            {"debug_blobs", std::move(blobs_arr)},
+        };
+
+        std::ofstream ofs(json_path, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs << meta.dump(2);
+        }
+
+        PruneOldDebugCaptures(40);
+        debug_capture_count = CountDebugCaptureFiles();
+
+        char summary[160];
+        std::snprintf(summary, sizeof(summary),
+                      "%s [%s] items=%zu blobs=%d mask=%.1f%% p90Y=%d -> %s.png",
+                      IsEn() ? "Debug capture" : "调试抓帧",
+                      backend_tag.c_str(),
+                      rec.items.size(),
+                      rec.detected_arrow_blobs,
+                      mask_ratio * 100.0,
+                      rec.p90_lum,
+                      stem.c_str());
+        AddLog(summary);
+        if (settings_wnd.IsVisible()) PushStateToUi();
+    }
+
     void OpenWheel() {
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
@@ -221,13 +412,16 @@ public:
         tracker.Reset();
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
-            // Instant 0ms display if we already have a recent HUD cache (< 45s old), plus silent live refresh after HUD animation settles!
-            const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < 45000);
+            // Instant 0ms display if we already have a recent HUD cache (< 120s old), plus silent live refresh after HUD animation settles!
+            const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < 120000);
             active_items = cache_fresh ? cached_hud_items : std::vector<hd2::WheelItem>{};
             pending_hud_refresh = true;
+            hud_scan_attempts = 0;
+            next_hud_scan_tick = wheel_opened_tick + static_cast<uint64_t>(cfg.hud_settle_delay_ms);
         } else {
             active_items = BuildLoadout4Plus6Items();
             pending_hud_refresh = false;
+            hud_scan_attempts = 0;
         }
 
         tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
@@ -252,6 +446,7 @@ public:
         wheel_active = false;
         wheel_preview_mode = false;
         pending_hud_refresh = false;
+        hud_scan_attempts = 0;
         dirty_render = false;
         input.SetWheelConfirmGate(false, hd2::TriggerMode::ReleaseOpenKey, 0, 0);
         overlay.Hide();
@@ -484,6 +679,7 @@ public:
                 {"game_foreground", last_game_fg},
                 {"synced_at_utc", db.SyncedAtUtc()},
                 {"cached_icon_count", cached_icon_count},
+                {"debug_capture_count", debug_capture_count},
                 {"last_capture_ms", last_capture_ms},
                 {"last_hud_ms", last_hud_ms},
             }},
@@ -596,6 +792,21 @@ public:
                                               : ("已清理 " + n_str + " 张图标缓存");
                 settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                 PushStateToUi();
+            } else if (type == "open_debug_captures_dir") {
+                std::error_code ec;
+                std::filesystem::create_directories(debug_capture_dir, ec);
+                ShellExecuteW(nullptr, L"open", debug_capture_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (type == "clear_debug_captures") {
+                const int removed = ClearDebugCaptures();
+                const std::string n_str = std::to_string(removed);
+                AddLog(IsEn()
+                           ? ("Cleared " + n_str + " HUD debug capture(s)")
+                           : ("已清理 " + n_str + " 份 HUD 调试抓帧留档"));
+                const std::string toast = IsEn()
+                                              ? ("Cleared " + n_str + " debug capture(s)")
+                                              : ("已清理 " + n_str + " 份调试留档");
+                settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
+                PushStateToUi();
             } else if (type == "preview_wheel") {
                 wheel_active = true;
                 wheel_preview_mode = true;
@@ -636,13 +847,31 @@ public:
                 return;
             }
 
-            if (pending_hud_refresh &&
-                (now - wheel_opened_tick) >= static_cast<uint64_t>(cfg.hud_settle_delay_ms)) {
-                pending_hud_refresh = false;
-                if (RunHudScanNow(fg)) {
+            if (pending_hud_refresh && now >= next_hud_scan_tick) {
+                const size_t prev_cached_count = cached_hud_items.size();
+                const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
+                ++hud_scan_attempts;
+
+                if (RunHudScanNow(fg, true)) {
                     active_items = cached_hud_items;
                     tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
                     dirty_render = true;
+
+                    // If item count suddenly plunged >50% within 15s (e.g. brief explosion/flash over part of HUD),
+                    // schedule one quick confirmation rescan while wheel remains open.
+                    const bool suspicious_drop = (hud_scan_attempts == 1) && prev_cache_recent &&
+                                                 (prev_cached_count >= 4) &&
+                                                 (cached_hud_items.size() * 2 < prev_cached_count);
+                    if (suspicious_drop) {
+                        next_hud_scan_tick = now + 110;
+                    } else {
+                        pending_hud_refresh = false;
+                    }
+                } else if (hud_scan_attempts < 4) {
+                    // Auto-retry while wheel is held (handles slow HUD fade-in during FPS drops or momentary glare).
+                    next_hud_scan_tick = now + 95;
+                } else {
+                    pending_hud_refresh = false;
                 }
             }
 
@@ -657,7 +886,7 @@ public:
         if (cfg.wheel_source_mode != hd2::WheelSourceMode::DynamicHud) return;
         HWND fg = nullptr;
         if (!hd2::InputEngine::IsForegroundHelldivers2(&fg)) return;
-        RunHudScanNow(fg);
+        RunHudScanNow(fg, false);
     }
 };
 
@@ -688,6 +917,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.config_path = app.base_dir / L"config.json";
     app.db_path = app.base_dir / L"data" / L"stratagems.json";
     app.icon_cache_dir = app.base_dir / L"data" / L"icon_cache";
+    app.debug_capture_dir = app.base_dir / L"debug_captures";
     app.html_path = app.base_dir / L"ui" / L"index.html";
 
     std::string err;
@@ -703,6 +933,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
                               : ("已加载本地战备库: " + count_str + " 条"));
     }
     app.cached_icon_count = app.loadout_rec.LoadIconCache(app.capturer, app.icon_cache_dir);
+    app.debug_capture_count = app.CountDebugCaptureFiles();
 
     if (!app.overlay.Initialize(hinst, err)) {
         if (!smoke_mode) {

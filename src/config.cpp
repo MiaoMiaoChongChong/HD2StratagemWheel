@@ -62,6 +62,7 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"only_in_game", cfg.only_in_game},
         {"hud_always_visible_poll", cfg.hud_always_visible_poll},
         {"auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start},
+        {"debug_save_hud_captures", cfg.debug_save_hud_captures},
         {"capture_backend", CaptureBackendToString(cfg.capture_backend)},
         {"wheel_deadzone_px", cfg.wheel_deadzone_px},
         {"wheel_max_radius_px", cfg.wheel_max_radius_px},
@@ -133,6 +134,7 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     cfg.only_in_game = j.value("only_in_game", cfg.only_in_game);
     cfg.hud_always_visible_poll = j.value("hud_always_visible_poll", cfg.hud_always_visible_poll);
     cfg.auto_sync_wiki_on_start = j.value("auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
+    cfg.debug_save_hud_captures = j.value("debug_save_hud_captures", cfg.debug_save_hud_captures);
     if (j.contains("capture_backend") && j["capture_backend"].is_string()) {
         cfg.capture_backend = StringToCaptureBackend(j["capture_backend"].get<std::string>());
     }

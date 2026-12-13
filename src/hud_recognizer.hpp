@@ -8,10 +8,28 @@
 
 namespace hd2 {
 
+struct HudDebugBlob {
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    Direction dir = Direction::Up;
+    float score = 0.0f;
+    float margin = 0.0f;
+};
+
 struct HudRecognitionResult {
     bool ok = false;
     double elapsed_ms = 0.0;
     int detected_arrow_blobs = 0;
+    int scan_pixels = 0;
+    int mask_pixels = 0;
+    int candidate_rows = 0;
+    float mean_lum = 0.0f;
+    int p50_lum = 0;
+    int p90_lum = 0;
+    int p99_lum = 0;
+    std::vector<HudDebugBlob> debug_blobs;
     std::vector<WheelItem> items;  // Top-to-bottom ordered currently callable stratagems
 };
 
@@ -33,14 +51,51 @@ private:
     static constexpr int kTplSize = 16;
     static constexpr int kTplPixels = kTplSize * kTplSize;
 
+    struct PatchEval {
+        bool valid = false;
+        Direction dir = Direction::Up;
+        float shape_score = 0.0f;
+        float ortho_score = 0.0f;
+        float ortho_margin = 0.0f;
+        std::array<float, 4> dir_scores{};
+        float contrast = 0.0f;
+        float core_cmin = 0.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+    };
+
+    struct GridHint {
+        bool valid = false;
+        int eff_w = 0;
+        int eff_h = 0;
+        float med_side = 0.0f;
+        float pitch_x = 0.0f;
+        float pitch_y = 0.0f;
+        float col0_cx = 0.0f;
+        float anchor_y = 0.0f;
+        float ref_core_cmin = 220.0f;
+    };
+
     // Precomputed zero-mean unit-norm canonical 16x16 templates for Up, Down, Left, Right,
-    // plus orthogonalized discriminative templates (template minus 4-way isotropic mean).
+    // plus orthogonalized discriminative templates (template minus 4-way isotropic mean),
+    // and foreground core / outer background pixel indices for physical contrast validation.
     std::array<float, kTplPixels> mean_template_{};
     std::array<std::array<float, kTplPixels>, 4> arrow_templates_{};
     std::array<std::array<float, kTplPixels>, 4> ortho_templates_{};
+    std::array<std::vector<int>, 4> core_indices_{};
+    std::array<std::vector<int>, 4> bg_indices_{};
+
+    mutable GridHint last_grid_{};
 
     static StratagemColor ClassifyIconBorderColor(const BgraImage& icon);
     void BuildCanonicalTemplates();
+    PatchEval EvalPatch(const std::array<float, kTplPixels>& cmin_patch,
+                        const std::array<float, kTplPixels>& lum_patch) const;
+    PatchEval ScoreSlotWithJitter(const std::vector<float>& cmin_img,
+                                  const std::vector<float>& lum_img,
+                                  int ww, int wh,
+                                  float cx, float cy,
+                                  float aw, float ah) const;
 };
 
 }  // namespace hd2
