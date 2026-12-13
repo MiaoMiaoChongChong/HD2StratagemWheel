@@ -70,30 +70,57 @@ bool CanonicalUpArrowContains(float nx, float ny) {
     return dx <= 0.23f;
 }
 
-void SamplePatchBilinear(const std::vector<float>& img, int ww, int wh,
-                         float x0, float y0, float bw, float bh,
-                         std::array<float, 256>& out) {
+struct BilinearTable16 {
+    int ix0[16];
+    int ix1[16];
+    float wx[16];
+    int iy0[16];
+    int iy1[16];
+    float wy[16];
+};
+
+void BuildBilinearTable16(int ww, int wh, float x0, float y0, float bw, float bh, BilinearTable16& t) {
     const float max_x = static_cast<float>(ww - 1) - 0.001f;
     const float max_y = static_cast<float>(wh - 1) - 0.001f;
+    const float sx = bw * (1.0f / 16.0f);
+    const float sy = bh * (1.0f / 16.0f);
+    for (int i = 0; i < 16; ++i) {
+        const float fx = std::clamp(x0 + (static_cast<float>(i) + 0.5f) * sx - 0.5f, 0.0f, max_x);
+        const int ix = static_cast<int>(fx);
+        t.ix0[i] = ix;
+        t.ix1[i] = (ix + 1 < ww) ? (ix + 1) : (ww - 1);
+        t.wx[i] = fx - static_cast<float>(ix);
+
+        const float fy = std::clamp(y0 + (static_cast<float>(i) + 0.5f) * sy - 0.5f, 0.0f, max_y);
+        const int iy = static_cast<int>(fy);
+        t.iy0[i] = iy;
+        t.iy1[i] = (iy + 1 < wh) ? (iy + 1) : (wh - 1);
+        t.wy[i] = fy - static_cast<float>(iy);
+    }
+}
+
+float SamplePatchWithTable(const std::vector<float>& img, int ww, const BilinearTable16& t,
+                           std::array<float, 256>& out) {
+    float vmax = 0.0f;
+    const float* base = img.data();
     for (int py = 0; py < 16; ++py) {
-        const float fy = std::clamp(y0 + (static_cast<float>(py) + 0.5f) * bh / 16.0f - 0.5f, 0.0f, max_y);
-        const int iy0 = static_cast<int>(fy);
-        const int iy1 = std::min(iy0 + 1, wh - 1);
-        const float wy = fy - static_cast<float>(iy0);
-        const size_t row0 = static_cast<size_t>(iy0) * static_cast<size_t>(ww);
-        const size_t row1 = static_cast<size_t>(iy1) * static_cast<size_t>(ww);
+        const float wy = t.wy[py];
+        const float omy = 1.0f - wy;
+        const float* r0 = base + static_cast<size_t>(t.iy0[py]) * static_cast<size_t>(ww);
+        const float* r1 = base + static_cast<size_t>(t.iy1[py]) * static_cast<size_t>(ww);
+        float* dst = out.data() + static_cast<size_t>(py * 16);
         for (int px = 0; px < 16; ++px) {
-            const float fx = std::clamp(x0 + (static_cast<float>(px) + 0.5f) * bw / 16.0f - 0.5f, 0.0f, max_x);
-            const int ix0 = static_cast<int>(fx);
-            const int ix1 = std::min(ix0 + 1, ww - 1);
-            const float wx = fx - static_cast<float>(ix0);
-            const float top = img[row0 + static_cast<size_t>(ix0)] * (1.0f - wx) +
-                              img[row0 + static_cast<size_t>(ix1)] * wx;
-            const float bot = img[row1 + static_cast<size_t>(ix0)] * (1.0f - wx) +
-                              img[row1 + static_cast<size_t>(ix1)] * wx;
-            out[static_cast<size_t>(py * 16 + px)] = top * (1.0f - wy) + bot * wy;
+            const int ix0 = t.ix0[px];
+            const int ix1 = t.ix1[px];
+            const float wx = t.wx[px];
+            const float top = r0[ix0] + (r0[ix1] - r0[ix0]) * wx;
+            const float bot = r1[ix0] + (r1[ix1] - r1[ix0]) * wx;
+            const float v = top * omy + bot * wy;
+            dst[px] = v;
+            if (v > vmax) vmax = v;
         }
     }
+    return vmax;
 }
 
 }  // namespace
@@ -259,10 +286,21 @@ StratagemColor HudStratagemRecognizer::ClassifyIconBorderColor(const BgraImage& 
     return StratagemColor::Yellow;
 }
 
-HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatch(
-    const std::array<float, kTplPixels>& cmin_patch,
-    const std::array<float, kTplPixels>& lum_patch) const {
+HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatchAt(
+    const std::vector<float>& cmin_img,
+    const std::vector<float>& lum_img,
+    int ww, int wh,
+    float x0, float y0,
+    float bw, float bh) const {
     PatchEval out{};
+
+    BilinearTable16 tbl{};
+    BuildBilinearTable16(ww, wh, x0, y0, bw, bh, tbl);
+
+    std::array<float, kTplPixels> cmin_patch{};
+    const float max_cmin = SamplePatchWithTable(cmin_img, ww, tbl, cmin_patch);
+    // Exact algebraic prune: core_cmin >= 105.0f is impossible if every pixel in the patch is < 105.0f.
+    if (max_cmin < 105.0f) return out;
 
     struct ChanScore {
         bool valid = false;
@@ -326,32 +364,52 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatch(
     };
 
     const ChanScore rc = score_channel(cmin_patch);
-    const ChanScore rl = score_channel(lum_patch);
-    if (!rc.valid && !rl.valid) return out;
 
     // Prefer cmin = min(R,G,B): white arrows peak in all 3 channels while colored bright skies
-    // (yellow/blue/orange/green) stay much lower in at least one channel, giving huge SNR and
-    // ignoring colored scenery edges. Fall back to lum only on high-cmin neutral white scenes.
-    ChanScore chosen = rc.valid ? rc : rl;
-    if (rc.valid && rl.valid) {
-        const float max_cmin = *std::max_element(cmin_patch.begin(), cmin_patch.end());
-        if ((rl.shape + 0.5f * rl.ortho) > (rc.shape + 0.5f * rc.ortho) + 0.08f && max_cmin >= 200.0f) {
+    // (yellow/blue/orange/green) stay much lower in at least one channel.
+    // Exact lazy evaluation of lum_patch: rl can only ever win when !rc.valid, OR when
+    // max_cmin >= 200.0f and (rc.shape + 0.5*rc.ortho) < 1.42f (since rl.shape + 0.5*rl.ortho <= 1.50f).
+    std::array<float, kTplPixels> lum_patch{};
+    bool lum_sampled = false;
+    ChanScore chosen = rc;
+    const bool need_lum_score = !rc.valid || (max_cmin >= 200.0f && (rc.shape + 0.5f * rc.ortho) < 1.42f);
+    if (need_lum_score) {
+        const float max_lum = SamplePatchWithTable(lum_img, ww, tbl, lum_patch);
+        lum_sampled = true;
+        if (max_lum < 120.0f) return out;
+        const ChanScore rl = score_channel(lum_patch);
+        if (!rc.valid) {
+            if (!rl.valid) return out;
+            chosen = rl;
+        } else if (rl.valid && (rl.shape + 0.5f * rl.ortho) > (rc.shape + 0.5f * rc.ortho) + 0.08f) {
             chosen = rl;
         }
     }
+    if (!chosen.valid) return out;
 
     const size_t bd = static_cast<size_t>(chosen.dir);
     const auto& cm = core_indices_[bd];
     const auto& bm = bg_indices_[bd];
     if (cm.empty() || bm.empty()) return out;
 
-    float core_cmin = 0.0f, core_lum = 0.0f;
+    float core_cmin = 0.0f;
     for (int idx : cm) {
         core_cmin += cmin_patch[static_cast<size_t>(idx)];
-        core_lum += lum_patch[static_cast<size_t>(idx)];
     }
     core_cmin /= static_cast<float>(cm.size());
+    if (core_cmin < 105.0f) return out;
+
+    if (!lum_sampled) {
+        const float max_lum = SamplePatchWithTable(lum_img, ww, tbl, lum_patch);
+        if (max_lum < 120.0f) return out;
+    }
+
+    float core_lum = 0.0f;
+    for (int idx : cm) {
+        core_lum += lum_patch[static_cast<size_t>(idx)];
+    }
     core_lum /= static_cast<float>(cm.size());
+    if (core_lum < 120.0f) return out;
 
     float bg_cmin = 0.0f, bg_lum = 0.0f;
     for (int idx : bm) {
@@ -360,8 +418,6 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatch(
     }
     bg_cmin /= static_cast<float>(bm.size());
     bg_lum /= static_cast<float>(bm.size());
-
-    if (core_cmin < 105.0f || core_lum < 120.0f) return out;
 
     const float contrast = std::max(core_cmin - bg_cmin, core_lum - bg_lum);
     // Allow subtle contrast (down to 3.5 gray levels) ONLY on near-255 pure-white snow/sun skies
@@ -390,8 +446,38 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::ScoreSlotWithJitter(
     PatchEval best{};
     float best_obj = -1e9f;
 
-    std::array<float, kTplPixels> cp{};
-    std::array<float, kTplPixels> lp{};
+    // Exact bounding-box precheck over all coarse+fine jitter offsets (+-1.7px).
+    // Immediately prunes dark/empty rows and completely flat regions before any 16x16 sampling.
+    const int bx0 = std::clamp(static_cast<int>(std::floor(cx - aw * 0.5f - 1.8f)), 0, ww - 1);
+    const int by0 = std::clamp(static_cast<int>(std::floor(cy - ah * 0.5f - 1.8f)), 0, wh - 1);
+    const int bx1 = std::clamp(static_cast<int>(std::ceil(cx + aw * 0.5f + 1.8f)), bx0, ww - 1);
+    const int by1 = std::clamp(static_cast<int>(std::ceil(cy + ah * 0.5f + 1.8f)), by0, wh - 1);
+    float box_min_cm = 255.0f;
+    float box_max_cm = 0.0f;
+    const float* cm_base = cmin_img.data();
+    for (int y = by0; y <= by1; ++y) {
+        const float* row = cm_base + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        for (int x = bx0; x <= bx1; ++x) {
+            const float v = row[x];
+            if (v < box_min_cm) box_min_cm = v;
+            if (v > box_max_cm) box_max_cm = v;
+        }
+    }
+    if (box_max_cm < 105.0f) return best;
+    if ((box_max_cm - box_min_cm) < 3.5f) {
+        float box_min_lm = 255.0f;
+        float box_max_lm = 0.0f;
+        const float* lm_base = lum_img.data();
+        for (int y = by0; y <= by1; ++y) {
+            const float* row = lm_base + static_cast<size_t>(y) * static_cast<size_t>(ww);
+            for (int x = bx0; x <= bx1; ++x) {
+                const float v = row[x];
+                if (v < box_min_lm) box_min_lm = v;
+                if (v > box_max_lm) box_max_lm = v;
+            }
+        }
+        if (box_max_lm < 120.0f || (box_max_lm - box_min_lm) < 3.5f) return best;
+    }
 
     auto eval_at = [&](float test_cx, float test_cy) {
         const float x0 = test_cx - aw * 0.5f;
@@ -399,9 +485,7 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::ScoreSlotWithJitter(
         if (x0 < 1.0f || y0 < 1.0f || x0 + aw >= static_cast<float>(ww - 1) || y0 + ah >= static_cast<float>(wh - 1)) {
             return;
         }
-        SamplePatchBilinear(cmin_img, ww, wh, x0, y0, aw, ah, cp);
-        SamplePatchBilinear(lum_img, ww, wh, x0, y0, aw, ah, lp);
-        PatchEval ev = EvalPatch(cp, lp);
+        PatchEval ev = EvalPatchAt(cmin_img, lum_img, ww, wh, x0, y0, aw, ah);
         if (!ev.valid) return;
         const float obj = ev.shape_score + 0.5f * ev.ortho_score;
         if (obj > best_obj) {
@@ -412,16 +496,25 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::ScoreSlotWithJitter(
         }
     };
 
-    // Coarse 3x3 search across +-1.2px
+    // Probe grid center first: unmistakable centered arrows exit immediately without 16 redundant jitter evaluations.
+    eval_at(cx, cy);
+    if (best.valid && best.shape_score >= 0.90f && best.ortho_score >= 0.65f &&
+        best.ortho_margin >= 0.55f && best.contrast >= 18.0f) {
+        return best;
+    }
+
+    // Coarse 3x3 search across +-1.2px (skipping already-evaluated center)
     constexpr float kCoarse[3] = {-1.2f, 0.0f, 1.2f};
     for (float dy : kCoarse) {
         for (float dx : kCoarse) {
+            if (dx == 0.0f && dy == 0.0f) continue;
             eval_at(cx + dx, cy + dy);
         }
     }
 
-    // Fine +-0.5px refinement around the coarse winner (only when an arrow-like candidate exists)
-    if (best.valid && best.shape_score >= 0.55f) {
+    // Fine +-0.5px refinement around the coarse winner (skip when coarse already locked a razor-sharp arrow)
+    if (best.valid && best.shape_score >= 0.55f &&
+        !(best.shape_score >= 0.91f && best.ortho_margin >= 0.55f && best.contrast >= 18.0f)) {
         const float base_cx = best.cx;
         const float base_cy = best.cy;
         constexpr float kFine[3] = {-0.5f, 0.0f, 0.5f};
@@ -465,89 +558,138 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     const int pad_y0 = std::max(0, scan_y0 - r_bg);
     const int pad_y1 = std::min(wh, scan_y1 + r_bg);
 
-    std::vector<float> cmin_img(static_cast<size_t>(ww) * static_cast<size_t>(wh), 0.0f);
-    std::vector<float> lum_img(static_cast<size_t>(ww) * static_cast<size_t>(wh), 0.0f);
+    const size_t grid_n = static_cast<size_t>(ww) * static_cast<size_t>(wh);
+    if (scratch_cmin_.size() != grid_n) {
+        scratch_cmin_.assign(grid_n, 0.0f);
+        scratch_lum_.assign(grid_n, 0.0f);
+        scratch_mask_.assign(grid_n, 0);
+        scratch_visited_.assign(grid_n, 0);
+    } else {
+        for (int y = scan_y0; y < scan_y1; ++y) {
+            const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(ww) + static_cast<size_t>(scan_x0);
+            const size_t row_len = static_cast<size_t>(scan_x1 - scan_x0);
+            std::fill_n(scratch_mask_.data() + row_off, row_len, static_cast<uint8_t>(0));
+            std::fill_n(scratch_visited_.data() + row_off, row_len, static_cast<uint8_t>(0));
+        }
+    }
+    auto& cmin_img = scratch_cmin_;
+    auto& lum_img = scratch_lum_;
     std::array<int, 256> lum_hist{};
     int scan_pixels = 0;
     int64_t lum_sum = 0;
 
+    const uint8_t* roi_ptr = roi.bgra.data();
+    const size_t roi_stride = static_cast<size_t>(roi.width) * 4u;
     for (int y = pad_y0; y < pad_y1; ++y) {
         const bool in_y = (y >= scan_y0 && y < scan_y1);
-        for (int x = pad_x0; x < pad_x1; ++x) {
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            if (ds == 2) {
-                const int sy0 = y * 2;
-                const int sx0 = x * 2;
-                const size_t i00 = (static_cast<size_t>(sy0) * static_cast<size_t>(roi.width) + static_cast<size_t>(sx0)) * 4u;
-                const size_t i01 = i00 + 4u;
-                const size_t i10 = i00 + static_cast<size_t>(roi.width) * 4u;
-                const size_t i11 = i10 + 4u;
-                b = 0.25f * static_cast<float>(roi.bgra[i00 + 0] + roi.bgra[i01 + 0] + roi.bgra[i10 + 0] + roi.bgra[i11 + 0]);
-                g = 0.25f * static_cast<float>(roi.bgra[i00 + 1] + roi.bgra[i01 + 1] + roi.bgra[i10 + 1] + roi.bgra[i11 + 1]);
-                r = 0.25f * static_cast<float>(roi.bgra[i00 + 2] + roi.bgra[i01 + 2] + roi.bgra[i10 + 2] + roi.bgra[i11 + 2]);
-            } else {
-                const size_t sidx = (static_cast<size_t>(y) * static_cast<size_t>(roi.width) + static_cast<size_t>(x)) * 4u;
-                b = static_cast<float>(roi.bgra[sidx + 0]);
-                g = static_cast<float>(roi.bgra[sidx + 1]);
-                r = static_cast<float>(roi.bgra[sidx + 2]);
+        float* lum_row = lum_img.data() + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        float* cm_row = cmin_img.data() + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        if (ds == 2) {
+            const uint8_t* s0 = roi_ptr + static_cast<size_t>(y * 2) * roi_stride;
+            const uint8_t* s1 = s0 + roi_stride;
+            for (int x = pad_x0; x < pad_x1; ++x) {
+                const size_t o = static_cast<size_t>(x * 2) * 4u;
+                const float b = 0.25f * static_cast<float>(s0[o + 0] + s0[o + 4] + s1[o + 0] + s1[o + 4]);
+                const float g = 0.25f * static_cast<float>(s0[o + 1] + s0[o + 5] + s1[o + 1] + s1[o + 5]);
+                const float r = 0.25f * static_cast<float>(s0[o + 2] + s0[o + 6] + s1[o + 2] + s1[o + 6]);
+                const float yv = 0.299f * r + 0.587f * g + 0.114f * b;
+                const float cm = std::min(r, std::min(g, b));
+                lum_row[x] = yv;
+                cm_row[x] = cm;
+                if (in_y && x >= scan_x0 && x < scan_x1) {
+                    const int yi = std::clamp(static_cast<int>(yv + 0.5f), 0, 255);
+                    ++lum_hist[static_cast<size_t>(yi)];
+                    lum_sum += yi;
+                    ++scan_pixels;
+                }
             }
-            const float yv = 0.299f * r + 0.587f * g + 0.114f * b;
-            const float cm = std::min({r, g, b});
-
-            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(ww) + static_cast<size_t>(x);
-            lum_img[idx] = yv;
-            cmin_img[idx] = cm;
-
-            if (in_y && x >= scan_x0 && x < scan_x1) {
-                const int yi = std::clamp(static_cast<int>(yv + 0.5f), 0, 255);
-                ++lum_hist[static_cast<size_t>(yi)];
-                lum_sum += yi;
-                ++scan_pixels;
+        } else {
+            const uint8_t* s0 = roi_ptr + static_cast<size_t>(y) * roi_stride;
+            for (int x = pad_x0; x < pad_x1; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4u;
+                const float b = static_cast<float>(s0[o + 0]);
+                const float g = static_cast<float>(s0[o + 1]);
+                const float r = static_cast<float>(s0[o + 2]);
+                const float yv = 0.299f * r + 0.587f * g + 0.114f * b;
+                const float cm = std::min(r, std::min(g, b));
+                lum_row[x] = yv;
+                cm_row[x] = cm;
+                if (in_y && x >= scan_x0 && x < scan_x1) {
+                    const int yi = std::clamp(static_cast<int>(yv + 0.5f), 0, 255);
+                    ++lum_hist[static_cast<size_t>(yi)];
+                    lum_sum += yi;
+                    ++scan_pixels;
+                }
             }
         }
     }
 
-    // Integral image of cmin over [pad_y0..pad_y1, pad_x0..pad_x1] for O(1) local background estimation.
+    // Integral image of 4*cmin (exact uint32_t for 2x2 box averages, zero precision loss, half the bandwidth of double).
     const int pw = pad_x1 - pad_x0;
     const int ph = pad_y1 - pad_y0;
     const int ii_w = pw + 1;
-    std::vector<double> ii_cmin(static_cast<size_t>(ph + 1) * static_cast<size_t>(ii_w), 0.0);
+    const size_t ii_n = static_cast<size_t>(ph + 1) * static_cast<size_t>(ii_w);
+    if (scratch_ii_.size() < ii_n) scratch_ii_.resize(ii_n, 0u);
+    auto& ii_cmin = scratch_ii_;
+    std::fill_n(ii_cmin.data(), static_cast<size_t>(ii_w), 0u);
     for (int y = 0; y < ph; ++y) {
-        double row_acc = 0.0;
-        const size_t src_row = static_cast<size_t>(pad_y0 + y) * static_cast<size_t>(ww) + static_cast<size_t>(pad_x0);
-        const size_t prev_ii = static_cast<size_t>(y) * static_cast<size_t>(ii_w);
-        const size_t cur_ii = static_cast<size_t>(y + 1) * static_cast<size_t>(ii_w);
+        uint32_t row_acc = 0u;
+        const float* src_row = cmin_img.data() + static_cast<size_t>(pad_y0 + y) * static_cast<size_t>(ww) + static_cast<size_t>(pad_x0);
+        const uint32_t* prev_ii = ii_cmin.data() + static_cast<size_t>(y) * static_cast<size_t>(ii_w);
+        uint32_t* cur_ii = ii_cmin.data() + static_cast<size_t>(y + 1) * static_cast<size_t>(ii_w);
+        cur_ii[0] = 0u;
         for (int x = 0; x < pw; ++x) {
-            row_acc += static_cast<double>(cmin_img[src_row + static_cast<size_t>(x)]);
-            ii_cmin[cur_ii + static_cast<size_t>(x + 1)] = ii_cmin[prev_ii + static_cast<size_t>(x + 1)] + row_acc;
+            row_acc += static_cast<uint32_t>(src_row[x] * 4.0f + 0.5f);
+            cur_ii[x + 1] = prev_ii[x + 1] + row_acc;
         }
     }
 
     // Adaptive local-contrast seed mask on cmin (immune to blown-out yellow/blue/orange/white skies).
-    std::vector<uint8_t> mask(static_cast<size_t>(ww) * static_cast<size_t>(wh), 0);
+    auto& mask = scratch_mask_;
     int mask_pixels = 0;
+    const bool full_x_pad = (scan_x0 - r_bg >= pad_x0) && (scan_x1 - 1 + r_bg < pad_x1);
+    const int full_w_box = 2 * r_bg + 1;
     for (int y = scan_y0; y < scan_y1; ++y) {
         const int by0 = std::max(pad_y0, y - r_bg) - pad_y0;
         const int by1 = std::min(pad_y1 - 1, y + r_bg) - pad_y0 + 1;
-        const size_t r0 = static_cast<size_t>(by0) * static_cast<size_t>(ii_w);
-        const size_t r1 = static_cast<size_t>(by1) * static_cast<size_t>(ii_w);
+        const uint32_t* r0 = ii_cmin.data() + static_cast<size_t>(by0) * static_cast<size_t>(ii_w);
+        const uint32_t* r1 = ii_cmin.data() + static_cast<size_t>(by1) * static_cast<size_t>(ii_w);
         const int h_box = by1 - by0;
-        for (int x = scan_x0; x < scan_x1; ++x) {
-            const int bx0 = std::max(pad_x0, x - r_bg) - pad_x0;
-            const int bx1 = std::min(pad_x1 - 1, x + r_bg) - pad_x0 + 1;
-            const double sum = ii_cmin[r1 + static_cast<size_t>(bx1)] -
-                               ii_cmin[r0 + static_cast<size_t>(bx1)] -
-                               ii_cmin[r1 + static_cast<size_t>(bx0)] +
-                               ii_cmin[r0 + static_cast<size_t>(bx0)];
-            const float bg_cmin = static_cast<float>(sum / static_cast<double>(h_box * (bx1 - bx0)));
-            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(ww) + static_cast<size_t>(x);
-            const float cm = cmin_img[idx];
-            const float yv = lum_img[idx];
-            const float d_cmin = cm - bg_cmin;
-            const float thresh = std::clamp(0.28f * (255.0f - bg_cmin), 2.2f, 32.0f);
-            if (d_cmin >= thresh && cm >= 100.0f && yv >= 115.0f) {
-                mask[idx] = 1;
-                ++mask_pixels;
+        const float inv_full_area = 0.25f / static_cast<float>(h_box * full_w_box);
+        const float* cm_row = cmin_img.data() + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        const float* lum_row = lum_img.data() + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        uint8_t* mask_row = mask.data() + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        if (full_x_pad) {
+            for (int x = scan_x0; x < scan_x1; ++x) {
+                const float cm = cm_row[x];
+                if (cm < 100.0f) continue;
+                const float yv = lum_row[x];
+                if (yv < 115.0f) continue;
+                const int bx0 = x - r_bg - pad_x0;
+                const int bx1 = bx0 + full_w_box;
+                const uint32_t sum4 = r1[bx1] - r0[bx1] - r1[bx0] + r0[bx0];
+                const float bg_cmin = static_cast<float>(sum4) * inv_full_area;
+                const float thresh = std::clamp(0.28f * (255.0f - bg_cmin), 2.2f, 32.0f);
+                if (cm - bg_cmin >= thresh) {
+                    mask_row[x] = 1;
+                    ++mask_pixels;
+                }
+            }
+        } else {
+            for (int x = scan_x0; x < scan_x1; ++x) {
+                const float cm = cm_row[x];
+                if (cm < 100.0f) continue;
+                const float yv = lum_row[x];
+                if (yv < 115.0f) continue;
+                const int bx0 = std::max(pad_x0, x - r_bg) - pad_x0;
+                const int bx1 = std::min(pad_x1 - 1, x + r_bg) - pad_x0 + 1;
+                const uint32_t sum4 = r1[bx1] - r0[bx1] - r1[bx0] + r0[bx0];
+                const float bg_cmin = static_cast<float>(sum4) * (0.25f / static_cast<float>(h_box * (bx1 - bx0)));
+                const float thresh = std::clamp(0.28f * (255.0f - bg_cmin), 2.2f, 32.0f);
+                if (cm - bg_cmin >= thresh) {
+                    mask_row[x] = 1;
+                    ++mask_pixels;
+                }
             }
         }
     }
@@ -575,46 +717,51 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     const int max_arrow_px = std::max(18, static_cast<int>(eff_screen_h * 0.0250f));
     const int max_blob_area = max_arrow_px * max_arrow_px * 3;
 
-    std::vector<uint8_t> visited(mask.size(), 0);
-    std::vector<int> q;
-    q.reserve(1024);
+    auto& visited = scratch_visited_;
+    auto& q = scratch_q_;
+    if (q.capacity() < 1024) q.reserve(1024);
     std::vector<ArrowBlob> blobs;
-    std::array<float, kTplPixels> cp{};
-    std::array<float, kTplPixels> lp{};
 
     for (int y = scan_y0; y < scan_y1; ++y) {
+        const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(ww);
         for (int x = scan_x0; x < scan_x1; ++x) {
-            const size_t start = static_cast<size_t>(y) * static_cast<size_t>(ww) + static_cast<size_t>(x);
+            const size_t start = row_off + static_cast<size_t>(x);
             if (!mask[start] || visited[start]) continue;
 
             visited[start] = 1;
             q.clear();
-            q.push_back(static_cast<int>(start));
+            q.push_back((static_cast<uint32_t>(y) << 16) | static_cast<uint32_t>(x));
 
             int bx0 = x, bx1 = x, by0 = y, by1 = y;
             int area = 0;
             size_t head = 0;
             // Always finish marking the entire connected component visited so huge regions never fracture.
             while (head < q.size()) {
-                const int cur = q[head++];
-                const int cx = cur % ww;
-                const int cy = cur / ww;
+                const uint32_t cur = q[head++];
+                const int cx = static_cast<int>(cur & 0xFFFFu);
+                const int cy = static_cast<int>(cur >> 16);
                 ++area;
                 if (cx < bx0) bx0 = cx;
                 if (cx > bx1) bx1 = cx;
                 if (cy < by0) by0 = cy;
                 if (cy > by1) by1 = cy;
 
-                const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-                for (const auto& d : dirs) {
-                    const int nx = cx + d[0];
-                    const int ny = cy + d[1];
-                    if (nx < scan_x0 || nx >= scan_x1 || ny < scan_y0 || ny >= scan_y1) continue;
-                    const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(ww) + static_cast<size_t>(nx);
-                    if (mask[nidx] && !visited[nidx]) {
-                        visited[nidx] = 1;
-                        q.push_back(static_cast<int>(nidx));
-                    }
+                const size_t cur_idx = static_cast<size_t>(cy) * static_cast<size_t>(ww) + static_cast<size_t>(cx);
+                if (cx + 1 < scan_x1 && mask[cur_idx + 1] && !visited[cur_idx + 1]) {
+                    visited[cur_idx + 1] = 1;
+                    q.push_back((static_cast<uint32_t>(cy) << 16) | static_cast<uint32_t>(cx + 1));
+                }
+                if (cx - 1 >= scan_x0 && mask[cur_idx - 1] && !visited[cur_idx - 1]) {
+                    visited[cur_idx - 1] = 1;
+                    q.push_back((static_cast<uint32_t>(cy) << 16) | static_cast<uint32_t>(cx - 1));
+                }
+                if (cy + 1 < scan_y1 && mask[cur_idx + static_cast<size_t>(ww)] && !visited[cur_idx + static_cast<size_t>(ww)]) {
+                    visited[cur_idx + static_cast<size_t>(ww)] = 1;
+                    q.push_back((static_cast<uint32_t>(cy + 1) << 16) | static_cast<uint32_t>(cx));
+                }
+                if (cy - 1 >= scan_y0 && mask[cur_idx - static_cast<size_t>(ww)] && !visited[cur_idx - static_cast<size_t>(ww)]) {
+                    visited[cur_idx - static_cast<size_t>(ww)] = 1;
+                    q.push_back((static_cast<uint32_t>(cy - 1) << 16) | static_cast<uint32_t>(cx));
                 }
             }
 
@@ -629,13 +776,9 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             const float fill = static_cast<float>(area) / static_cast<float>(bw * bh);
             if (fill < 0.28f || fill > 0.80f) continue;
 
-            SamplePatchBilinear(cmin_img, ww, wh,
-                                static_cast<float>(bx0), static_cast<float>(by0),
-                                static_cast<float>(bw), static_cast<float>(bh), cp);
-            SamplePatchBilinear(lum_img, ww, wh,
-                                static_cast<float>(bx0), static_cast<float>(by0),
-                                static_cast<float>(bw), static_cast<float>(bh), lp);
-            const PatchEval ev = EvalPatch(cp, lp);
+            const PatchEval ev = EvalPatchAt(cmin_img, lum_img, ww, wh,
+                                             static_cast<float>(bx0), static_cast<float>(by0),
+                                             static_cast<float>(bw), static_cast<float>(bh));
             if (ev.valid && ev.shape_score >= 0.70f && ev.ortho_score >= 0.25f && ev.ortho_margin >= 0.22f) {
                 ArrowBlob ab{};
                 ab.x0 = bx0;

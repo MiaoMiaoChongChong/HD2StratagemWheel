@@ -27,6 +27,51 @@ FastScreenCapturer::FastScreenCapturer() {
 
 FastScreenCapturer::~FastScreenCapturer() {
     ReleaseDuplication();
+    ReleaseGdiCache();
+}
+
+void FastScreenCapturer::ReleaseGdiCache() {
+    if (gdi_mem_dc_) {
+        if (gdi_old_bmp_) {
+            SelectObject(gdi_mem_dc_, gdi_old_bmp_);
+            gdi_old_bmp_ = nullptr;
+        }
+        if (gdi_dib_) {
+            DeleteObject(gdi_dib_);
+            gdi_dib_ = nullptr;
+        }
+        DeleteDC(gdi_mem_dc_);
+        gdi_mem_dc_ = nullptr;
+    }
+    gdi_bits_ = nullptr;
+    gdi_w_ = 0;
+    gdi_h_ = 0;
+}
+
+bool FastScreenCapturer::EnsureGdiBuffer(HDC screen_dc, int w, int h) {
+    if (gdi_mem_dc_ && gdi_dib_ && gdi_bits_ && gdi_w_ == w && gdi_h_ == h) return true;
+    ReleaseGdiCache();
+
+    gdi_mem_dc_ = CreateCompatibleDC(screen_dc);
+    if (!gdi_mem_dc_) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    gdi_dib_ = CreateDIBSection(gdi_mem_dc_, &bmi, DIB_RGB_COLORS, &gdi_bits_, nullptr, 0);
+    if (!gdi_dib_ || !gdi_bits_) {
+        ReleaseGdiCache();
+        return false;
+    }
+    gdi_old_bmp_ = SelectObject(gdi_mem_dc_, gdi_dib_);
+    gdi_w_ = w;
+    gdi_h_ = h;
+    return true;
 }
 
 void FastScreenCapturer::ReleaseDuplication() {
@@ -394,33 +439,24 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
         res.error = "GetDC failed";
         return res;
     }
-    HDC mem_dc = CreateCompatibleDC(screen_dc);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (mem_dc && dib && bits) {
-        HGDIOBJ old = SelectObject(mem_dc, dib);
-        if (BitBlt(mem_dc, 0, 0, w, h, screen_dc, base.left, base.top, SRCCOPY)) {
+    if (EnsureGdiBuffer(screen_dc, w, h)) {
+        if (BitBlt(gdi_mem_dc_, 0, 0, w, h, screen_dc, base.left, base.top, SRCCOPY)) {
             res.image.width = w;
             res.image.height = h;
-            res.image.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-            std::memcpy(res.image.bgra.data(), bits, res.image.bgra.size());
-            for (size_t i = 3; i < res.image.bgra.size(); i += 4) res.image.bgra[i] = 255;
+            const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+            res.image.bgra.resize(px_count * 4u);
+            const auto* src32 = static_cast<const uint32_t*>(gdi_bits_);
+            auto* dst32 = reinterpret_cast<uint32_t*>(res.image.bgra.data());
+            for (size_t i = 0; i < px_count; ++i) {
+                dst32[i] = src32[i] | 0xFF000000u;
+            }
             res.ok = true;
         } else {
             res.error = "BitBlt failed";
         }
-        SelectObject(mem_dc, old);
+    } else {
+        res.error = "CreateDIBSection failed";
     }
-    if (dib) DeleteObject(dib);
-    if (mem_dc) DeleteDC(mem_dc);
     ReleaseDC(nullptr, screen_dc);
 
     res.elapsed_ms = std::chrono::duration<double, std::milli>(

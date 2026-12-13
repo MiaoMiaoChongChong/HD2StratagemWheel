@@ -47,11 +47,13 @@ public:
     bool LoadPng(const std::filesystem::path& path, BgraImage& out_img, std::string& err_out);
 
     void ReleaseDuplication();
+    void ReleaseGdiCache();
 
 private:
     bool EnsureInitForWindow(HWND target_wnd, std::string& err_out);
     bool InitForMonitor(HMONITOR monitor, std::string& err_out);
     bool EnsureStaging(int w, int h, DXGI_FORMAT fmt, std::string& err_out);
+    bool EnsureGdiBuffer(HDC screen_dc, int w, int h);
     void RebuildFp16Lut(float sdr_white_nits);
     float QuerySdrWhiteLevelNits(const std::wstring& gdi_device_name) const;
 
@@ -71,6 +73,13 @@ private:
     int staging_w_ = 0;
     int staging_h_ = 0;
     DXGI_FORMAT staging_fmt_ = DXGI_FORMAT_UNKNOWN;
+
+    HDC gdi_mem_dc_ = nullptr;
+    HBITMAP gdi_dib_ = nullptr;
+    HGDIOBJ gdi_old_bmp_ = nullptr;
+    void* gdi_bits_ = nullptr;
+    int gdi_w_ = 0;
+    int gdi_h_ = 0;
 
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic_factory_;
 };

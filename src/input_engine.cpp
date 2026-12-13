@@ -1,5 +1,7 @@
 #include "input_engine.hpp"
 
+#include <mmsystem.h>
+
 #include <chrono>
 #include <cwctype>
 
@@ -12,6 +14,39 @@ constexpr UINT kWmOpenKey = WM_APP + 10;
 constexpr UINT kWmWheelConfirm = WM_APP + 11;
 constexpr UINT kWmCustomSlot = WM_APP + 12;
 constexpr UINT kWmLoadoutScan = WM_APP + 13;
+
+struct HighResTimerScope {
+    bool active = false;
+    HighResTimerScope() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+    ~HighResTimerScope() {
+        if (active) timeEndPeriod(1);
+    }
+    HighResTimerScope(const HighResTimerScope&) = delete;
+    HighResTimerScope& operator=(const HighResTimerScope&) = delete;
+};
+
+HANDLE CreateHighResWaitTimer() {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    constexpr DWORD kHighResFlag = 0x00000002;
+#else
+    constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+    HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    return h;
+}
+
+void PreciseWaitMs(HANDLE timer, int ms) {
+    if (ms <= 0) return;
+    if (timer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(ms) * 10000LL;
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, static_cast<DWORD>(ms + 50));
+            return;
+        }
+    }
+    Sleep(static_cast<DWORD>(ms));
+}
 
 std::wstring BasenameLower(std::wstring_view full_path) {
     const size_t slash = full_path.find_last_of(L"\\/");
@@ -304,6 +339,9 @@ bool InputEngine::SendHardwareKey(const HardwareScanKey& hk, bool key_up, DWORD&
 }
 
 void InputEngine::WorkerLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    HANDLE wait_timer = CreateHighResWaitTimer();
+
     while (!worker_stop_.load(std::memory_order_acquire)) {
         MacroJob job;
         {
@@ -316,6 +354,7 @@ void InputEngine::WorkerLoop() {
             job_queue_.pop();
         }
 
+        HighResTimerScope hi_res;
         const auto t0 = std::chrono::steady_clock::now();
         const HardwareScanKey open_hk = VkToHardwareScanKey(job.open_key_vk);
         const HardwareScanKey dir_hks[4] = {
@@ -338,19 +377,19 @@ void InputEngine::WorkerLoop() {
         };
 
         if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) {
-            Sleep(static_cast<DWORD>(job.post_open_delay_ms));
+            PreciseWaitMs(wait_timer, job.post_open_delay_ms);
             if (SendHardwareKey(open_hk, false, gle)) {
                 open_key_pressed_by_us = true;
-                Sleep(static_cast<DWORD>(job.post_open_delay_ms));
+                PreciseWaitMs(wait_timer, job.post_open_delay_ms);
             } else {
                 ok = false;
             }
         } else if (job.open_action == MacroOpenAction::TapToggleOpenKey) {
-            Sleep(static_cast<DWORD>(job.post_open_delay_ms));
+            PreciseWaitMs(wait_timer, job.post_open_delay_ms);
             if (SendHardwareKey(open_hk, false, gle)) {
-                Sleep(static_cast<DWORD>(job.key_hold_ms));
+                PreciseWaitMs(wait_timer, job.key_hold_ms);
                 SendHardwareKey(open_hk, true, gle);
-                Sleep(static_cast<DWORD>(job.post_open_delay_ms));
+                PreciseWaitMs(wait_timer, job.post_open_delay_ms);
             } else {
                 ok = false;
             }
@@ -367,19 +406,19 @@ void InputEngine::WorkerLoop() {
                     ok = false;
                     break;
                 }
-                Sleep(static_cast<DWORD>(job.key_hold_ms));
+                PreciseWaitMs(wait_timer, job.key_hold_ms);
                 if (!SendHardwareKey(hk, true, gle)) {
                     ok = false;
                     break;
                 }
                 if (i + 1 < job.code.size()) {
-                    Sleep(static_cast<DWORD>(job.key_gap_ms));
+                    PreciseWaitMs(wait_timer, job.key_gap_ms);
                 }
             }
         }
 
         if (open_key_pressed_by_us) {
-            Sleep(static_cast<DWORD>(job.key_gap_ms));
+            PreciseWaitMs(wait_timer, job.key_gap_ms);
             ensure_release();
         }
 
@@ -392,6 +431,8 @@ void InputEngine::WorkerLoop() {
             cb_.on_macro_done(ok, info);
         }
     }
+
+    if (wait_timer) CloseHandle(wait_timer);
 }
 
 bool InputEngine::IsForegroundHelldivers2(HWND* out_hwnd, std::wstring* out_exe_name) {

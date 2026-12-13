@@ -77,10 +77,10 @@ int LoadoutRecognizer::LoadIconCache(FastScreenCapturer& capturer, const std::fi
     return count;
 }
 
-void LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
+bool LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
                                   const std::string& stratagem_id, const BgraImage& icon) {
-    if (stratagem_id.empty() || icon.Empty()) return;
-    if (icon_cache_.find(stratagem_id) != icon_cache_.end()) return;
+    if (stratagem_id.empty() || icon.Empty()) return false;
+    if (icon_cache_.find(stratagem_id) != icon_cache_.end()) return false;
 
     IconFeature feat;
     feat.img = icon;
@@ -89,6 +89,7 @@ void LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::files
 
     std::string err;
     capturer.SavePng(icon, icon_cache_dir / (stratagem_id + ".png"), err);
+    return true;
 }
 
 int LoadoutRecognizer::ClearIconCache(const std::filesystem::path& icon_cache_dir) {

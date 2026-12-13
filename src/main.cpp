@@ -10,16 +10,19 @@
 #include "wheel_overlay.hpp"
 
 #include <nlohmann/json.hpp>
-#include <shellapi.h>
 #include <windows.h>
+#include <mmsystem.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,8 +31,22 @@
 namespace {
 
 constexpr UINT kWmWikiSyncDone = WM_APP + 60;
+constexpr UINT kWmHudScanDone = WM_APP + 61;
+constexpr UINT kWmDebugSaveDone = WM_APP + 62;
 constexpr UINT_PTR kTimerMainTick = 1;
 constexpr UINT_PTR kTimerHudPoll = 2;
+
+void DisableBackgroundTimerThrottling() {
+    // Opt out of Windows 11 background timer-resolution throttling & EcoQoS so
+    // macro key timings and the open-wheel tick stay crisp while Helldivers 2 is foreground.
+    constexpr ULONG kControlExecutionSpeed = 0x1;
+    constexpr ULONG kControlIgnoreTimerRes = 0x4;
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = kControlExecutionSpeed | kControlIgnoreTimerRes;
+    pts.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+}
 
 struct ComScope {
     HRESULT hr = E_FAIL;
@@ -73,6 +90,71 @@ struct DiscoveredUnknown {
     hd2::StratagemColor color = hd2::StratagemColor::Yellow;
 };
 
+struct HudScanRequest {
+    uint64_t wheel_session_id = 0;
+    uint64_t wheel_opened_tick = 0;
+    HWND fg_wnd = nullptr;
+    hd2::CaptureBackend backend = hd2::CaptureBackend::GdiSafe;
+    bool from_wheel_open = false;
+    bool save_debug_capture = false;
+    int hud_settle_delay_ms = 160;
+    std::shared_ptr<const hd2::StratagemDatabase> db;
+};
+
+struct HudScanResponse {
+    uint64_t wheel_session_id = 0;
+    bool from_wheel_open = false;
+    bool cap_ok = false;
+    double cap_elapsed_ms = 0.0;
+    std::string cap_error;
+    hd2::HudRecognitionResult rec;
+};
+
+struct DebugItemSummary {
+    std::string id;
+    std::string name_zh;
+    std::string name_en;
+    std::string code;
+    std::string color;
+    bool db_verified = false;
+    bool fuzzy_repaired = false;
+    bool unknown_new = false;
+    float min_arrow_score = 0.0f;
+};
+
+struct DebugCaptureJob {
+    bool from_wheel_open = false;
+    bool used_dxgi = false;
+    hd2::CaptureBackend configured_backend = hd2::CaptureBackend::GdiSafe;
+    int full_width = 0;
+    int full_height = 0;
+    double capture_ms = 0.0;
+    double recognize_ms = 0.0;
+    int hud_settle_delay_ms = 160;
+    uint64_t wheel_held_ms = 0;
+    int scan_pixels = 0;
+    int mask_pixels = 0;
+    float mean_lum = 0.0f;
+    int p50_lum = 0;
+    int p90_lum = 0;
+    int p99_lum = 0;
+    int detected_arrow_blobs = 0;
+    int candidate_rows = 0;
+    hd2::BgraImage image;
+    std::vector<DebugItemSummary> items;
+    std::vector<hd2::HudDebugBlob> debug_blobs;
+};
+
+struct DebugSaveDoneEvent {
+    std::string backend_tag;
+    size_t item_count = 0;
+    int detected_blobs = 0;
+    double mask_ratio = 0.0;
+    int p90_lum = 0;
+    std::string stem;
+    int total_debug_files = 0;
+};
+
 class Application {
 public:
     std::filesystem::path base_dir;
@@ -84,8 +166,8 @@ public:
 
     hd2::AppConfig cfg;
     hd2::StratagemDatabase db;
+    std::shared_ptr<const hd2::StratagemDatabase> db_snapshot;
     hd2::FastScreenCapturer capturer;
-    hd2::HudStratagemRecognizer hud_rec;
     hd2::LoadoutRecognizer loadout_rec;
     hd2::WheelOverlay overlay;
     hd2::InputEngine input;
@@ -95,9 +177,13 @@ public:
 
     bool wheel_active = false;
     bool wheel_preview_mode = false;
+    bool wheel_hi_res_timer = false;
+    uint64_t wheel_session_id = 0;
     uint64_t wheel_opened_tick = 0;
     uint64_t preview_end_tick = 0;
     bool pending_hud_refresh = false;
+    bool hud_scan_in_flight = false;
+    bool wheel_hidden_for_scan = false;
     int hud_scan_attempts = 0;
     uint64_t next_hud_scan_tick = 0;
     bool dirty_render = false;
@@ -122,6 +208,69 @@ public:
     hd2::WikiSyncResult pending_wiki_res;
     std::string pending_wiki_json_body;
     hd2::StratagemDatabase pending_wiki_db_snapshot;
+
+    // Dedicated background HUD capture + recognition worker (keeps main UI & hook thread 0-block!)
+    std::mutex hud_worker_mtx;
+    std::condition_variable hud_worker_cv;
+    bool hud_worker_stop = false;
+    bool hud_req_pending = false;
+    bool hud_release_dxgi_req = false;
+    HudScanRequest pending_hud_req;
+    std::deque<HudScanResponse> completed_hud_resps;
+    std::thread hud_worker_thread;
+
+    // Dedicated low-priority background debug PNG/JSON archiver
+    std::mutex debug_worker_mtx;
+    std::condition_variable debug_worker_cv;
+    std::mutex debug_fs_mtx;
+    bool debug_worker_stop = false;
+    std::deque<DebugCaptureJob> debug_save_queue;
+    std::deque<DebugSaveDoneEvent> debug_done_events;
+    std::thread debug_worker_thread;
+
+    void RefreshDbSnapshot() {
+        db_snapshot = std::make_shared<hd2::StratagemDatabase>(db);
+    }
+
+    void StartBackgroundWorkers() {
+        HWND notify_hwnd = settings_wnd.Handle();
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            hud_worker_stop = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(debug_worker_mtx);
+            debug_worker_stop = false;
+        }
+        debug_worker_thread = std::thread(&Application::DebugSaveWorkerLoop, this, notify_hwnd);
+        hud_worker_thread = std::thread(&Application::HudScanWorkerLoop, this, notify_hwnd);
+    }
+
+    void StopBackgroundWorkers() {
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            hud_worker_stop = true;
+            hud_req_pending = false;
+        }
+        hud_worker_cv.notify_all();
+        if (hud_worker_thread.joinable()) hud_worker_thread.join();
+
+        {
+            std::lock_guard<std::mutex> lk(debug_worker_mtx);
+            debug_worker_stop = true;
+            debug_save_queue.clear();
+        }
+        debug_worker_cv.notify_all();
+        if (debug_worker_thread.joinable()) debug_worker_thread.join();
+    }
+
+    void RequestWorkerReleaseDxgi() {
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            hud_release_dxgi_req = true;
+        }
+        hud_worker_cv.notify_one();
+    }
 
     bool IsEn() const { return hd2::IsEnglish(cfg.language); }
     const char* Tr(const char* zh, const char* en) const { return IsEn() ? en : zh; }
@@ -176,68 +325,404 @@ public:
         return items;
     }
 
-    bool RunHudScanNow(HWND fg_wnd, bool from_wheel_open) {
-        // Only hide wheel briefly during capture on narrow aspect ratios (e.g. 4:3 / 16:10 at high scale)
+    void DispatchHudScanAsync(HWND fg_wnd, bool from_wheel_open) {
+        if (hud_scan_in_flight) return;
+
+        // Only hide wheel briefly before capture on narrow aspect ratios (e.g. 4:3 / 16:10 at high scale)
         // where the centered wheel actually overlaps the top-left 26% x 66% HUD region.
-        const bool temporarily_hid_wheel = wheel_active && overlay.OverlapsHudRoi(fg_wnd, 0.26f, 0.66f);
-        if (temporarily_hid_wheel) {
+        // Schedule one 16ms tick instead of calling Sleep(16) so the hook thread never stalls.
+        if (wheel_active && !wheel_hidden_for_scan && overlay.OverlapsHudRoi(fg_wnd, 0.26f, 0.66f)) {
             overlay.Hide();
-            Sleep(16);
+            wheel_hidden_for_scan = true;
+            next_hud_scan_tick = GetTickCount64() + 16;
+            return;
         }
 
-        const auto cap = capturer.CaptureHudRoi(fg_wnd, 0.26f, 0.66f, cfg.capture_backend);
-        if (temporarily_hid_wheel && wheel_active) {
-            dirty_render = true;
+        if (!db_snapshot) RefreshDbSnapshot();
+        HudScanRequest req{};
+        req.wheel_session_id = from_wheel_open ? wheel_session_id : 0;
+        req.wheel_opened_tick = from_wheel_open ? wheel_opened_tick : 0;
+        req.fg_wnd = fg_wnd;
+        req.backend = cfg.capture_backend;
+        req.from_wheel_open = from_wheel_open;
+        req.save_debug_capture = cfg.debug_save_hud_captures;
+        req.hud_settle_delay_ms = cfg.hud_settle_delay_ms;
+        req.db = db_snapshot;
+
+        if (from_wheel_open) ++hud_scan_attempts;
+        hud_scan_in_flight = true;
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            pending_hud_req = std::move(req);
+            hud_req_pending = true;
         }
-        if (!cap.ok || cap.image.Empty()) {
-            if (cfg.debug_save_hud_captures && from_wheel_open) {
-                AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + cap.error);
+        hud_worker_cv.notify_one();
+    }
+
+    void EnqueueDebugCaptureJob(DebugCaptureJob job) {
+        {
+            std::lock_guard<std::mutex> lk(debug_worker_mtx);
+            if (debug_worker_stop) return;
+            // Keep at most 2 pending debug frames in memory so rapid triggers never bloat RAM.
+            while (debug_save_queue.size() >= 2) debug_save_queue.pop_front();
+            debug_save_queue.push_back(std::move(job));
+        }
+        debug_worker_cv.notify_one();
+    }
+
+    void HudScanWorkerLoop(HWND notify_hwnd) {
+        ComScope com;
+        hd2::FastScreenCapturer worker_cap;
+        hd2::HudStratagemRecognizer worker_rec;
+
+        while (true) {
+            HudScanRequest req{};
+            bool do_scan = false;
+            bool do_release_dxgi = false;
+            {
+                std::unique_lock<std::mutex> lk(hud_worker_mtx);
+                hud_worker_cv.wait(lk, [&]() {
+                    return hud_worker_stop || hud_req_pending || hud_release_dxgi_req;
+                });
+                if (hud_worker_stop) break;
+                if (hud_release_dxgi_req) {
+                    hud_release_dxgi_req = false;
+                    do_release_dxgi = true;
+                }
+                if (hud_req_pending) {
+                    req = std::move(pending_hud_req);
+                    hud_req_pending = false;
+                    do_scan = true;
+                }
             }
-            return false;
+
+            if (do_release_dxgi) {
+                worker_cap.ReleaseDuplication();
+            }
+            if (!do_scan) continue;
+
+            if (req.backend == hd2::CaptureBackend::GdiSafe) {
+                worker_cap.ReleaseDuplication();
+            }
+
+            auto cap = worker_cap.CaptureHudRoi(req.fg_wnd, 0.26f, 0.66f, req.backend);
+            HudScanResponse resp{};
+            resp.wheel_session_id = req.wheel_session_id;
+            resp.from_wheel_open = req.from_wheel_open;
+            resp.cap_ok = cap.ok && !cap.image.Empty();
+            resp.cap_elapsed_ms = cap.elapsed_ms;
+            resp.cap_error = cap.error;
+
+            bool queue_debug = false;
+            DebugCaptureJob dbg{};
+
+            if (resp.cap_ok && req.db) {
+                resp.rec = worker_rec.Recognize(cap.image, cap.full_width, cap.full_height, *req.db);
+
+                if (req.save_debug_capture) {
+                    const uint64_t now_tick = GetTickCount64();
+                    const int n_items = static_cast<int>(resp.rec.items.size());
+                    const bool should_save = req.from_wheel_open ||
+                                             ((now_tick - last_poll_debug_save_tick) >= 3000 &&
+                                              (n_items == 0 || n_items != last_poll_debug_item_count));
+                    if (should_save) {
+                        if (!req.from_wheel_open) {
+                            last_poll_debug_save_tick = now_tick;
+                            last_poll_debug_item_count = n_items;
+                        }
+                        dbg.from_wheel_open = req.from_wheel_open;
+                        dbg.used_dxgi = cap.used_dxgi;
+                        dbg.configured_backend = req.backend;
+                        dbg.full_width = cap.full_width;
+                        dbg.full_height = cap.full_height;
+                        dbg.capture_ms = cap.elapsed_ms;
+                        dbg.recognize_ms = resp.rec.elapsed_ms;
+                        dbg.hud_settle_delay_ms = req.hud_settle_delay_ms;
+                        dbg.wheel_held_ms = (req.from_wheel_open && req.wheel_opened_tick > 0)
+                                                ? (now_tick - req.wheel_opened_tick)
+                                                : 0;
+                        dbg.scan_pixels = resp.rec.scan_pixels;
+                        dbg.mask_pixels = resp.rec.mask_pixels;
+                        dbg.mean_lum = resp.rec.mean_lum;
+                        dbg.p50_lum = resp.rec.p50_lum;
+                        dbg.p90_lum = resp.rec.p90_lum;
+                        dbg.p99_lum = resp.rec.p99_lum;
+                        dbg.detected_arrow_blobs = resp.rec.detected_arrow_blobs;
+                        dbg.candidate_rows = resp.rec.candidate_rows;
+                        dbg.image = std::move(cap.image);
+                        dbg.debug_blobs = std::move(resp.rec.debug_blobs);
+                        dbg.items.reserve(resp.rec.items.size());
+                        for (const auto& it : resp.rec.items) {
+                            dbg.items.push_back({
+                                it.stratagem_id,
+                                it.name_zh,
+                                it.name_en,
+                                hd2::CodeToString(it.code),
+                                hd2::ColorToString(it.color),
+                                it.db_verified,
+                                it.fuzzy_repaired,
+                                it.unknown_new,
+                                it.min_arrow_score,
+                            });
+                        }
+                        queue_debug = true;
+                    }
+                }
+            }
+
+            // Deliver recognition result to main thread FIRST (zero wait for PNG compression!).
+            {
+                std::lock_guard<std::mutex> lk(hud_worker_mtx);
+                completed_hud_resps.push_back(std::move(resp));
+            }
+            if (notify_hwnd) PostMessageW(notify_hwnd, kWmHudScanDone, 0, 0);
+
+            if (queue_debug) {
+                EnqueueDebugCaptureJob(std::move(dbg));
+            }
         }
-        last_capture_ms = cap.elapsed_ms;
 
-        const auto rec = hud_rec.Recognize(cap.image, cap.full_width, cap.full_height, db);
-        last_hud_ms = rec.elapsed_ms;
+        worker_cap.ReleaseDuplication();
+        worker_cap.ReleaseGdiCache();
+    }
 
-        if (cfg.debug_save_hud_captures) {
-            const uint64_t now_tick = GetTickCount64();
-            const int n_items = static_cast<int>(rec.items.size());
-            const bool should_save = from_wheel_open ||
-                                     ((now_tick - last_poll_debug_save_tick) >= 3000 &&
-                                      (n_items == 0 || n_items != last_poll_debug_item_count));
-            if (should_save) {
-                SaveHudDebugCapture(cap, rec, from_wheel_open);
-                if (!from_wheel_open) {
-                    last_poll_debug_save_tick = now_tick;
-                    last_poll_debug_item_count = n_items;
+    void DebugSaveWorkerLoop(HWND notify_hwnd) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        ComScope com;
+        hd2::FastScreenCapturer png_saver;
+
+        while (true) {
+            DebugCaptureJob job{};
+            {
+                std::unique_lock<std::mutex> lk(debug_worker_mtx);
+                debug_worker_cv.wait(lk, [&]() {
+                    return debug_worker_stop || !debug_save_queue.empty();
+                });
+                if (debug_worker_stop) break;
+                job = std::move(debug_save_queue.front());
+                debug_save_queue.pop_front();
+            }
+
+            const std::string ts = TimeStampFileCompact();
+            const std::string backend_tag = job.used_dxgi ? "dxgi" : "gdi";
+            const std::string stem = "hud_" + ts + "_" + backend_tag +
+                                     "_items" + std::to_string(job.items.size()) +
+                                     "_blobs" + std::to_string(job.detected_arrow_blobs);
+            const auto png_path = debug_capture_dir / (stem + ".png");
+            const auto json_path = debug_capture_dir / (stem + ".json");
+
+            nlohmann::json items_arr = nlohmann::json::array();
+            for (const auto& it : job.items) {
+                items_arr.push_back({
+                    {"id", it.id},
+                    {"name_zh", it.name_zh},
+                    {"name_en", it.name_en},
+                    {"code", it.code},
+                    {"color", it.color},
+                    {"db_verified", it.db_verified},
+                    {"fuzzy_repaired", it.fuzzy_repaired},
+                    {"unknown_new", it.unknown_new},
+                    {"min_arrow_score", it.min_arrow_score},
+                });
+            }
+
+            nlohmann::json blobs_arr = nlohmann::json::array();
+            for (const auto& b : job.debug_blobs) {
+                blobs_arr.push_back({
+                    {"x0", b.x0},
+                    {"y0", b.y0},
+                    {"x1", b.x1},
+                    {"y1", b.y1},
+                    {"dir", hd2::CodeToString({b.dir})},
+                    {"score", b.score},
+                    {"margin", b.margin},
+                });
+            }
+
+            const double mask_ratio = (job.scan_pixels > 0)
+                                          ? (static_cast<double>(job.mask_pixels) / static_cast<double>(job.scan_pixels))
+                                          : 0.0;
+
+            bool png_ok = false;
+            int total_files = 0;
+            {
+                std::lock_guard<std::mutex> fs_lk(debug_fs_mtx);
+                std::error_code ec;
+                std::filesystem::create_directories(debug_capture_dir, ec);
+                std::string save_err;
+                png_ok = png_saver.SavePng(job.image, png_path, save_err);
+
+                nlohmann::json meta = {
+                    {"timestamp", ts},
+                    {"source", job.from_wheel_open ? "wheel_open" : "hud_poll"},
+                    {"png_file", stem + ".png"},
+                    {"png_saved", png_ok},
+                    {"configured_backend", hd2::CaptureBackendToString(job.configured_backend)},
+                    {"used_dxgi", job.used_dxgi},
+                    {"full_width", job.full_width},
+                    {"full_height", job.full_height},
+                    {"roi_width", job.image.width},
+                    {"roi_height", job.image.height},
+                    {"capture_ms", job.capture_ms},
+                    {"recognize_ms", job.recognize_ms},
+                    {"hud_settle_delay_ms", job.hud_settle_delay_ms},
+                    {"wheel_held_ms", job.wheel_held_ms},
+                    {"scan_pixels", job.scan_pixels},
+                    {"mask_pixels", job.mask_pixels},
+                    {"mask_ratio", mask_ratio},
+                    {"mean_lum", job.mean_lum},
+                    {"p50_lum", job.p50_lum},
+                    {"p90_lum", job.p90_lum},
+                    {"p99_lum", job.p99_lum},
+                    {"detected_arrow_blobs", job.detected_arrow_blobs},
+                    {"candidate_rows", job.candidate_rows},
+                    {"item_count", job.items.size()},
+                    {"items", std::move(items_arr)},
+                    {"debug_blobs", std::move(blobs_arr)},
+                };
+
+                std::ofstream ofs(json_path, std::ios::binary | std::ios::trunc);
+                if (ofs) {
+                    ofs << meta.dump(2);
+                }
+
+                PruneOldDebugCaptures(40);
+                total_files = CountDebugCaptureFiles();
+            }
+
+            DebugSaveDoneEvent ev{};
+            ev.backend_tag = backend_tag;
+            ev.item_count = job.items.size();
+            ev.detected_blobs = job.detected_arrow_blobs;
+            ev.mask_ratio = mask_ratio;
+            ev.p90_lum = job.p90_lum;
+            ev.stem = stem;
+            ev.total_debug_files = total_files;
+            {
+                std::lock_guard<std::mutex> lk(debug_worker_mtx);
+                debug_done_events.push_back(std::move(ev));
+            }
+            if (notify_hwnd) PostMessageW(notify_hwnd, kWmDebugSaveDone, 0, 0);
+        }
+    }
+
+    void FinishHudScanOnMainThread() {
+        std::deque<HudScanResponse> resps;
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            resps.swap(completed_hud_resps);
+        }
+
+        const uint64_t now = GetTickCount64();
+        for (auto& resp : resps) {
+            hud_scan_in_flight = false;
+            if (wheel_hidden_for_scan) {
+                wheel_hidden_for_scan = false;
+                if (wheel_active) dirty_render = true;
+            }
+
+            if (!resp.cap_ok) {
+                if (cfg.debug_save_hud_captures && resp.from_wheel_open) {
+                    AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + resp.cap_error);
+                }
+                if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
+                    if (hud_scan_attempts < 4) {
+                        next_hud_scan_tick = now + 95;
+                    } else {
+                        pending_hud_refresh = false;
+                    }
+                }
+                continue;
+            }
+
+            last_capture_ms = resp.cap_elapsed_ms;
+            last_hud_ms = resp.rec.elapsed_ms;
+
+            const bool scan_ok = resp.rec.ok && !resp.rec.items.empty();
+            if (!scan_ok) {
+                if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
+                    if (hud_scan_attempts < 4) {
+                        next_hud_scan_tick = now + 95;
+                    } else {
+                        pending_hud_refresh = false;
+                    }
+                }
+                continue;
+            }
+
+            const size_t prev_cached_count = cached_hud_items.size();
+            const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
+
+            for (const auto& it : resp.rec.items) {
+                if (it.db_verified && !it.icon.Empty()) {
+                    if (loadout_rec.CacheIcon(capturer, icon_cache_dir, it.stratagem_id, it.icon)) {
+                        ++cached_icon_count;
+                    }
+                }
+                if (it.unknown_new) {
+                    const std::string code_str = hd2::CodeToString(it.code);
+                    bool seen = false;
+                    for (const auto& u : unknown_discovered) {
+                        if (u.code == code_str) { seen = true; break; }
+                    }
+                    if (!seen && unknown_discovered.size() < 12) {
+                        unknown_discovered.push_back({code_str, it.color});
+                    }
+                }
+            }
+
+            cached_hud_items = std::move(resp.rec.items);
+            cached_hud_tick = now;
+
+            if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
+                active_items = cached_hud_items;
+                tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
+                dirty_render = true;
+
+                // If item count suddenly plunged >50% within 15s (e.g. brief explosion/flash over part of HUD),
+                // schedule one quick confirmation rescan while wheel remains open (fully async, 0 main-thread stall).
+                const bool suspicious_drop = (hud_scan_attempts == 1) && prev_cache_recent &&
+                                             (prev_cached_count >= 4) &&
+                                             (cached_hud_items.size() * 2 < prev_cached_count);
+                if (suspicious_drop) {
+                    next_hud_scan_tick = now + 110;
+                } else {
+                    pending_hud_refresh = false;
                 }
             }
         }
 
-        if (!rec.ok || rec.items.empty()) return false;
-
-        // Automatically cache official in-game cropped icons for verified stratagems.
-        for (const auto& it : rec.items) {
-            if (it.db_verified && !it.icon.Empty()) {
-                loadout_rec.CacheIcon(capturer, icon_cache_dir, it.stratagem_id, it.icon);
-            }
-            if (it.unknown_new) {
-                const std::string code_str = hd2::CodeToString(it.code);
-                bool seen = false;
-                for (const auto& u : unknown_discovered) {
-                    if (u.code == code_str) { seen = true; break; }
-                }
-                if (!seen && unknown_discovered.size() < 12) {
-                    unknown_discovered.push_back({code_str, it.color});
-                }
-            }
+        if (wheel_active && dirty_render) {
+            RenderWheel();
         }
-        cached_icon_count = CountIconCacheFiles();
+        if (settings_wnd.IsVisible()) {
+            PushStateToUi();
+        }
+    }
 
-        cached_hud_items = rec.items;
-        cached_hud_tick = GetTickCount64();
-        return true;
+    void FinishDebugSaveOnMainThread() {
+        std::deque<DebugSaveDoneEvent> events;
+        {
+            std::lock_guard<std::mutex> lk(debug_worker_mtx);
+            events.swap(debug_done_events);
+        }
+        for (const auto& ev : events) {
+            debug_capture_count = ev.total_debug_files;
+            char summary[160];
+            std::snprintf(summary, sizeof(summary),
+                          "%s [%s] items=%zu blobs=%d mask=%.1f%% p90Y=%d -> %s.png",
+                          IsEn() ? "Debug capture" : "调试抓帧",
+                          ev.backend_tag.c_str(),
+                          ev.item_count,
+                          ev.detected_blobs,
+                          ev.mask_ratio * 100.0,
+                          ev.p90_lum,
+                          ev.stem.c_str());
+            AddLog(summary);
+        }
+        if (!events.empty() && settings_wnd.IsVisible()) {
+            PushStateToUi();
+        }
     }
 
     int CountIconCacheFiles() const {
@@ -261,6 +746,7 @@ public:
     }
 
     int ClearDebugCaptures() {
+        std::lock_guard<std::mutex> fs_lk(debug_fs_mtx);
         int removed = 0;
         std::error_code ec;
         if (!std::filesystem::exists(debug_capture_dir, ec)) return 0;
@@ -299,120 +785,19 @@ public:
         }
     }
 
-    void SaveHudDebugCapture(const hd2::CaptureFrameResult& cap,
-                             const hd2::HudRecognitionResult& rec,
-                             bool from_wheel_open) {
-        std::error_code ec;
-        std::filesystem::create_directories(debug_capture_dir, ec);
-
-        const std::string ts = TimeStampFileCompact();
-        const std::string backend_tag = cap.used_dxgi ? "dxgi" : "gdi";
-        const std::string stem = "hud_" + ts + "_" + backend_tag +
-                                 "_items" + std::to_string(rec.items.size()) +
-                                 "_blobs" + std::to_string(rec.detected_arrow_blobs);
-        const auto png_path = debug_capture_dir / (stem + ".png");
-        const auto json_path = debug_capture_dir / (stem + ".json");
-
-        std::string save_err;
-        const bool png_ok = capturer.SavePng(cap.image, png_path, save_err);
-
-        nlohmann::json items_arr = nlohmann::json::array();
-        for (const auto& it : rec.items) {
-            items_arr.push_back({
-                {"id", it.stratagem_id},
-                {"name_zh", it.name_zh},
-                {"name_en", it.name_en},
-                {"code", hd2::CodeToString(it.code)},
-                {"color", hd2::ColorToString(it.color)},
-                {"db_verified", it.db_verified},
-                {"fuzzy_repaired", it.fuzzy_repaired},
-                {"unknown_new", it.unknown_new},
-                {"min_arrow_score", it.min_arrow_score},
-            });
-        }
-
-        nlohmann::json blobs_arr = nlohmann::json::array();
-        for (const auto& b : rec.debug_blobs) {
-            blobs_arr.push_back({
-                {"x0", b.x0},
-                {"y0", b.y0},
-                {"x1", b.x1},
-                {"y1", b.y1},
-                {"dir", hd2::CodeToString({b.dir})},
-                {"score", b.score},
-                {"margin", b.margin},
-            });
-        }
-
-        const double mask_ratio = (rec.scan_pixels > 0)
-                                      ? (static_cast<double>(rec.mask_pixels) / static_cast<double>(rec.scan_pixels))
-                                      : 0.0;
-        const uint64_t held_ms = (from_wheel_open && wheel_opened_tick > 0)
-                                     ? (GetTickCount64() - wheel_opened_tick)
-                                     : 0;
-
-        nlohmann::json meta = {
-            {"timestamp", ts},
-            {"source", from_wheel_open ? "wheel_open" : "hud_poll"},
-            {"png_file", stem + ".png"},
-            {"png_saved", png_ok},
-            {"configured_backend", hd2::CaptureBackendToString(cfg.capture_backend)},
-            {"used_dxgi", cap.used_dxgi},
-            {"full_width", cap.full_width},
-            {"full_height", cap.full_height},
-            {"roi_width", cap.image.width},
-            {"roi_height", cap.image.height},
-            {"capture_ms", cap.elapsed_ms},
-            {"recognize_ms", rec.elapsed_ms},
-            {"hud_settle_delay_ms", cfg.hud_settle_delay_ms},
-            {"wheel_held_ms", held_ms},
-            {"scan_pixels", rec.scan_pixels},
-            {"mask_pixels", rec.mask_pixels},
-            {"mask_ratio", mask_ratio},
-            {"mean_lum", rec.mean_lum},
-            {"p50_lum", rec.p50_lum},
-            {"p90_lum", rec.p90_lum},
-            {"p99_lum", rec.p99_lum},
-            {"detected_arrow_blobs", rec.detected_arrow_blobs},
-            {"candidate_rows", rec.candidate_rows},
-            {"item_count", rec.items.size()},
-            {"items", std::move(items_arr)},
-            {"debug_blobs", std::move(blobs_arr)},
-        };
-
-        std::ofstream ofs(json_path, std::ios::binary | std::ios::trunc);
-        if (ofs) {
-            ofs << meta.dump(2);
-        }
-
-        PruneOldDebugCaptures(40);
-        debug_capture_count = CountDebugCaptureFiles();
-
-        char summary[160];
-        std::snprintf(summary, sizeof(summary),
-                      "%s [%s] items=%zu blobs=%d mask=%.1f%% p90Y=%d -> %s.png",
-                      IsEn() ? "Debug capture" : "调试抓帧",
-                      backend_tag.c_str(),
-                      rec.items.size(),
-                      rec.detected_arrow_blobs,
-                      mask_ratio * 100.0,
-                      rec.p90_lum,
-                      stem.c_str());
-        AddLog(summary);
-        if (settings_wnd.IsVisible()) PushStateToUi();
-    }
-
     void OpenWheel() {
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
 
         wheel_preview_mode = false;
         wheel_active = true;
+        wheel_hidden_for_scan = false;
+        ++wheel_session_id;
         wheel_opened_tick = GetTickCount64();
         tracker.Reset();
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
-            // Instant 0ms display if we already have a recent HUD cache (< 120s old), plus silent live refresh after HUD animation settles!
+            // Instant 0ms display if we already have a recent HUD cache (< 120s old), plus silent async live refresh after HUD animation settles!
             const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < 120000);
             active_items = cache_fresh ? cached_hud_items : std::vector<hd2::WheelItem>{};
             pending_hud_refresh = true;
@@ -430,6 +815,12 @@ public:
         // Arm confirm click/key swallow gate ONLY when TriggerMode uses mouse click or custom key.
         const bool need_click_gate = (cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey);
         input.SetWheelConfirmGate(need_click_gate, cfg.trigger_mode, cfg.trigger_custom_vk, 12000);
+        if (!wheel_hi_res_timer && timeBeginPeriod(1) == TIMERR_NOERROR) {
+            wheel_hi_res_timer = true;
+        }
+        if (HWND main_hwnd = settings_wnd.Handle()) {
+            SetTimer(main_hwnd, kTimerMainTick, 8, nullptr);
+        }
         dirty_render = true;
         RenderWheel();
     }
@@ -445,10 +836,18 @@ public:
 
         wheel_active = false;
         wheel_preview_mode = false;
+        wheel_hidden_for_scan = false;
         pending_hud_refresh = false;
         hud_scan_attempts = 0;
         dirty_render = false;
         input.SetWheelConfirmGate(false, hd2::TriggerMode::ReleaseOpenKey, 0, 0);
+        if (HWND main_hwnd = settings_wnd.Handle()) {
+            SetTimer(main_hwnd, kTimerMainTick, 16, nullptr);
+        }
+        if (wheel_hi_res_timer) {
+            timeEndPeriod(1);
+            wheel_hi_res_timer = false;
+        }
         overlay.Hide();
 
         if (valid_sel && !chosen.code.empty()) {
@@ -477,7 +876,7 @@ public:
             }
             input.EnqueueMacro(std::move(job));
             AddLog(std::string(Tr("轮盘呼叫: ", "Wheel call: ")) + chosen_name + " [" + hd2::CodeToString(chosen.code) + "]");
-            PushStateToUi();
+            if (settings_wnd.IsVisible()) PushStateToUi();
         }
     }
 
@@ -508,7 +907,7 @@ public:
         job.label = std::string(Tr("快捷槽", "Slot ")) + std::to_string(slot_idx + 1) + ":" + strat_name;
         input.EnqueueMacro(std::move(job));
         AddLog(std::string(Tr("一键快捷呼叫: ", "Hotkey call: ")) + strat_name + " [" + hd2::CodeToString(e->code) + "]");
-        PushStateToUi();
+        if (settings_wnd.IsVisible()) PushStateToUi();
     }
 
     void RunLoadoutScanHotkey() {
@@ -591,6 +990,7 @@ public:
             res = pending_wiki_res;
             if (res.ok) {
                 db = std::move(pending_wiki_db_snapshot);
+                RefreshDbSnapshot();
             }
         }
         wiki_sync_busy.store(false);
@@ -707,6 +1107,7 @@ public:
                 hd2::ConfigFromJson(msg["config"], cfg);
                 if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
                     capturer.ReleaseDuplication();
+                    RequestWorkerReleaseDxgi();
                 }
                 std::string err;
                 hd2::SaveConfigFile(config_path, cfg, err);
@@ -727,6 +1128,7 @@ public:
                 e.source = j.value("source", "custom");
                 if (e.code.size() >= 2) {
                     db.UpsertCustom(e);
+                    RefreshDbSnapshot();
                     const std::string code_str = hd2::CodeToString(e.code);
                     unknown_discovered.erase(
                         std::remove_if(unknown_discovered.begin(), unknown_discovered.end(),
@@ -740,6 +1142,7 @@ public:
             } else if (type == "delete_custom_stratagem") {
                 const std::string id = msg.value("id", "");
                 if (db.DeleteCustom(id)) {
+                    RefreshDbSnapshot();
                     std::string err;
                     db.SaveToFile(db_path, err);
                     AddLog(std::string(Tr("已删除自定义战备: ", "Deleted custom stratagem: ")) + id);
@@ -847,46 +1250,22 @@ public:
                 return;
             }
 
-            if (pending_hud_refresh && now >= next_hud_scan_tick) {
-                const size_t prev_cached_count = cached_hud_items.size();
-                const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
-                ++hud_scan_attempts;
-
-                if (RunHudScanNow(fg, true)) {
-                    active_items = cached_hud_items;
-                    tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
-                    dirty_render = true;
-
-                    // If item count suddenly plunged >50% within 15s (e.g. brief explosion/flash over part of HUD),
-                    // schedule one quick confirmation rescan while wheel remains open.
-                    const bool suspicious_drop = (hud_scan_attempts == 1) && prev_cache_recent &&
-                                                 (prev_cached_count >= 4) &&
-                                                 (cached_hud_items.size() * 2 < prev_cached_count);
-                    if (suspicious_drop) {
-                        next_hud_scan_tick = now + 110;
-                    } else {
-                        pending_hud_refresh = false;
-                    }
-                } else if (hud_scan_attempts < 4) {
-                    // Auto-retry while wheel is held (handles slow HUD fade-in during FPS drops or momentary glare).
-                    next_hud_scan_tick = now + 95;
-                } else {
-                    pending_hud_refresh = false;
-                }
+            if (pending_hud_refresh && !hud_scan_in_flight && now >= next_hud_scan_tick) {
+                DispatchHudScanAsync(fg, true);
             }
 
-            if (dirty_render) {
+            if (dirty_render && !wheel_hidden_for_scan) {
                 RenderWheel();
             }
         }
     }
 
     void OnHudPollTimer() {
-        if (!cfg.hud_always_visible_poll || wheel_active) return;
+        if (!cfg.hud_always_visible_poll || wheel_active || hud_scan_in_flight) return;
         if (cfg.wheel_source_mode != hd2::WheelSourceMode::DynamicHud) return;
         HWND fg = nullptr;
         if (!hd2::InputEngine::IsForegroundHelldivers2(&fg)) return;
-        RunHudScanNow(fg, false);
+        DispatchHudScanAsync(fg, false);
     }
 };
 
@@ -894,6 +1273,7 @@ public:
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    DisableBackgroundTimerThrottling();
     ComScope com_scope;
 
     const std::wstring cmd(cmd_line ? cmd_line : L"");
@@ -932,6 +1312,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.AddLog(app.IsEn() ? ("Loaded local stratagem database: " + count_str + " entries")
                               : ("已加载本地战备库: " + count_str + " 条"));
     }
+    app.RefreshDbSnapshot();
     app.cached_icon_count = app.loadout_rec.LoadIconCache(app.capturer, app.icon_cache_dir);
     app.debug_capture_count = app.CountDebugCaptureFiles();
 
@@ -1025,6 +1406,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             else if (wp == kTimerHudPoll) app.OnHudPollTimer();
         } else if (msg == kWmWikiSyncDone) {
             app.FinishWikiSyncOnMainThread();
+        } else if (msg == kWmHudScanDone) {
+            app.FinishHudScanOnMainThread();
+        } else if (msg == kWmDebugSaveDone) {
+            app.FinishDebugSaveOnMainThread();
         }
     };
 
@@ -1075,6 +1460,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.StartWikiSyncAsync();
     }
 
+    app.StartBackgroundWorkers();
+
     // Bind timers to settings HWND so timer IDs match, KillTimer succeeds,
     // and unrelated WM_TIMER messages (e.g. WebView2/COM) remain dispatched normally.
     const HWND main_hwnd = app.settings_wnd.Handle();
@@ -1090,11 +1477,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     KillTimer(main_hwnd, kTimerMainTick);
     KillTimer(main_hwnd, kTimerHudPoll);
     app.CloseWheel(false, false);
+    app.StopBackgroundWorkers();
     app.settings_wnd.Shutdown();
     app.tray.Destroy();
     app.input.Shutdown();
     app.overlay.Shutdown();
     app.capturer.ReleaseDuplication();
+    app.capturer.ReleaseGdiCache();
 
     if (single_mutex) {
         ReleaseMutex(single_mutex);

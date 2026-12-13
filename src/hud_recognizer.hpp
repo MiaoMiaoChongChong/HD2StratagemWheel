@@ -86,11 +86,20 @@ private:
     std::array<std::vector<int>, 4> bg_indices_{};
 
     mutable GridHint last_grid_{};
+    mutable std::vector<float> scratch_cmin_;
+    mutable std::vector<float> scratch_lum_;
+    mutable std::vector<uint32_t> scratch_ii_;
+    mutable std::vector<uint8_t> scratch_mask_;
+    mutable std::vector<uint8_t> scratch_visited_;
+    mutable std::vector<uint32_t> scratch_q_;
 
     static StratagemColor ClassifyIconBorderColor(const BgraImage& icon);
     void BuildCanonicalTemplates();
-    PatchEval EvalPatch(const std::array<float, kTplPixels>& cmin_patch,
-                        const std::array<float, kTplPixels>& lum_patch) const;
+    PatchEval EvalPatchAt(const std::vector<float>& cmin_img,
+                          const std::vector<float>& lum_img,
+                          int ww, int wh,
+                          float x0, float y0,
+                          float bw, float bh) const;
     PatchEval ScoreSlotWithJitter(const std::vector<float>& cmin_img,
                                   const std::vector<float>& lum_img,
                                   int ww, int wh,

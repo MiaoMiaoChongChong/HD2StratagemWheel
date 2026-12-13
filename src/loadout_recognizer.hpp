@@ -27,7 +27,8 @@ public:
     int LoadIconCache(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir);
 
     // Saves a newly cropped HUD icon to cache if not already cached (and keeps it in memory).
-    void CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
+    // Returns true if a new icon was added to cache, false if already cached or invalid.
+    bool CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
                    const std::string& stratagem_id, const BgraImage& icon);
 
     // Clears all cached icons in memory and deletes cached .png files from icon_cache_dir.

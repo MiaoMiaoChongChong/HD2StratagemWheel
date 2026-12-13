@@ -50,6 +50,7 @@ target_link_libraries(HD2StratagemWheel PRIVATE
     dwrite
     windowscodecs
     winhttp
+    winmm
     version
 )
 
