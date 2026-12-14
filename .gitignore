@@ -12,6 +12,7 @@ config.json
 data/icon_cache/
 debug_captures/
 *.log
+*.log.old
 *.tmp
 
 # Local diagnostic probe & gameplay screenshots

@@ -50,9 +50,12 @@ public:
 private:
     static constexpr int kTplSize = 16;
     static constexpr int kTplPixels = kTplSize * kTplSize;
+    static constexpr int kShadowSize = 20;
+    static constexpr int kShadowPixels = kShadowSize * kShadowSize;
 
     struct PatchEval {
         bool valid = false;
+        bool from_shadow = false;
         Direction dir = Direction::Up;
         float shape_score = 0.0f;
         float ortho_score = 0.0f;
@@ -85,11 +88,19 @@ private:
     std::array<std::vector<int>, 4> core_indices_{};
     std::array<std::vector<int>, 4> bg_indices_{};
 
+    // Precomputed 20x20 whiteout drop-shadow templates (only activated on HDR-clipped bright gray/white skies).
+    std::array<float, kShadowPixels> shadow_mean_template_{};
+    std::array<std::array<float, kShadowPixels>, 4> shadow_templates_{};
+    std::array<std::array<float, kShadowPixels>, 4> shadow_ortho_templates_{};
+    std::array<std::vector<int>, 4> shadow_core_indices_{};
+    std::array<std::vector<int>, 4> shadow_bg_indices_{};
+
     mutable GridHint last_grid_{};
     mutable std::vector<float> scratch_cmin_;
     mutable std::vector<float> scratch_lum_;
     mutable std::vector<uint32_t> scratch_ii_;
     mutable std::vector<uint8_t> scratch_mask_;
+    mutable std::vector<uint8_t> scratch_shadow_mask_;
     mutable std::vector<uint8_t> scratch_visited_;
     mutable std::vector<uint32_t> scratch_q_;
 
@@ -105,6 +116,14 @@ private:
                                   int ww, int wh,
                                   float cx, float cy,
                                   float aw, float ah) const;
+    PatchEval EvalShadowPatchAt(const std::vector<float>& lum_img,
+                                int ww, int wh,
+                                float x0, float y0,
+                                float bw, float bh) const;
+    PatchEval ScoreShadowSlotWithJitter(const std::vector<float>& lum_img,
+                                        int ww, int wh,
+                                        float cx, float cy,
+                                        float aw, float ah) const;
 };
 
 }  // namespace hd2

@@ -25,10 +25,11 @@ struct ArrowBlob {
     float core_cmin = 0.0f;
 };
 
-void NormalizeZeroMeanUnitNorm(std::array<float, 256>& v) {
+template <size_t N>
+void NormalizeZeroMeanUnitNorm(std::array<float, N>& v) {
     double sum = 0.0;
     for (float x : v) sum += x;
-    const double mean = sum / static_cast<double>(v.size());
+    const double mean = sum / static_cast<double>(N);
     double sq = 0.0;
     for (float& x : v) {
         x = static_cast<float>(x - mean);
@@ -40,9 +41,10 @@ void NormalizeZeroMeanUnitNorm(std::array<float, 256>& v) {
     }
 }
 
-float Dot256(const std::array<float, 256>& a, const std::array<float, 256>& b) {
+template <size_t N>
+float DotN(const std::array<float, N>& a, const std::array<float, N>& b) {
     float s = 0.0f;
-    for (size_t i = 0; i < 256; ++i) s += a[i] * b[i];
+    for (size_t i = 0; i < N; ++i) s += a[i] * b[i];
     return s;
 }
 
@@ -70,21 +72,39 @@ bool CanonicalUpArrowContains(float nx, float ny) {
     return dx <= 0.23f;
 }
 
-struct BilinearTable16 {
-    int ix0[16];
-    int ix1[16];
-    float wx[16];
-    int iy0[16];
-    int iy1[16];
-    float wy[16];
+bool CanonicalArrowContains(Direction dir, float nx, float ny) {
+    switch (dir) {
+        case Direction::Up:    return CanonicalUpArrowContains(nx, ny);
+        case Direction::Down:  return CanonicalUpArrowContains(1.0f - nx, 1.0f - ny);
+        case Direction::Left:  return CanonicalUpArrowContains(1.0f - ny, nx);
+        case Direction::Right: return CanonicalUpArrowContains(ny, 1.0f - nx);
+    }
+    return false;
+}
+
+constexpr float kShadowBoxLo = -0.06f;
+constexpr float kShadowBoxHi = 1.19f;
+constexpr float kShadowBoxSpan = kShadowBoxHi - kShadowBoxLo;
+constexpr float kShadowShiftX = 0.13f;
+constexpr float kShadowShiftY = 0.13f;
+
+template <int N>
+struct BilinearTable {
+    int ix0[N];
+    int ix1[N];
+    float wx[N];
+    int iy0[N];
+    int iy1[N];
+    float wy[N];
 };
 
-void BuildBilinearTable16(int ww, int wh, float x0, float y0, float bw, float bh, BilinearTable16& t) {
+template <int N>
+void BuildBilinearTable(int ww, int wh, float x0, float y0, float bw, float bh, BilinearTable<N>& t) {
     const float max_x = static_cast<float>(ww - 1) - 0.001f;
     const float max_y = static_cast<float>(wh - 1) - 0.001f;
-    const float sx = bw * (1.0f / 16.0f);
-    const float sy = bh * (1.0f / 16.0f);
-    for (int i = 0; i < 16; ++i) {
+    const float sx = bw * (1.0f / static_cast<float>(N));
+    const float sy = bh * (1.0f / static_cast<float>(N));
+    for (int i = 0; i < N; ++i) {
         const float fx = std::clamp(x0 + (static_cast<float>(i) + 0.5f) * sx - 0.5f, 0.0f, max_x);
         const int ix = static_cast<int>(fx);
         t.ix0[i] = ix;
@@ -99,17 +119,18 @@ void BuildBilinearTable16(int ww, int wh, float x0, float y0, float bw, float bh
     }
 }
 
-float SamplePatchWithTable(const std::vector<float>& img, int ww, const BilinearTable16& t,
-                           std::array<float, 256>& out) {
+template <int N>
+float SamplePatchWithTable(const std::vector<float>& img, int ww, const BilinearTable<N>& t,
+                           std::array<float, static_cast<size_t>(N * N)>& out) {
     float vmax = 0.0f;
     const float* base = img.data();
-    for (int py = 0; py < 16; ++py) {
+    for (int py = 0; py < N; ++py) {
         const float wy = t.wy[py];
         const float omy = 1.0f - wy;
         const float* r0 = base + static_cast<size_t>(t.iy0[py]) * static_cast<size_t>(ww);
         const float* r1 = base + static_cast<size_t>(t.iy1[py]) * static_cast<size_t>(ww);
-        float* dst = out.data() + static_cast<size_t>(py * 16);
-        for (int px = 0; px < 16; ++px) {
+        float* dst = out.data() + static_cast<size_t>(py * N);
+        for (int px = 0; px < N; ++px) {
             const int ix0 = t.ix0[px];
             const int ix1 = t.ix1[px];
             const float wx = t.wx[px];
@@ -204,6 +225,54 @@ void HudStratagemRecognizer::BuildCanonicalTemplates() {
         NormalizeZeroMeanUnitNorm(diff);
         ortho_templates_[d] = diff;
     }
+
+    // Build 20x20 exposed drop-shadow templates (shifted +0.13 arrow-widths down-right, minus arrow interior).
+    // Used exclusively as an HDR-whiteout fallback when sky/panel/arrow all clip to ~255 under Safe GDI capture.
+    std::array<std::array<float, kShadowPixels>, 4> raw_sh{};
+    for (int d = 0; d < 4; ++d) {
+        const Direction dir = static_cast<Direction>(d);
+        shadow_core_indices_[d].clear();
+        shadow_bg_indices_[d].clear();
+        std::array<float, kShadowPixels> st{};
+        for (int y = 0; y < kShadowSize; ++y) {
+            for (int x = 0; x < kShadowSize; ++x) {
+                int hits = 0;
+                for (int sy = 0; sy < 4; ++sy) {
+                    for (int sx = 0; sx < 4; ++sx) {
+                        const float nx = kShadowBoxLo +
+                                         (static_cast<float>(x) + (sx + 0.5f) * 0.25f) *
+                                             (kShadowBoxSpan / static_cast<float>(kShadowSize));
+                        const float ny = kShadowBoxLo +
+                                         (static_cast<float>(y) + (sy + 0.5f) * 0.25f) *
+                                             (kShadowBoxSpan / static_cast<float>(kShadowSize));
+                        if (CanonicalArrowContains(dir, nx - kShadowShiftX, ny - kShadowShiftY) &&
+                            !CanonicalArrowContains(dir, nx, ny)) {
+                            ++hits;
+                        }
+                    }
+                }
+                const float val = static_cast<float>(hits) / 16.0f;
+                const int idx = y * kShadowSize + x;
+                st[static_cast<size_t>(idx)] = val;
+                if (val >= 0.45f) shadow_core_indices_[d].push_back(idx);
+                if (val <= 0.05f) shadow_bg_indices_[d].push_back(idx);
+            }
+        }
+        raw_sh[d] = st;
+        NormalizeZeroMeanUnitNorm(st);
+        shadow_templates_[d] = st;
+    }
+    for (int i = 0; i < kShadowPixels; ++i) {
+        shadow_mean_template_[i] = 0.25f * (raw_sh[0][i] + raw_sh[1][i] + raw_sh[2][i] + raw_sh[3][i]);
+    }
+    for (int d = 0; d < 4; ++d) {
+        std::array<float, kShadowPixels> diff{};
+        for (int i = 0; i < kShadowPixels; ++i) {
+            diff[i] = raw_sh[d][i] - shadow_mean_template_[i];
+        }
+        NormalizeZeroMeanUnitNorm(diff);
+        shadow_ortho_templates_[d] = diff;
+    }
 }
 
 BgraImage HudStratagemRecognizer::CropAndResizeIcon(const BgraImage& src, int x, int y, int w, int h, int dst_size) {
@@ -294,11 +363,11 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatchAt(
     float bw, float bh) const {
     PatchEval out{};
 
-    BilinearTable16 tbl{};
-    BuildBilinearTable16(ww, wh, x0, y0, bw, bh, tbl);
+    BilinearTable<kTplSize> tbl{};
+    BuildBilinearTable<kTplSize>(ww, wh, x0, y0, bw, bh, tbl);
 
     std::array<float, kTplPixels> cmin_patch{};
-    const float max_cmin = SamplePatchWithTable(cmin_img, ww, tbl, cmin_patch);
+    const float max_cmin = SamplePatchWithTable<kTplSize>(cmin_img, ww, tbl, cmin_patch);
     // Exact algebraic prune: core_cmin >= 105.0f is impossible if every pixel in the patch is < 105.0f.
     if (max_cmin < 105.0f) return out;
 
@@ -345,8 +414,8 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatchAt(
         float second_ortho = -2.0f;
         int best_d = 0;
         for (int d = 0; d < 4; ++d) {
-            cs.shapes[d] = Dot256(patch_shape, arrow_templates_[d]);
-            const float o_sc = Dot256(patch_res, ortho_templates_[d]);
+            cs.shapes[d] = DotN(patch_shape, arrow_templates_[d]);
+            const float o_sc = DotN(patch_res, ortho_templates_[d]);
             if (o_sc > best_ortho) {
                 second_ortho = best_ortho;
                 best_ortho = o_sc;
@@ -374,7 +443,7 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatchAt(
     ChanScore chosen = rc;
     const bool need_lum_score = !rc.valid || (max_cmin >= 200.0f && (rc.shape + 0.5f * rc.ortho) < 1.42f);
     if (need_lum_score) {
-        const float max_lum = SamplePatchWithTable(lum_img, ww, tbl, lum_patch);
+        const float max_lum = SamplePatchWithTable<kTplSize>(lum_img, ww, tbl, lum_patch);
         lum_sampled = true;
         if (max_lum < 120.0f) return out;
         const ChanScore rl = score_channel(lum_patch);
@@ -400,7 +469,7 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalPatchAt(
     if (core_cmin < 105.0f) return out;
 
     if (!lum_sampled) {
-        const float max_lum = SamplePatchWithTable(lum_img, ww, tbl, lum_patch);
+        const float max_lum = SamplePatchWithTable<kTplSize>(lum_img, ww, tbl, lum_patch);
         if (max_lum < 120.0f) return out;
     }
 
@@ -515,6 +584,169 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::ScoreSlotWithJitter(
     // Fine +-0.5px refinement around the coarse winner (skip when coarse already locked a razor-sharp arrow)
     if (best.valid && best.shape_score >= 0.55f &&
         !(best.shape_score >= 0.91f && best.ortho_margin >= 0.55f && best.contrast >= 18.0f)) {
+        const float base_cx = best.cx;
+        const float base_cy = best.cy;
+        constexpr float kFine[3] = {-0.5f, 0.0f, 0.5f};
+        for (float dy : kFine) {
+            for (float dx : kFine) {
+                if (dx == 0.0f && dy == 0.0f) continue;
+                eval_at(base_cx + dx, base_cy + dy);
+            }
+        }
+    }
+    return best;
+}
+
+HudStratagemRecognizer::PatchEval HudStratagemRecognizer::EvalShadowPatchAt(
+    const std::vector<float>& lum_img,
+    int ww, int wh,
+    float x0, float y0,
+    float bw, float bh) const {
+    PatchEval out{};
+
+    const float sx0 = x0 + kShadowBoxLo * bw;
+    const float sy0 = y0 + kShadowBoxLo * bh;
+    const float sbw = kShadowBoxSpan * bw;
+    const float sbh = kShadowBoxSpan * bh;
+    if (sx0 < 0.0f || sy0 < 0.0f || sx0 + sbw >= static_cast<float>(ww) || sy0 + sbh >= static_cast<float>(wh)) {
+        return out;
+    }
+
+    BilinearTable<kShadowSize> tbl{};
+    BuildBilinearTable<kShadowSize>(ww, wh, sx0, sy0, sbw, sbh, tbl);
+
+    std::array<float, kShadowPixels> patch{};
+    const float max_lum = SamplePatchWithTable<kShadowSize>(lum_img, ww, tbl, patch);
+    if (max_lum < 220.0f) return out;
+
+    // 75th percentile estimates the blown-out white sky/arrow plateau (leaving the ~15-20% dark drop shadow below it).
+    std::array<float, kShadowPixels> tmp = patch;
+    constexpr size_t kQ75 = (kShadowPixels * 3) / 4;
+    std::nth_element(tmp.begin(), tmp.begin() + kQ75, tmp.end());
+    const float bg_hi = tmp[kQ75];
+    if (bg_hi < 215.0f) return out;
+
+    std::array<float, kShadowPixels> dark{};
+    float dmax = 0.0f;
+    for (int i = 0; i < kShadowPixels; ++i) {
+        const float d = std::max(0.0f, bg_hi - patch[i]);
+        dark[i] = d;
+        if (d > dmax) dmax = d;
+    }
+    if (dmax < 10.0f) return out;
+
+    const float inv_dmax = 1.0f / dmax;
+    for (int i = 0; i < kShadowPixels; ++i) dark[i] *= inv_dmax;
+
+    std::array<float, kShadowPixels> patch_shape = dark;
+    NormalizeZeroMeanUnitNorm(patch_shape);
+
+    std::array<float, kShadowPixels> patch_res{};
+    for (int i = 0; i < kShadowPixels; ++i) {
+        patch_res[i] = dark[i] - shadow_mean_template_[i];
+    }
+    NormalizeZeroMeanUnitNorm(patch_res);
+
+    float best_ortho = -2.0f;
+    float second_ortho = -2.0f;
+    int best_d = 0;
+    std::array<float, 4> shapes{};
+    for (int d = 0; d < 4; ++d) {
+        shapes[d] = DotN(patch_shape, shadow_templates_[d]);
+        const float o_sc = DotN(patch_res, shadow_ortho_templates_[d]);
+        if (o_sc > best_ortho) {
+            second_ortho = best_ortho;
+            best_ortho = o_sc;
+            best_d = d;
+        } else if (o_sc > second_ortho) {
+            second_ortho = o_sc;
+        }
+    }
+
+    const size_t bd = static_cast<size_t>(best_d);
+    const auto& cm = shadow_core_indices_[bd];
+    const auto& bm = shadow_bg_indices_[bd];
+    if (cm.empty() || bm.empty()) return out;
+
+    float sh_core = 0.0f;
+    for (int idx : cm) sh_core += patch[static_cast<size_t>(idx)];
+    sh_core /= static_cast<float>(cm.size());
+
+    float sh_bg = 0.0f;
+    for (int idx : bm) sh_bg += patch[static_cast<size_t>(idx)];
+    sh_bg /= static_cast<float>(bm.size());
+
+    const float sh_depth = sh_bg - sh_core;
+    if (sh_bg < 218.0f || sh_depth < 6.5f) return out;
+
+    out.valid = true;
+    out.from_shadow = true;
+    out.dir = static_cast<Direction>(best_d);
+    out.shape_score = shapes[bd];
+    out.ortho_score = best_ortho;
+    out.ortho_margin = best_ortho - second_ortho;
+    out.dir_scores = shapes;
+    out.contrast = sh_depth;
+    out.core_cmin = sh_bg;
+    return out;
+}
+
+HudStratagemRecognizer::PatchEval HudStratagemRecognizer::ScoreShadowSlotWithJitter(
+    const std::vector<float>& lum_img,
+    int ww, int wh,
+    float cx, float cy,
+    float aw, float ah) const {
+    PatchEval best{};
+    float best_obj = -1e9f;
+
+    // Fast O(1) bbox precheck: immediately skip dark/normal slots and uniform empty white sky!
+    const int bx0 = std::clamp(static_cast<int>(std::floor(cx - aw * 0.60f - 1.8f)), 0, ww - 1);
+    const int by0 = std::clamp(static_cast<int>(std::floor(cy - ah * 0.60f - 1.8f)), 0, wh - 1);
+    const int bx1 = std::clamp(static_cast<int>(std::ceil(cx + aw * 0.72f + 1.8f)), bx0, ww - 1);
+    const int by1 = std::clamp(static_cast<int>(std::ceil(cy + ah * 0.72f + 1.8f)), by0, wh - 1);
+    float box_min = 255.0f;
+    float box_max = 0.0f;
+    const float* lm_base = lum_img.data();
+    for (int y = by0; y <= by1; ++y) {
+        const float* row = lm_base + static_cast<size_t>(y) * static_cast<size_t>(ww);
+        for (int x = bx0; x <= bx1; ++x) {
+            const float v = row[x];
+            if (v < box_min) box_min = v;
+            if (v > box_max) box_max = v;
+        }
+    }
+    if (box_max < 220.0f || (box_max - box_min) < 10.0f) return best;
+
+    auto eval_at = [&](float test_cx, float test_cy) {
+        const float x0 = test_cx - aw * 0.5f;
+        const float y0 = test_cy - ah * 0.5f;
+        PatchEval ev = EvalShadowPatchAt(lum_img, ww, wh, x0, y0, aw, ah);
+        if (!ev.valid) return;
+        const float obj = ev.shape_score + 0.5f * ev.ortho_score;
+        if (obj > best_obj) {
+            best_obj = obj;
+            ev.cx = test_cx;
+            ev.cy = test_cy;
+            best = ev;
+        }
+    };
+
+    eval_at(cx, cy);
+    if (best.valid && best.shape_score >= 0.78f && best.ortho_score >= 0.65f &&
+        best.ortho_margin >= 0.55f && best.contrast >= 14.0f) {
+        return best;
+    }
+
+    constexpr float kCoarse[3] = {-1.2f, 0.0f, 1.2f};
+    for (float dy : kCoarse) {
+        for (float dx : kCoarse) {
+            if (dx == 0.0f && dy == 0.0f) continue;
+            eval_at(cx + dx, cy + dy);
+        }
+    }
+
+    if (best.valid && best.shape_score >= 0.48f &&
+        !(best.shape_score >= 0.80f && best.ortho_margin >= 0.55f && best.contrast >= 14.0f)) {
         const float base_cx = best.cx;
         const float base_cy = best.cy;
         constexpr float kFine[3] = {-0.5f, 0.0f, 0.5f};
@@ -799,6 +1031,197 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         }
     }
 
+    // Helper to group Stage-1 confirmed arrow blobs into horizontal rows.
+    struct ArrowRow {
+        std::vector<ArrowBlob> arrows;
+        float mean_cy = 0.0f;
+        float mean_h = 0.0f;
+    };
+    std::vector<ArrowRow> rows;
+    std::vector<ArrowRow*> good_rows;
+
+    auto group_blobs_into_rows = [&]() {
+        rows.clear();
+        good_rows.clear();
+        std::sort(blobs.begin(), blobs.end(), [](const ArrowBlob& a, const ArrowBlob& b) {
+            return a.cy < b.cy;
+        });
+        for (const auto& b : blobs) {
+            bool placed = false;
+            for (auto& row : rows) {
+                if (std::fabs(b.cy - row.mean_cy) <= row.mean_h * 0.65f &&
+                    std::fabs(b.h - row.mean_h) <= row.mean_h * 0.45f) {
+                    const float n = static_cast<float>(row.arrows.size());
+                    row.mean_cy = (row.mean_cy * n + b.cy) / (n + 1.0f);
+                    row.mean_h = (row.mean_h * n + b.h) / (n + 1.0f);
+                    row.arrows.push_back(b);
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                ArrowRow nr;
+                nr.mean_cy = b.cy;
+                nr.mean_h = b.h;
+                nr.arrows.push_back(b);
+                rows.push_back(std::move(nr));
+            }
+        }
+        for (auto& row : rows) {
+            if (row.arrows.size() >= 2) {
+                std::sort(row.arrows.begin(), row.arrows.end(), [](const ArrowBlob& a, const ArrowBlob& b) {
+                    return a.cx < b.cx;
+                });
+                good_rows.push_back(&row);
+            }
+        }
+    };
+
+    group_blobs_into_rows();
+
+    // Stage 1B (Whiteout Dark-Shadow Fallback): ONLY activated on HDR-clipped bright gray/white skies
+    // when normal positive-contrast Stage 1 found fewer than 2 rows. Zero cost / zero impact on normal scenes!
+    if (res.p90_lum >= 225 && good_rows.size() < 2) {
+        const int scan_h = scan_y1 - scan_y0;
+        const int scan_w = scan_x1 - scan_x0;
+        if (scratch_shadow_mask_.size() != static_cast<size_t>(scan_w) * static_cast<size_t>(scan_h)) {
+            scratch_shadow_mask_.assign(static_cast<size_t>(scan_w) * static_cast<size_t>(scan_h), 0);
+        } else {
+            std::fill(scratch_shadow_mask_.begin(), scratch_shadow_mask_.end(), static_cast<uint8_t>(0));
+        }
+
+        std::vector<int> row_cnt(static_cast<size_t>(scan_h), 0);
+        for (int y = scan_y0; y < scan_y1; ++y) {
+            const int by0 = std::max(pad_y0, y - r_bg) - pad_y0;
+            const int by1 = std::min(pad_y1 - 1, y + r_bg) - pad_y0 + 1;
+            const uint32_t* r0 = ii_cmin.data() + static_cast<size_t>(by0) * static_cast<size_t>(ii_w);
+            const uint32_t* r1 = ii_cmin.data() + static_cast<size_t>(by1) * static_cast<size_t>(ii_w);
+            const int h_box = by1 - by0;
+            const float inv_full_area = 0.25f / static_cast<float>(h_box * full_w_box);
+            const float* lum_row = lum_img.data() + static_cast<size_t>(y) * static_cast<size_t>(ww);
+            uint8_t* sm_row = scratch_shadow_mask_.data() + static_cast<size_t>(y - scan_y0) * static_cast<size_t>(scan_w);
+            int cnt = 0;
+            for (int x = scan_x0; x < scan_x1; ++x) {
+                float bg_cmin = 0.0f;
+                if (full_x_pad) {
+                    const int bx0 = x - r_bg - pad_x0;
+                    const int bx1 = bx0 + full_w_box;
+                    const uint32_t sum4 = r1[bx1] - r0[bx1] - r1[bx0] + r0[bx0];
+                    bg_cmin = static_cast<float>(sum4) * inv_full_area;
+                } else {
+                    const int bx0 = std::max(pad_x0, x - r_bg) - pad_x0;
+                    const int bx1 = std::min(pad_x1 - 1, x + r_bg) - pad_x0 + 1;
+                    const uint32_t sum4 = r1[bx1] - r0[bx1] - r1[bx0] + r0[bx0];
+                    bg_cmin = static_cast<float>(sum4) * (0.25f / static_cast<float>(h_box * (bx1 - bx0)));
+                }
+                if (bg_cmin >= 215.0f && (bg_cmin - lum_row[x]) >= 9.0f) {
+                    sm_row[x - scan_x0] = 1;
+                    ++cnt;
+                }
+            }
+            row_cnt[static_cast<size_t>(y - scan_y0)] = cnt;
+        }
+
+        std::vector<int> col_cnt(static_cast<size_t>(scan_w), 0);
+        const size_t before_sh_blobs = blobs.size();
+        int dy = 0;
+        while (dy < scan_h) {
+            if (row_cnt[static_cast<size_t>(dy)] < 3) {
+                ++dy;
+                continue;
+            }
+            const int b0 = dy;
+            while (dy < scan_h && row_cnt[static_cast<size_t>(dy)] >= 3) ++dy;
+            const int b1 = dy - 1;
+            const int bh = b1 - b0 + 1;
+            if (bh < min_arrow_px - 2 || bh > max_arrow_px + 6) continue;
+
+            const float cy_est = static_cast<float>(scan_y0) + 0.5f * static_cast<float>(b0 + b1 + 1) - 1.0f;
+            const float aw_est = std::clamp(static_cast<float>(bh) * 0.94f,
+                                            static_cast<float>(min_arrow_px),
+                                            static_cast<float>(max_arrow_px));
+
+            std::fill(col_cnt.begin(), col_cnt.end(), 0);
+            for (int ry = b0; ry <= b1; ++ry) {
+                const uint8_t* sm_row = scratch_shadow_mask_.data() + static_cast<size_t>(ry) * static_cast<size_t>(scan_w);
+                for (int rx = 0; rx < scan_w; ++rx) {
+                    col_cnt[static_cast<size_t>(rx)] += sm_row[rx];
+                }
+            }
+
+            // Walk horizontal shadow runs (merging <= 3px internal gaps) and test shadow templates.
+            int rx = 0;
+            while (rx < scan_w) {
+                if (col_cnt[static_cast<size_t>(rx)] == 0) {
+                    ++rx;
+                    continue;
+                }
+                const int rx0 = rx;
+                int rx1 = rx;
+                int gap = 0;
+                while (rx < scan_w) {
+                    if (col_cnt[static_cast<size_t>(rx)] > 0) {
+                        rx1 = rx;
+                        gap = 0;
+                    } else {
+                        ++gap;
+                        if (gap > 3) break;
+                    }
+                    ++rx;
+                }
+                const int rw = rx1 - rx0 + 1;
+                if (rw < 4 || rw > max_arrow_px + 8) continue;
+
+                const float cx_a = static_cast<float>(scan_x0 + rx1) - 0.58f * aw_est;
+                PatchEval best_ev = ScoreShadowSlotWithJitter(lum_img, ww, wh, cx_a, cy_est, aw_est, aw_est);
+                if (rw >= static_cast<int>(0.65f * aw_est)) {
+                    const float cx_b = static_cast<float>(scan_x0) + 0.5f * static_cast<float>(rx0 + rx1 + 1) - 0.08f * aw_est;
+                    if (std::fabs(cx_b - cx_a) > 1.5f) {
+                        const PatchEval ev_b = ScoreShadowSlotWithJitter(lum_img, ww, wh, cx_b, cy_est, aw_est, aw_est);
+                        if (ev_b.valid &&
+                            (!best_ev.valid ||
+                             (ev_b.shape_score + 0.5f * ev_b.ortho_score) > (best_ev.shape_score + 0.5f * best_ev.ortho_score))) {
+                            best_ev = ev_b;
+                        }
+                    }
+                }
+
+                if (best_ev.valid && best_ev.shape_score >= 0.58f && best_ev.ortho_score >= 0.36f &&
+                    best_ev.ortho_margin >= 0.28f && best_ev.contrast >= 8.0f) {
+                    bool dup = false;
+                    for (auto& existing : blobs) {
+                        if (std::fabs(existing.cx - best_ev.cx) < 0.72f * aw_est &&
+                            std::fabs(existing.cy - best_ev.cy) < 0.72f * aw_est) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        ArrowBlob ab{};
+                        ab.w = aw_est;
+                        ab.h = aw_est;
+                        ab.cx = best_ev.cx;
+                        ab.cy = best_ev.cy;
+                        ab.x0 = std::clamp(static_cast<int>(std::lround(best_ev.cx - aw_est * 0.5f)), 0, ww - 1);
+                        ab.y0 = std::clamp(static_cast<int>(std::lround(best_ev.cy - aw_est * 0.5f)), 0, wh - 1);
+                        ab.x1 = std::clamp(static_cast<int>(std::lround(best_ev.cx + aw_est * 0.5f)) - 1, ab.x0, ww - 1);
+                        ab.y1 = std::clamp(static_cast<int>(std::lround(best_ev.cy + aw_est * 0.5f)) - 1, ab.y0, wh - 1);
+                        ab.dir = best_ev.dir;
+                        ab.score = best_ev.shape_score;
+                        ab.ortho = best_ev.ortho_score;
+                        ab.margin = best_ev.ortho_margin;
+                        ab.core_cmin = best_ev.core_cmin;
+                        blobs.push_back(ab);
+                    }
+                }
+            }
+        }
+
+        if (blobs.size() > before_sh_blobs) {
+            group_blobs_into_rows();
+        }
+    }
+
     res.detected_arrow_blobs = static_cast<int>(blobs.size());
     res.debug_blobs.reserve(blobs.size());
     for (const auto& b : blobs) {
@@ -812,54 +1235,10 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             b.margin,
         });
     }
-
-    // Group Stage-1 confirmed arrow blobs into horizontal rows.
-    std::sort(blobs.begin(), blobs.end(), [](const ArrowBlob& a, const ArrowBlob& b) {
-        return a.cy < b.cy;
-    });
-
-    struct ArrowRow {
-        std::vector<ArrowBlob> arrows;
-        float mean_cy = 0.0f;
-        float mean_h = 0.0f;
-    };
-    std::vector<ArrowRow> rows;
-
-    for (const auto& b : blobs) {
-        bool placed = false;
-        for (auto& row : rows) {
-            if (std::fabs(b.cy - row.mean_cy) <= row.mean_h * 0.65f &&
-                std::fabs(b.h - row.mean_h) <= row.mean_h * 0.45f) {
-                const float n = static_cast<float>(row.arrows.size());
-                row.mean_cy = (row.mean_cy * n + b.cy) / (n + 1.0f);
-                row.mean_h = (row.mean_h * n + b.h) / (n + 1.0f);
-                row.arrows.push_back(b);
-                placed = true;
-                break;
-            }
-        }
-        if (!placed) {
-            ArrowRow nr;
-            nr.mean_cy = b.cy;
-            nr.mean_h = b.h;
-            nr.arrows.push_back(b);
-            rows.push_back(std::move(nr));
-        }
-    }
     res.candidate_rows = static_cast<int>(rows.size());
 
-    std::vector<ArrowRow*> good_rows;
-    for (auto& row : rows) {
-        if (row.arrows.size() >= 2) {
-            std::sort(row.arrows.begin(), row.arrows.end(), [](const ArrowBlob& a, const ArrowBlob& b) {
-                return a.cx < b.cx;
-            });
-            good_rows.push_back(&row);
-        }
-    }
-
     // Stage 2: Estimate HD2's strict 2D arrow grid (arrow size, pitch_x, col0_cx, pitch_y)
-    // and decode every slot directly via threshold-free continuous NCC.
+    // and decode every slot directly via threshold-free continuous NCC (+ whiteout shadow fallback).
     bool using_fallback_grid = false;
     float med_side = 0.0f;
     float pitch_x = 0.0f;
@@ -867,6 +1246,43 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     float col0_cx = 0.0f;
     float ref_core_cmin = 220.0f;
     std::vector<float> cand_cys;
+
+    auto eval_slot_strong = [&](float cx, float cy, bool fallback_mode, PatchEval& out_ev) -> bool {
+        out_ev = ScoreSlotWithJitter(cmin_img, lum_img, ww, wh, cx, cy, med_side, med_side);
+        const float min_sh = fallback_mode ? 0.76f : 0.72f;
+        const float min_or = fallback_mode ? 0.34f : 0.30f;
+        const float min_mg = fallback_mode ? 0.28f : 0.25f;
+        const bool pos_strong = out_ev.valid &&
+                                out_ev.shape_score >= min_sh &&
+                                out_ev.ortho_score >= min_or &&
+                                out_ev.ortho_margin >= min_mg &&
+                                out_ev.core_cmin >= ref_core_cmin * 0.80f;
+        if (pos_strong) return true;
+
+        // Whiteout dark-shadow fallback: ONLY triggers on blown-out >=220 bright slots where positive failed.
+        const PatchEval sh = ScoreShadowSlotWithJitter(lum_img, ww, wh, cx, cy, med_side, med_side);
+        if (sh.valid) {
+            const float sh_min_shape = fallback_mode ? 0.56f : 0.50f;
+            const float sh_min_ortho = fallback_mode ? 0.38f : 0.32f;
+            const float sh_min_margin = fallback_mode ? 0.28f : 0.24f;
+            const bool sh_strong = (sh.shape_score >= sh_min_shape &&
+                                    sh.ortho_score >= sh_min_ortho &&
+                                    sh.ortho_margin >= sh_min_margin &&
+                                    sh.contrast >= 7.5f);
+            if (sh_strong) {
+                out_ev = sh;
+                return true;
+            }
+            if (!out_ev.valid || (sh.shape_score > out_ev.shape_score + 0.08f && sh.ortho_margin > out_ev.ortho_margin)) {
+                out_ev = sh;
+            }
+        }
+        return false;
+    };
+
+    const bool has_same_res_grid = last_grid_.valid &&
+                                   last_grid_.eff_w == eff_screen_w &&
+                                   last_grid_.eff_h == eff_screen_h;
 
     if (!good_rows.empty()) {
         std::vector<float> all_w, all_h, all_core, dxs, left_cxs, row_cys;
@@ -896,7 +1312,14 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 }
             }
         }
-        pitch_x = dxs.empty() ? (med_side * 1.44f) : MedianOf(dxs);
+        if (!dxs.empty()) {
+            pitch_x = MedianOf(dxs);
+        } else if (has_same_res_grid &&
+                   last_grid_.pitch_x >= 1.15f * med_side && last_grid_.pitch_x <= 1.85f * med_side) {
+            pitch_x = last_grid_.pitch_x;
+        } else {
+            pitch_x = med_side * 1.44f;
+        }
 
         // Cluster leftmost arrow X coordinates to ignore stray outliers while snapping to true column 0.
         std::sort(left_cxs.begin(), left_cxs.end());
@@ -918,16 +1341,15 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         col0_cx = MedianOf(*chosen_cluster);
 
         // Leftward col0 verification: if Stage-1 missed col 0 on multiple rows (e.g. '就位' fade or bright cliff),
-        // probe col0_cx - pitch_x directly via continuous NCC!
+        // probe col0_cx - pitch_x directly via continuous NCC (+ shadow fallback)!
         std::sort(row_cys.begin(), row_cys.end());
         for (int step = 0; step < 2; ++step) {
             const float prev_cx = col0_cx - pitch_x;
             if (prev_cx - med_side * 0.5f < static_cast<float>(scan_x0)) break;
             int hits_left = 0;
             for (float cy : row_cys) {
-                const PatchEval ev = ScoreSlotWithJitter(cmin_img, lum_img, ww, wh, prev_cx, cy, med_side, med_side);
-                if (ev.valid && ev.shape_score >= 0.74f && ev.ortho_score >= 0.32f &&
-                    ev.ortho_margin >= 0.25f && ev.core_cmin >= ref_core_cmin * 0.80f) {
+                PatchEval ev{};
+                if (eval_slot_strong(prev_cx, cy, false, ev)) {
                     ++hits_left;
                 }
             }
@@ -941,19 +1363,26 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         // Estimate vertical row pitch_y across all consecutive detected rows (handling cooldown gaps of 2x/3x).
         std::vector<float> dys;
         for (size_t i = 0; i + 1 < row_cys.size(); ++i) {
-            const float dy = row_cys[i + 1] - row_cys[i];
-            const int mult = std::max(1, static_cast<int>(std::lround(dy / (med_side * 3.35f))));
-            const float est = dy / static_cast<float>(mult);
+            const float dy_row = row_cys[i + 1] - row_cys[i];
+            const int mult = std::max(1, static_cast<int>(std::lround(dy_row / (med_side * 3.35f))));
+            const float est = dy_row / static_cast<float>(mult);
             if (est >= 2.7f * med_side && est <= 4.1f * med_side) {
                 dys.push_back(est);
             }
         }
-        pitch_y = dys.empty() ? (med_side * 3.35f) : MedianOf(dys);
+        if (!dys.empty()) {
+            pitch_y = MedianOf(dys);
+        } else if (has_same_res_grid &&
+                   last_grid_.pitch_y >= 2.7f * med_side && last_grid_.pitch_y <= 4.1f * med_side) {
+            pitch_y = last_grid_.pitch_y;
+        } else {
+            pitch_y = med_side * 3.35f;
+        }
 
         // Build candidate row Ys: keep all detected rows + probe any missed grid rows above/between/below.
         cand_cys = row_cys;
         const float anchor_y = row_cys[0];
-        for (int k = -3; k <= 12; ++k) {
+        for (int k = -8; k <= 12; ++k) {
             const float cy = anchor_y + static_cast<float>(k) * pitch_y;
             if (cy < static_cast<float>(scan_y0) + med_side || cy > static_cast<float>(scan_y1) - med_side) {
                 continue;
@@ -968,7 +1397,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             if (!exists) cand_cys.push_back(cy);
         }
         std::sort(cand_cys.begin(), cand_cys.end());
-    } else if (last_grid_.valid && last_grid_.eff_w == eff_screen_w && last_grid_.eff_h == eff_screen_h) {
+    } else if (has_same_res_grid) {
         // Extreme whiteout fallback: probe the previously verified same-resolution HUD grid directly.
         using_fallback_grid = true;
         med_side = last_grid_.med_side;
@@ -976,7 +1405,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         pitch_y = last_grid_.pitch_y;
         col0_cx = last_grid_.col0_cx;
         ref_core_cmin = last_grid_.ref_core_cmin;
-        for (int k = -3; k <= 12; ++k) {
+        for (int k = -8; k <= 12; ++k) {
             const float cy = last_grid_.anchor_y + static_cast<float>(k) * pitch_y;
             if (cy < static_cast<float>(scan_y0) + med_side || cy > static_cast<float>(scan_y1) - med_side) {
                 continue;
@@ -990,7 +1419,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         return res;
     }
 
-    // Decode every candidate row slot-by-slot using continuous local NCC + soft-score DB matching.
+    // Decode every candidate row slot-by-slot using continuous local NCC (+ whiteout shadow fallback) + DB matching.
     std::vector<float> verified_row_cys;
     for (float cy : cand_cys) {
         struct SlotRes {
@@ -1004,15 +1433,8 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             const float cx = col0_cx + static_cast<float>(k) * pitch_x;
             if (cx + med_side * 0.6f >= static_cast<float>(scan_x1)) break;
 
-            const PatchEval ev = ScoreSlotWithJitter(cmin_img, lum_img, ww, wh, cx, cy, med_side, med_side);
-            const float min_sh = using_fallback_grid ? 0.76f : 0.72f;
-            const float min_or = using_fallback_grid ? 0.34f : 0.30f;
-            const float min_mg = using_fallback_grid ? 0.28f : 0.25f;
-            const bool is_strong = ev.valid &&
-                                   ev.shape_score >= min_sh &&
-                                   ev.ortho_score >= min_or &&
-                                   ev.ortho_margin >= min_mg &&
-                                   ev.core_cmin >= ref_core_cmin * 0.80f;
+            PatchEval ev{};
+            const bool is_strong = eval_slot_strong(cx, cy, using_fallback_grid, ev);
             if (is_strong) {
                 raw_slots.push_back({ev, true});
                 consecutive_misses = 0;
@@ -1023,7 +1445,13 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             }
         }
 
+        // Preserve the immediately-following valid weak slot (if any) in case an occluded last arrow
+        // (e.g. ping crosshair or cloud edge) dipped slightly below the strong threshold.
+        SlotRes trailing_weak{};
+        bool has_trailing_weak = false;
         while (!raw_slots.empty() && !raw_slots.back().strong) {
+            trailing_weak = raw_slots.back();
+            has_trailing_weak = trailing_weak.ev.valid && trailing_weak.ev.shape_score >= 0.48f;
             raw_slots.pop_back();
         }
         int strong_count = 0;
@@ -1054,21 +1482,33 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         BgraImage icon = CropAndResizeIcon(roi, icon_x0, icon_y0, icon_side, icon_side, 96);
         const StratagemColor obs_color = ClassifyIconBorderColor(icon);
 
-        auto build_obs = [&](size_t count) {
+        auto build_obs_vec = [&](const std::vector<SlotRes>& src, size_t count) {
             std::vector<HudSlotObservation> obs;
             obs.reserve(count);
             for (size_t i = 0; i < count; ++i) {
                 HudSlotObservation o{};
-                o.valid = raw_slots[i].ev.valid;
-                o.strong = raw_slots[i].strong;
-                o.best_dir = raw_slots[i].ev.dir;
-                o.dir_scores = raw_slots[i].ev.dir_scores;
+                o.valid = src[i].ev.valid;
+                o.strong = src[i].strong;
+                o.best_dir = src[i].ev.dir;
+                o.dir_scores = src[i].ev.dir_scores;
                 obs.push_back(o);
             }
             return obs;
         };
 
-        BidirectionalMatch bm = db.MatchHudSlots(build_obs(raw_slots.size()), obs_color);
+        BidirectionalMatch bm = db.MatchHudSlots(build_obs_vec(raw_slots, raw_slots.size()), obs_color);
+
+        // If trimming a weak trailing slot missed an exact DB entry, test restoring that trailing slot.
+        if ((!bm.matched || bm.fuzzy_repaired) && has_trailing_weak) {
+            std::vector<SlotRes> ext = raw_slots;
+            ext.push_back(trailing_weak);
+            const BidirectionalMatch bm_ext = db.MatchHudSlots(build_obs_vec(ext, ext.size()), obs_color);
+            if (bm_ext.matched && !bm_ext.fuzzy_repaired) {
+                bm = bm_ext;
+                raw_slots = std::move(ext);
+                has_trailing_weak = false;
+            }
+        }
 
         // If a noisy scenery edge (e.g. tree leaf) appended 1 weak trailing slot past a valid DB code,
         // drop that noticeably weaker trailing slot when the prefix is an exact database match.
@@ -1079,7 +1519,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             }
             const float last_sh = raw_slots.back().ev.valid ? raw_slots.back().ev.shape_score : 0.0f;
             if (!earlier_sh.empty() && last_sh < MedianOf(earlier_sh) - 0.12f) {
-                const BidirectionalMatch bm_trim = db.MatchHudSlots(build_obs(raw_slots.size() - 1), obs_color);
+                const BidirectionalMatch bm_trim = db.MatchHudSlots(build_obs_vec(raw_slots, raw_slots.size() - 1), obs_color);
                 if (bm_trim.matched && !bm_trim.fuzzy_repaired) {
                     bm = bm_trim;
                     raw_slots.pop_back();
@@ -1090,9 +1530,11 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         float min_sc = 1.0f;
         std::vector<Direction> raw_code;
         bool all_strong = true;
+        bool any_shadow = false;
         raw_code.reserve(raw_slots.size());
         for (const auto& s : raw_slots) {
             if (!s.strong) all_strong = false;
+            if (s.ev.from_shadow) any_shadow = true;
             if (s.ev.valid) {
                 raw_code.push_back(s.ev.dir);
                 if (s.ev.shape_score < min_sc) min_sc = s.ev.shape_score;
@@ -1119,7 +1561,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             item.unknown_new = false;
             res.items.push_back(std::move(item));
             verified_row_cys.push_back(refined_cy);
-        } else if (!using_fallback_grid && all_strong && min_sc >= 0.75f) {
+        } else if (!using_fallback_grid && !any_shadow && all_strong && min_sc >= 0.75f) {
             // Day-0 unknown/new stratagem or modified code: pass through directly with live cropped icon!
             item.stratagem_id = "hud_" + CodeToString(raw_code);
             item.name_zh = std::string("未知新战备 ") + CodeToArrowsUtf8(raw_code);

@@ -466,12 +466,12 @@ void WheelOverlay::Render(const WheelRenderState& state) {
     bf.SourceConstantAlpha = 255;
     bf.AlphaFormat = AC_SRC_ALPHA;
 
-    // Commit fresh alpha bitmap first, then only invoke SetWindowPos(HWND_TOPMOST) on initial show
-    // instead of churning DWM z-order at 60Hz while the mouse moves.
+    // Commit fresh alpha bitmap first (which already updates position and size), then only invoke
+    // SetWindowPos(HWND_TOPMOST) with NOMOVE|NOSIZE on initial show to minimize DWM/MPO churn.
     UpdateLayeredWindow(hwnd_, nullptr, &pt_dst, &sz, mem_dc_, &pt_src, 0, &bf, ULW_ALPHA);
     if (!visible_) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, win_x_, win_y_, win_w_, win_h_,
-                     SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
         visible_ = true;
     }
 }

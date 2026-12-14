@@ -76,6 +76,15 @@ std::string TimeStampHms() {
     return std::string(buf);
 }
 
+std::string TimeStampFullMs() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return std::string(buf);
+}
+
 std::string TimeStampFileCompact() {
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -84,6 +93,39 @@ std::string TimeStampFileCompact() {
                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     return std::string(buf);
 }
+
+wchar_t g_crash_log_path[MAX_PATH]{};
+std::atomic<bool> g_crash_log_enabled{false};
+
+LONG WINAPI UnhandledCrashFilter(EXCEPTION_POINTERS* ep) {
+    if (g_crash_log_enabled.load(std::memory_order_acquire) && g_crash_log_path[0] != L'\0') {
+        HANDLE h = CreateFileW(g_crash_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0u;
+            const void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+            char line[192];
+            const int n = std::snprintf(line, sizeof(line),
+                                        "[%s] FATAL unhandled exception code=0x%08lX addr=%p\r\n",
+                                        TimeStampFullMs().c_str(),
+                                        static_cast<unsigned long>(code),
+                                        addr);
+            if (n > 0) {
+                DWORD written = 0;
+                WriteFile(h, line, static_cast<DWORD>(n), &written, nullptr);
+            }
+            CloseHandle(h);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct WikiSyncSharedState {
+    std::atomic<bool> alive{true};
+    std::mutex mtx;
+    hd2::WikiSyncResult res;
+    hd2::StratagemDatabase db_snapshot;
+};
 
 struct DiscoveredUnknown {
     std::string code;
@@ -104,6 +146,7 @@ struct HudScanRequest {
 struct HudScanResponse {
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
+    bool used_dxgi = false;
     bool cap_ok = false;
     double cap_elapsed_ms = 0.0;
     std::string cap_error;
@@ -159,6 +202,7 @@ class Application {
 public:
     std::filesystem::path base_dir;
     std::filesystem::path config_path;
+    std::filesystem::path log_path;
     std::filesystem::path db_path;
     std::filesystem::path icon_cache_dir;
     std::filesystem::path debug_capture_dir;
@@ -177,7 +221,6 @@ public:
 
     bool wheel_active = false;
     bool wheel_preview_mode = false;
-    bool wheel_hi_res_timer = false;
     uint64_t wheel_session_id = 0;
     uint64_t wheel_opened_tick = 0;
     uint64_t preview_end_tick = 0;
@@ -186,7 +229,14 @@ public:
     bool wheel_hidden_for_scan = false;
     int hud_scan_attempts = 0;
     uint64_t next_hud_scan_tick = 0;
+    uint64_t last_hud_dispatch_tick = 0;
     bool dirty_render = false;
+    bool force_render = false;
+    int last_rendered_sector = -2;
+    size_t last_rendered_item_count = 0;
+    float last_rendered_vx = 0.0f;
+    float last_rendered_vy = 0.0f;
+    uint64_t last_render_tick = 0;
 
     std::vector<hd2::WheelItem> active_items;
     std::vector<hd2::WheelItem> cached_hud_items;
@@ -204,10 +254,7 @@ public:
     std::deque<std::string> logs;
 
     std::atomic<bool> wiki_sync_busy{false};
-    std::mutex wiki_mtx;
-    hd2::WikiSyncResult pending_wiki_res;
-    std::string pending_wiki_json_body;
-    hd2::StratagemDatabase pending_wiki_db_snapshot;
+    std::shared_ptr<WikiSyncSharedState> wiki_state = std::make_shared<WikiSyncSharedState>();
 
     // Dedicated background HUD capture + recognition worker (keeps main UI & hook thread 0-block!)
     std::mutex hud_worker_mtx;
@@ -288,10 +335,66 @@ public:
         }
     }
 
+    void SyncFileLoggingFlag() const {
+        g_crash_log_enabled.store(cfg.enable_file_logging, std::memory_order_release);
+    }
+
+    uint64_t GetDiskLogBytes() {
+        std::lock_guard<std::mutex> lk(logs_mtx);
+        if (log_path.empty()) return 0;
+        std::error_code ec;
+        uint64_t total = 0;
+        if (std::filesystem::exists(log_path, ec) && !ec) {
+            const auto sz = std::filesystem::file_size(log_path, ec);
+            if (!ec) total += sz;
+        }
+        auto backup = log_path;
+        backup += L".old";
+        if (std::filesystem::exists(backup, ec) && !ec) {
+            const auto sz = std::filesystem::file_size(backup, ec);
+            if (!ec) total += sz;
+        }
+        return total;
+    }
+
+    bool ClearDiskLogs() {
+        std::lock_guard<std::mutex> lk(logs_mtx);
+        if (log_path.empty()) return false;
+        bool removed = false;
+        std::error_code ec;
+        if (std::filesystem::remove(log_path, ec) && !ec) removed = true;
+        auto backup = log_path;
+        backup += L".old";
+        if (std::filesystem::remove(backup, ec) && !ec) removed = true;
+        return removed;
+    }
+
+    void AppendDiskLogLocked(const std::string& line) {
+        if (!cfg.enable_file_logging || log_path.empty()) return;
+        std::error_code ec;
+        constexpr uintmax_t kMaxLogBytes = 512u * 1024u;
+        if (std::filesystem::exists(log_path, ec) &&
+            std::filesystem::file_size(log_path, ec) > kMaxLogBytes && !ec) {
+            auto backup = log_path;
+            backup += L".old";
+            MoveFileExW(log_path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        std::ofstream ofs(log_path, std::ios::binary | std::ios::app);
+        if (ofs) {
+            ofs << "[" << TimeStampFullMs() << "] " << line << "\r\n";
+        }
+    }
+
+    void AppendDiskLog(const std::string& msg) {
+        std::lock_guard<std::mutex> lk(logs_mtx);
+        AppendDiskLogLocked(msg);
+    }
+
     void AddLog(const std::string& msg) {
         std::lock_guard<std::mutex> lk(logs_mtx);
         logs.push_back("[" + TimeStampHms() + "] " + msg);
         while (logs.size() > 80) logs.pop_front();
+        AppendDiskLogLocked(msg);
     }
 
     bool IsGameAllowed(HWND* out_hwnd = nullptr) const {
@@ -328,13 +431,24 @@ public:
     void DispatchHudScanAsync(HWND fg_wnd, bool from_wheel_open) {
         if (hud_scan_in_flight) return;
 
+        // Enforce a calm cooldown between consecutive desktop readbacks so rapid Ctrl taps
+        // never spam DWM/GDI BitBlt over a 4K HDR DX12 borderless game.
+        constexpr uint64_t kMinBitBltGapMs = 260;
+        const uint64_t now = GetTickCount64();
+        if (last_hud_dispatch_tick > 0 && (now - last_hud_dispatch_tick) < kMinBitBltGapMs) {
+            if (from_wheel_open) {
+                next_hud_scan_tick = last_hud_dispatch_tick + kMinBitBltGapMs;
+            }
+            return;
+        }
+
         // Only hide wheel briefly before capture on narrow aspect ratios (e.g. 4:3 / 16:10 at high scale)
         // where the centered wheel actually overlaps the top-left 26% x 66% HUD region.
         // Schedule one 16ms tick instead of calling Sleep(16) so the hook thread never stalls.
         if (wheel_active && !wheel_hidden_for_scan && overlay.OverlapsHudRoi(fg_wnd, 0.26f, 0.66f)) {
             overlay.Hide();
             wheel_hidden_for_scan = true;
-            next_hud_scan_tick = GetTickCount64() + 16;
+            next_hud_scan_tick = now + 16;
             return;
         }
 
@@ -350,6 +464,7 @@ public:
         req.db = db_snapshot;
 
         if (from_wheel_open) ++hud_scan_attempts;
+        last_hud_dispatch_tick = now;
         hud_scan_in_flight = true;
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
@@ -409,6 +524,7 @@ public:
             HudScanResponse resp{};
             resp.wheel_session_id = req.wheel_session_id;
             resp.from_wheel_open = req.from_wheel_open;
+            resp.used_dxgi = cap.used_dxgi;
             resp.cap_ok = cap.ok && !cap.image.Empty();
             resp.cap_elapsed_ms = cap.elapsed_ms;
             resp.cap_error = cap.error;
@@ -622,12 +738,13 @@ public:
             }
 
             if (!resp.cap_ok) {
+                AppendDiskLog(std::string("HUD capture failed [") + (resp.used_dxgi ? "dxgi" : "gdi") + "]: " + resp.cap_error);
                 if (cfg.debug_save_hud_captures && resp.from_wheel_open) {
                     AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + resp.cap_error);
                 }
                 if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                    if (hud_scan_attempts < 4) {
-                        next_hud_scan_tick = now + 95;
+                    if (hud_scan_attempts < 2) {
+                        next_hud_scan_tick = now + 220;
                     } else {
                         pending_hud_refresh = false;
                     }
@@ -638,11 +755,27 @@ public:
             last_capture_ms = resp.cap_elapsed_ms;
             last_hud_ms = resp.rec.elapsed_ms;
 
+            if (resp.from_wheel_open) {
+                char diag[192];
+                std::snprintf(diag, sizeof(diag),
+                              "HUD scan [%s] attempt=%d items=%zu blobs=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
+                              resp.used_dxgi ? "dxgi" : "gdi",
+                              hud_scan_attempts,
+                              resp.rec.items.size(),
+                              resp.rec.detected_arrow_blobs,
+                              resp.cap_elapsed_ms,
+                              resp.rec.elapsed_ms,
+                              resp.rec.p50_lum,
+                              resp.rec.p90_lum);
+                AppendDiskLog(diag);
+            }
+
             const bool scan_ok = resp.rec.ok && !resp.rec.items.empty();
             if (!scan_ok) {
                 if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                    if (hud_scan_attempts < 4) {
-                        next_hud_scan_tick = now + 95;
+                    // Cap retries to 1 calm confirmation scan (+220ms) instead of hammering DWM 4x/370ms.
+                    if (hud_scan_attempts < 2) {
+                        next_hud_scan_tick = now + 220;
                     } else {
                         pending_hud_refresh = false;
                     }
@@ -652,6 +785,19 @@ public:
 
             const size_t prev_cached_count = cached_hud_items.size();
             const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
+
+            // If item count suddenly plunges >50% on attempt 1 within 15s (e.g. brief explosion/flash over HUD),
+            // preserve the valid recent cache and schedule 1 calm confirmation rescan before overwriting wheel sectors!
+            const bool suspicious_drop = resp.from_wheel_open &&
+                                         (hud_scan_attempts == 1) && prev_cache_recent &&
+                                         (prev_cached_count >= 4) &&
+                                         (resp.rec.items.size() * 2 < prev_cached_count);
+            if (suspicious_drop && wheel_active && resp.wheel_session_id == wheel_session_id) {
+                AppendDiskLog("HUD suspicious drop deferred for confirmation rescan (" +
+                              std::to_string(prev_cached_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
+                next_hud_scan_tick = now + 200;
+                continue;
+            }
 
             for (const auto& it : resp.rec.items) {
                 if (it.db_verified && !it.icon.Empty()) {
@@ -677,22 +823,13 @@ public:
             if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
                 active_items = cached_hud_items;
                 tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
+                force_render = true;
                 dirty_render = true;
-
-                // If item count suddenly plunged >50% within 15s (e.g. brief explosion/flash over part of HUD),
-                // schedule one quick confirmation rescan while wheel remains open (fully async, 0 main-thread stall).
-                const bool suspicious_drop = (hud_scan_attempts == 1) && prev_cache_recent &&
-                                             (prev_cached_count >= 4) &&
-                                             (cached_hud_items.size() * 2 < prev_cached_count);
-                if (suspicious_drop) {
-                    next_hud_scan_tick = now + 110;
-                } else {
-                    pending_hud_refresh = false;
-                }
+                pending_hud_refresh = false;
             }
         }
 
-        if (wheel_active && dirty_render) {
+        if (wheel_active && dirty_render && !hud_scan_in_flight && !wheel_hidden_for_scan) {
             RenderWheel();
         }
         if (settings_wnd.IsVisible()) {
@@ -815,12 +952,7 @@ public:
         // Arm confirm click/key swallow gate ONLY when TriggerMode uses mouse click or custom key.
         const bool need_click_gate = (cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey);
         input.SetWheelConfirmGate(need_click_gate, cfg.trigger_mode, cfg.trigger_custom_vk, 12000);
-        if (!wheel_hi_res_timer && timeBeginPeriod(1) == TIMERR_NOERROR) {
-            wheel_hi_res_timer = true;
-        }
-        if (HWND main_hwnd = settings_wnd.Handle()) {
-            SetTimer(main_hwnd, kTimerMainTick, 8, nullptr);
-        }
+        force_render = true;
         dirty_render = true;
         RenderWheel();
     }
@@ -840,14 +972,8 @@ public:
         pending_hud_refresh = false;
         hud_scan_attempts = 0;
         dirty_render = false;
+        force_render = false;
         input.SetWheelConfirmGate(false, hd2::TriggerMode::ReleaseOpenKey, 0, 0);
-        if (HWND main_hwnd = settings_wnd.Handle()) {
-            SetTimer(main_hwnd, kTimerMainTick, 16, nullptr);
-        }
-        if (wheel_hi_res_timer) {
-            timeEndPeriod(1);
-            wheel_hi_res_timer = false;
-        }
         overlay.Hide();
 
         if (valid_sel && !chosen.code.empty()) {
@@ -961,7 +1087,13 @@ public:
             }
         }
         overlay.Render(st);
+        last_rendered_sector = st.math.sector;
+        last_rendered_item_count = st.items.size();
+        last_rendered_vx = st.math.vec_x;
+        last_rendered_vy = st.math.vec_y;
+        last_render_tick = GetTickCount64();
         dirty_render = false;
+        force_render = false;
     }
 
     void StartWikiSyncAsync() {
@@ -972,24 +1104,28 @@ public:
 
         hd2::StratagemDatabase copy_db = db;
         HWND notify_hwnd = settings_wnd.Handle();
-        std::thread([this, copy_db = std::move(copy_db), notify_hwnd]() mutable {
+        auto shared = wiki_state;
+        std::thread([shared = std::move(shared), copy_db = std::move(copy_db), notify_hwnd]() mutable {
             const auto res = copy_db.SyncFromHelldiversWiki();
+            if (!shared->alive.load(std::memory_order_acquire)) return;
             {
-                std::lock_guard<std::mutex> lk(wiki_mtx);
-                pending_wiki_res = res;
-                pending_wiki_db_snapshot = std::move(copy_db);
+                std::lock_guard<std::mutex> lk(shared->mtx);
+                shared->res = res;
+                shared->db_snapshot = std::move(copy_db);
             }
-            if (notify_hwnd) PostMessageW(notify_hwnd, kWmWikiSyncDone, 0, 0);
+            if (notify_hwnd && shared->alive.load(std::memory_order_acquire)) {
+                PostMessageW(notify_hwnd, kWmWikiSyncDone, 0, 0);
+            }
         }).detach();
     }
 
     void FinishWikiSyncOnMainThread() {
         hd2::WikiSyncResult res;
         {
-            std::lock_guard<std::mutex> lk(wiki_mtx);
-            res = pending_wiki_res;
+            std::lock_guard<std::mutex> lk(wiki_state->mtx);
+            res = wiki_state->res;
             if (res.ok) {
-                db = std::move(pending_wiki_db_snapshot);
+                db = std::move(wiki_state->db_snapshot);
                 RefreshDbSnapshot();
             }
         }
@@ -1080,6 +1216,7 @@ public:
                 {"synced_at_utc", db.SyncedAtUtc()},
                 {"cached_icon_count", cached_icon_count},
                 {"debug_capture_count", debug_capture_count},
+                {"log_file_bytes", GetDiskLogBytes()},
                 {"last_capture_ms", last_capture_ms},
                 {"last_hud_ms", last_hud_ms},
             }},
@@ -1104,7 +1241,12 @@ public:
                 }
                 PushStateToUi();
             } else if (type == "save_config" && msg.contains("config")) {
+                const bool was_file_log = cfg.enable_file_logging;
                 hd2::ConfigFromJson(msg["config"], cfg);
+                SyncFileLoggingFlag();
+                if (!was_file_log && cfg.enable_file_logging) {
+                    AppendDiskLog("=== File logging enabled (pid=" + std::to_string(GetCurrentProcessId()) + ") ===");
+                }
                 if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
                     capturer.ReleaseDuplication();
                     RequestWorkerReleaseDxgi();
@@ -1195,6 +1337,25 @@ public:
                                               : ("已清理 " + n_str + " 张图标缓存");
                 settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                 PushStateToUi();
+            } else if (type == "open_app_log") {
+                std::error_code ec;
+                if (std::filesystem::exists(log_path, ec) && !ec) {
+                    ShellExecuteW(nullptr, L"open", log_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                } else {
+                    ShellExecuteW(nullptr, L"open", base_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", Tr("尚未生成 app.log，已打开程序目录", "app.log not created yet; opened app folder")},
+                    }.dump());
+                }
+            } else if (type == "clear_app_log") {
+                ClearDiskLogs();
+                AddLog(Tr("已清空本地运行日志文件 (app.log)", "Cleared local runtime log file (app.log)"));
+                settings_wnd.PostJsonToUi(nlohmann::json{
+                    {"type", "toast"},
+                    {"message", Tr("已清空运行日志", "Cleared runtime log")},
+                }.dump());
+                PushStateToUi();
             } else if (type == "open_debug_captures_dir") {
                 std::error_code ec;
                 std::filesystem::create_directories(debug_capture_dir, ec);
@@ -1254,8 +1415,18 @@ public:
                 DispatchHudScanAsync(fg, true);
             }
 
-            if (dirty_render && !wheel_hidden_for_scan) {
-                RenderWheel();
+            // Never push UpdateLayeredWindow concurrently with a BitBlt desktop readback,
+            // and throttle pointer-only redraws to <= ~40Hz unless sector/items actually changed.
+            if (dirty_render && !wheel_hidden_for_scan && !hud_scan_in_flight) {
+                const hd2::WheelMathResult m = tracker.Evaluate();
+                const bool sector_changed = (m.sector != last_rendered_sector) ||
+                                            (active_items.size() != last_rendered_item_count);
+                const float move_sq = (m.vec_x - last_rendered_vx) * (m.vec_x - last_rendered_vx) +
+                                      (m.vec_y - last_rendered_vy) * (m.vec_y - last_rendered_vy);
+                const bool pointer_moved_enough = (move_sq >= 9.0f) && ((now - last_render_tick) >= 24);
+                if (force_render || sector_changed || pointer_moved_enough) {
+                    RenderWheel();
+                }
             }
         }
     }
@@ -1295,14 +1466,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     Application app;
     app.base_dir = ResolveBaseDir();
     app.config_path = app.base_dir / L"config.json";
+    app.log_path = app.base_dir / L"app.log";
     app.db_path = app.base_dir / L"data" / L"stratagems.json";
     app.icon_cache_dir = app.base_dir / L"data" / L"icon_cache";
     app.debug_capture_dir = app.base_dir / L"debug_captures";
     app.html_path = app.base_dir / L"ui" / L"index.html";
-
     std::string err;
     if (!hd2::LoadConfigFile(app.config_path, app.cfg, err)) {
         hd2::SaveConfigFile(app.config_path, app.cfg, err);
+    }
+    if (!smoke_mode) {
+        wcsncpy_s(g_crash_log_path, app.log_path.c_str(), _TRUNCATE);
+        app.SyncFileLoggingFlag();
+        SetUnhandledExceptionFilter(&UnhandledCrashFilter);
+        app.AppendDiskLog("=== HD2StratagemWheel starting (pid=" + std::to_string(GetCurrentProcessId()) + ") ===");
     }
     if (!app.db.LoadFromFile(app.db_path, err)) {
         app.AddLog(app.Tr("初始战备库未找到，将在联网后自动从 Wiki 同步",
@@ -1476,6 +1653,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
     KillTimer(main_hwnd, kTimerMainTick);
     KillTimer(main_hwnd, kTimerHudPoll);
+    app.wiki_state->alive.store(false, std::memory_order_release);
     app.CloseWheel(false, false);
     app.StopBackgroundWorkers();
     app.settings_wnd.Shutdown();
@@ -1484,6 +1662,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.overlay.Shutdown();
     app.capturer.ReleaseDuplication();
     app.capturer.ReleaseGdiCache();
+    app.AppendDiskLog("=== HD2StratagemWheel clean exit ===");
 
     if (single_mutex) {
         ReleaseMutex(single_mutex);
