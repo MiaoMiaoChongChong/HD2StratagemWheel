@@ -37,19 +37,34 @@ public:
 
     void CenterOnMonitorOf(HWND ref_wnd, float user_scale);
     bool OverlapsHudRoi(HWND ref_wnd, float width_ratio = 0.26f, float height_ratio = 0.66f) const;
-    void Render(const WheelRenderState& state);
+    bool ArmStandby(HWND ref_wnd, float user_scale);
+    bool Render(const WheelRenderState& state);
+    bool ClearToTransparent();
     void Hide();
+
+    bool IsWindowShown() const { return hwnd_shown_; }
+    bool IsWheelPainted() const { return wheel_painted_; }
+    int WindowX() const { return win_x_; }
+    int WindowY() const { return win_y_; }
+    int WindowWidth() const { return win_w_; }
+    int WindowHeight() const { return win_h_; }
+    DWORD LastUpdateError() const { return last_ulw_error_; }
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     bool EnsureBackbuffer(int width, int height);
     void ReleaseBackbuffer();
+    bool CommitLayeredSurface(bool ensure_shown, BYTE const_alpha);
+    bool CommitTransparentStandby(bool ensure_shown);
     D2D1_COLOR_F CategoryAccent(StratagemColor c, float alpha) const;
 
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
     bool class_registered_ = false;
-    bool visible_ = false;
+    bool hwnd_shown_ = false;
+    bool wheel_painted_ = false;
+    bool geometry_dirty_ = true;
+    DWORD last_ulw_error_ = 0;
 
     int win_x_ = 0;
     int win_y_ = 0;

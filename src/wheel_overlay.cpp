@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace hd2 {
 
@@ -176,14 +177,22 @@ void WheelOverlay::CenterOnMonitorOf(HWND ref_wnd, float user_scale) {
     const float clamped_scale = std::clamp(user_scale, 0.65f, 1.60f);
     const int side = std::clamp(
         static_cast<int>(std::min(mon_w, mon_h) * 0.48f * clamped_scale), 420, 1280);
-    EnsureBackbuffer(side, side);
+    const int next_x = mi.rcMonitor.left + (mon_w - side) / 2;
+    const int next_y = mi.rcMonitor.top + (mon_h - side) / 2;
 
-    win_x_ = mi.rcMonitor.left + (mon_w - win_w_) / 2;
-    win_y_ = mi.rcMonitor.top + (mon_h - win_h_) / 2;
+    if (mem_dc_ && dib_ && dib_bits_ && win_w_ == side && win_h_ == side &&
+        win_x_ == next_x && win_y_ == next_y) {
+        return;
+    }
+
+    EnsureBackbuffer(side, side);
+    win_x_ = next_x;
+    win_y_ = next_y;
+    geometry_dirty_ = true;
 }
 
 bool WheelOverlay::OverlapsHudRoi(HWND ref_wnd, float width_ratio, float height_ratio) const {
-    if (!visible_ || win_w_ <= 0 || win_h_ <= 0) return false;
+    if (!wheel_painted_ || win_w_ <= 0 || win_h_ <= 0) return false;
     HMONITOR mon = ref_wnd
                        ? MonitorFromWindow(ref_wnd, MONITOR_DEFAULTTONEAREST)
                        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -220,22 +229,105 @@ D2D1_COLOR_F WheelOverlay::CategoryAccent(StratagemColor c, float alpha) const {
     }
 }
 
-void WheelOverlay::Hide() {
-    if (hwnd_ && visible_) {
-        ShowWindow(hwnd_, SW_HIDE);
-        visible_ = false;
+bool WheelOverlay::CommitLayeredSurface(bool ensure_shown, BYTE const_alpha) {
+    if (!hwnd_ || !mem_dc_) return false;
+
+    POINT pt_dst{win_x_, win_y_};
+    SIZE sz{win_w_, win_h_};
+    POINT pt_src{0, 0};
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = const_alpha;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+
+    // Win32 UpdateLayeredWindow REQUIRES psize != nullptr whenever hdcSrc != nullptr
+    // (passing psize == nullptr with a non-null hdcSrc fails with ERROR_INVALID_PARAMETER).
+    // Omit pptDst when position hasn't changed to avoid redundant move notifications.
+    const bool update_pos = geometry_dirty_ || !hwnd_shown_;
+    BOOL ok = UpdateLayeredWindow(hwnd_, nullptr,
+                                  update_pos ? &pt_dst : nullptr,
+                                  &sz,
+                                  mem_dc_, &pt_src, 0, &bf, ULW_ALPHA);
+    if (!ok && !update_pos) {
+        ok = UpdateLayeredWindow(hwnd_, nullptr, &pt_dst, &sz, mem_dc_, &pt_src, 0, &bf, ULW_ALPHA);
     }
+    if (!ok) {
+        last_ulw_error_ = GetLastError();
+        return false;
+    }
+    last_ulw_error_ = 0;
+    geometry_dirty_ = false;
+
+    if (ensure_shown && !hwnd_shown_) {
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
+        hwnd_shown_ = true;
+    }
+    return true;
 }
 
-void WheelOverlay::Render(const WheelRenderState& state) {
-    if (!hwnd_ || !rt_ || !mem_dc_) return;
+bool WheelOverlay::CommitTransparentStandby(bool ensure_shown) {
+    if (!hwnd_ || !mem_dc_ || !dib_bits_ || win_w_ <= 0 || win_h_ <= 0) return false;
+
+    // When already shown with unchanged geometry, set SourceConstantAlpha=0 directly (hdcSrc=nullptr).
+    // This keeps WS_VISIBLE & HWND_TOPMOST intact (no ShowWindow/SetWindowPos) while letting Win11 DWM
+    // return the game to full-speed Hardware Independent Flip / 160Hz VRR/FreeSync when wheel is idle.
+    if (hwnd_shown_ && !geometry_dirty_) {
+        BLENDFUNCTION bf{};
+        bf.BlendOp = AC_SRC_OVER;
+        bf.SourceConstantAlpha = 0;
+        bf.AlphaFormat = AC_SRC_ALPHA;
+        if (UpdateLayeredWindow(hwnd_, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &bf, ULW_ALPHA)) {
+            last_ulw_error_ = 0;
+            wheel_painted_ = false;
+            return true;
+        }
+        last_ulw_error_ = GetLastError();
+    }
+
+    GdiFlush();
+    const size_t px_count = static_cast<size_t>(win_w_) * static_cast<size_t>(win_h_);
+    std::memset(dib_bits_, 0, px_count * 4u);
+
+    if (!CommitLayeredSurface(ensure_shown, 0)) return false;
+    wheel_painted_ = false;
+    return true;
+}
+
+bool WheelOverlay::ArmStandby(HWND ref_wnd, float user_scale) {
+    if (!hwnd_) return false;
+    CenterOnMonitorOf(ref_wnd, user_scale);
+    if (!hwnd_shown_ || wheel_painted_ || geometry_dirty_) {
+        return CommitTransparentStandby(true);
+    }
+    return true;
+}
+
+bool WheelOverlay::ClearToTransparent() {
+    if (!hwnd_ || !hwnd_shown_) {
+        wheel_painted_ = false;
+        return true;
+    }
+    if (!wheel_painted_ && !geometry_dirty_) return true;
+    return CommitTransparentStandby(false);
+}
+
+void WheelOverlay::Hide() {
+    if (hwnd_ && hwnd_shown_) {
+        ShowWindow(hwnd_, SW_HIDE);
+        hwnd_shown_ = false;
+    }
+    wheel_painted_ = false;
+}
+
+bool WheelOverlay::Render(const WheelRenderState& state) {
+    if (!hwnd_ || !rt_ || !mem_dc_) return false;
     if (!state.visible) {
-        Hide();
-        return;
+        return ClearToTransparent();
     }
 
     RECT bind_rc{0, 0, win_w_, win_h_};
-    if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return;
+    if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return false;
 
     constexpr float kVirt = 640.0f;
     const float ui_scale = static_cast<float>(win_w_) / kVirt;
@@ -458,22 +550,9 @@ void WheelOverlay::Render(const WheelRenderState& state) {
 
     rt_->EndDraw();
 
-    POINT pt_dst{win_x_, win_y_};
-    SIZE sz{win_w_, win_h_};
-    POINT pt_src{0, 0};
-    BLENDFUNCTION bf{};
-    bf.BlendOp = AC_SRC_OVER;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat = AC_SRC_ALPHA;
-
-    // Commit fresh alpha bitmap first (which already updates position and size), then only invoke
-    // SetWindowPos(HWND_TOPMOST) with NOMOVE|NOSIZE on initial show to minimize DWM/MPO churn.
-    UpdateLayeredWindow(hwnd_, nullptr, &pt_dst, &sz, mem_dc_, &pt_src, 0, &bf, ULW_ALPHA);
-    if (!visible_) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
-        visible_ = true;
-    }
+    if (!CommitLayeredSurface(true, 255)) return false;
+    wheel_painted_ = true;
+    return true;
 }
 
 void WheelOverlay::Shutdown() {

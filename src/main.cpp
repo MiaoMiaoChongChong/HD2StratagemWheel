@@ -248,6 +248,8 @@ public:
     uint64_t last_poll_debug_save_tick = 0;
     int last_poll_debug_item_count = -1;
     bool last_game_fg = false;
+    uint64_t game_fg_since_tick = 0;
+    uint64_t game_bg_since_tick = 0;
 
     std::vector<DiscoveredUnknown> unknown_discovered;
     std::mutex logs_mtx;
@@ -446,7 +448,8 @@ public:
         // where the centered wheel actually overlaps the top-left 26% x 66% HUD region.
         // Schedule one 16ms tick instead of calling Sleep(16) so the hook thread never stalls.
         if (wheel_active && !wheel_hidden_for_scan && overlay.OverlapsHudRoi(fg_wnd, 0.26f, 0.66f)) {
-            overlay.Hide();
+            // Clear pixels to transparent without SW_HIDE so DWM/MPO state stays steady.
+            overlay.ClearToTransparent();
             wheel_hidden_for_scan = true;
             next_hud_scan_tick = now + 16;
             return;
@@ -946,6 +949,7 @@ public:
             hud_scan_attempts = 0;
         }
 
+        const bool was_shown = overlay.IsWindowShown();
         tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
         overlay.CenterOnMonitorOf(fg, cfg.wheel_scale);
 
@@ -955,13 +959,24 @@ public:
         force_render = true;
         dirty_render = true;
         RenderWheel();
+
+        char open_log[160];
+        std::snprintf(open_log, sizeof(open_log),
+                      "OpenWheel session=%llu items=%zu pre_shown=%d",
+                      static_cast<unsigned long long>(wheel_session_id),
+                      active_items.size(),
+                      was_shown ? 1 : 0);
+        AppendDiskLog(open_log);
     }
 
     void CloseWheel(bool commit, bool triggered_by_release_or_2nd_tap) {
         if (!wheel_active) return;
 
+        const bool was_preview = wheel_preview_mode;
+        const uint64_t closed_session = wheel_session_id;
+        const uint64_t held_ms = (wheel_opened_tick > 0) ? (GetTickCount64() - wheel_opened_tick) : 0;
         const hd2::WheelMathResult math = tracker.Evaluate();
-        const bool valid_sel = commit && !wheel_preview_mode &&
+        const bool valid_sel = commit && !was_preview &&
                                math.sector >= 0 && math.sector < static_cast<int>(active_items.size());
         hd2::WheelItem chosen{};
         if (valid_sel) chosen = active_items[math.sector];
@@ -974,7 +989,26 @@ public:
         dirty_render = false;
         force_render = false;
         input.SetWheelConfirmGate(false, hd2::TriggerMode::ReleaseOpenKey, 0, 0);
-        overlay.Hide();
+
+        // Keep WS_VISIBLE transparent standby while helldivers2.exe stays foreground so
+        // releasing/re-pressing Ctrl never triggers SW_HIDE<->SW_SHOW DWM/MPO plane switches.
+        const bool keep_standby = !was_preview && hd2::InputEngine::IsForegroundHelldivers2();
+        if (keep_standby) {
+            overlay.ClearToTransparent();
+        } else {
+            overlay.Hide();
+        }
+
+        if (!was_preview) {
+            char close_log[160];
+            std::snprintf(close_log, sizeof(close_log),
+                          "CloseWheel session=%llu commit=%d held=%llums keep_standby=%d",
+                          static_cast<unsigned long long>(closed_session),
+                          valid_sel ? 1 : 0,
+                          static_cast<unsigned long long>(held_ms),
+                          keep_standby ? 1 : 0);
+            AppendDiskLog(close_log);
+        }
 
         if (valid_sel && !chosen.code.empty()) {
             hd2::MacroJob job{};
@@ -1086,7 +1120,10 @@ public:
                 case hd2::TriggerMode::CustomKey:      st.hint_text = TrW(L"滑动选区 · 按确认键呼叫", L"Move to select · Press confirm key"); break;
             }
         }
-        overlay.Render(st);
+        if (!overlay.Render(st)) {
+            AppendDiskLog("WheelOverlay::Render UpdateLayeredWindow failed gle=" +
+                          std::to_string(overlay.LastUpdateError()));
+        }
         last_rendered_sector = st.math.sector;
         last_rendered_item_count = st.items.size();
         last_rendered_vx = st.math.vec_x;
@@ -1398,10 +1435,43 @@ public:
             return;
         }
 
-        const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2();
+        HWND game_fg_hwnd = nullptr;
+        const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&game_fg_hwnd);
         if (game_fg != last_game_fg) {
             last_game_fg = game_fg;
+            if (game_fg) {
+                game_fg_since_tick = now;
+                game_bg_since_tick = 0;
+            } else {
+                game_bg_since_tick = now;
+                game_fg_since_tick = 0;
+            }
             if (settings_wnd.IsVisible()) PushStateToUi();
+        }
+
+        // Keep the layered overlay persistently WS_VISIBLE (transparent standby) while HD2 is
+        // foreground so in-combat Ctrl presses perform pure pixel updates (0 ShowWindow/SetWindowPos).
+        if (!wheel_active) {
+            constexpr uint64_t kStandbyArmDelayMs = 800;
+            constexpr uint64_t kStandbyDisarmDelayMs = 1000;
+            if (game_fg && game_fg_hwnd) {
+                if (!overlay.IsWindowShown() && game_fg_since_tick > 0 &&
+                    (now - game_fg_since_tick) >= kStandbyArmDelayMs) {
+                    overlay.ArmStandby(game_fg_hwnd, cfg.wheel_scale);
+                    char arm_log[160];
+                    std::snprintf(arm_log, sizeof(arm_log),
+                                  "Overlay standby armed (persistent WS_VISIBLE %dx%d @ %d,%d)",
+                                  overlay.WindowWidth(), overlay.WindowHeight(),
+                                  overlay.WindowX(), overlay.WindowY());
+                    AppendDiskLog(arm_log);
+                }
+            } else if (overlay.IsWindowShown()) {
+                if (game_bg_since_tick == 0) game_bg_since_tick = now;
+                if ((now - game_bg_since_tick) >= kStandbyDisarmDelayMs) {
+                    overlay.Hide();
+                    AppendDiskLog("Overlay standby disarmed (game left foreground)");
+                }
+            }
         }
 
         if (wheel_active) {
@@ -1558,18 +1628,28 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.input.ApplyConfig(app.cfg);
 
     if (smoke_mode) {
-        // Non-interactive smoke test: verify config, DB, overlay render, hook lifecycle, and clean COM shutdown.
+        // Non-interactive smoke test: verify config, DB, overlay standby/render/clear lifecycle, and clean COM shutdown.
         app.active_items = app.BuildLoadout4Plus6Items();
         app.tracker.Configure(static_cast<int>(app.active_items.size()), app.cfg.wheel_deadzone_px, app.cfg.wheel_max_radius_px);
         app.tracker.AddDelta(50.0f, -50.0f);
+        const bool arm_ok = app.overlay.ArmStandby(nullptr, app.cfg.wheel_scale);
+        Sleep(20);
         app.wheel_active = true;
         app.wheel_preview_mode = true;
         app.RenderWheel();
+        const bool render_ok = app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
         Sleep(80);
+        const bool clear_ok = app.overlay.ClearToTransparent() && !app.overlay.IsWheelPainted();
+        Sleep(20);
+        // Verify a second render cycle after ClearToTransparent (steady-state UpdateLayeredWindow path).
+        app.RenderWheel();
+        const bool rerender_ok = app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
+        Sleep(40);
         app.overlay.Hide();
         app.input.Shutdown();
         app.overlay.Shutdown();
         app.capturer.ReleaseDuplication();
+        if (!arm_ok || !render_ok || !clear_ok || !rerender_ok) return 4;
         return app.db.Entries().empty() ? 3 : 0;
     }
 
