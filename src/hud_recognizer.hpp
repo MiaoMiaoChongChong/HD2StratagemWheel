@@ -4,6 +4,7 @@
 #include "types.hpp"
 
 #include <array>
+#include <cstdint>
 #include <vector>
 
 namespace hd2 {
@@ -40,10 +41,13 @@ public:
 
     // Recognizes all currently callable stratagem rows (with visible directional arrows) from a top-left HUD ROI.
     // full_screen_w / full_screen_h are the game window/monitor physical dimensions (used for resolution scaling).
+    // When force_disruptor_mode is true, treats the scan as Cognitive Disruptor scrambled unless >=2 crisp rows
+    // cleanly exact-match the DB with matching border colors (enabling automatic recovery when leaving range).
     HudRecognitionResult Recognize(const BgraImage& roi,
                                    int full_screen_w,
                                    int full_screen_h,
-                                   const StratagemDatabase& db) const;
+                                   const StratagemDatabase& db,
+                                   bool force_disruptor_mode = false) const;
 
     // Resizes a cropped BGRA region cleanly to dst_w x dst_h (bilinear) for smooth wheel rendering.
     static BgraImage CropAndResizeIcon(const BgraImage& src, int x, int y, int w, int h, int dst_size = 96);
@@ -70,6 +74,7 @@ private:
 
     struct GridHint {
         bool valid = false;
+        uint64_t tick_ms = 0;
         int eff_w = 0;
         int eff_h = 0;
         float med_side = 0.0f;

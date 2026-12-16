@@ -1,0 +1,777 @@
+#include "capture.hpp"
+#include "config.hpp"
+#include "gamepad_engine.hpp"
+#include "hd2_settings.hpp"
+#include "hud_recognizer.hpp"
+#include "loadout_auto_equip.hpp"
+#include "loadout_recognizer.hpp"
+#include "stratagem_db.hpp"
+#include "types.hpp"
+#include "wiki_icon_fetcher.hpp"
+
+#include <nlohmann/json.hpp>
+#include <objbase.h>
+#include <windows.h>
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+int g_failed = 0;
+int g_passed = 0;
+
+#define CHECK(cond, msg)                                                      \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            std::cerr << "[FAIL] " << (msg) << " (line " << __LINE__ << ")\n"; \
+            ++g_failed;                                                       \
+        } else {                                                              \
+            ++g_passed;                                                       \
+        }                                                                     \
+    } while (0)
+
+std::filesystem::path FindRepoRoot() {
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    auto dir = std::filesystem::path(buf).parent_path();
+    for (int i = 0; i < 4; ++i) {
+        if (std::filesystem::exists(dir / L"data" / L"stratagems.json") &&
+            std::filesystem::exists(dir / L"probe" / L"regression_samples")) {
+            return dir;
+        }
+        dir = dir.parent_path();
+    }
+    return std::filesystem::current_path();
+}
+
+void TestUtf8AndConfig() {
+    std::cout << "--- TestUtf8AndConfig ---\n";
+    hd2::AppConfig cfg = hd2::DefaultConfig();
+    const std::string long_zh = "自动化测试机器人反器材狙击手超长配置预设名称测试ABCD";
+    const std::string id = hd2::CreateProfileFromActive(cfg, long_zh);
+    CHECK(!id.empty(), "CreateProfileFromActive returns non-empty id");
+
+    bool dump_ok = false;
+    try {
+        const std::string dumped = hd2::ConfigToJson(cfg).dump(2);
+        dump_ok = !dumped.empty();
+    } catch (...) {
+        dump_ok = false;
+    }
+    CHECK(dump_ok, "Long Chinese profile name serializes as valid UTF-8 JSON without throwing");
+
+    // Rename test with mixed 1-byte + 3-byte boundary at byte 48
+    const std::string boundary_zh = "a" + std::string("一二三四五六七八九十甲乙丙丁戊己庚辛");
+    CHECK(hd2::RenameProfile(cfg, id, boundary_zh), "RenameProfile succeeds");
+    bool rename_dump_ok = false;
+    try {
+        const std::string dumped = hd2::ConfigToJson(cfg).dump(2);
+        rename_dump_ok = !dumped.empty();
+    } catch (...) {
+        rename_dump_ok = false;
+    }
+    CHECK(rename_dump_ok, "Renamed boundary Chinese profile serializes without throwing");
+
+    // Corrupt config backup test
+    const auto tmp_dir = std::filesystem::temp_directory_path() / L"hd2_test_cfg";
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    const auto corrupt_path = tmp_dir / L"config.json";
+    const auto bak_path = std::filesystem::path(corrupt_path.wstring() + L".corrupt.bak");
+    std::filesystem::remove(corrupt_path, ec);
+    std::filesystem::remove(bak_path, ec);
+
+    {
+        hd2::AppConfig missing_cfg = hd2::DefaultConfig();
+        std::string err;
+        bool missing = false;
+        CHECK(!hd2::LoadConfigFile(corrupt_path, missing_cfg, err, &missing), "Missing config returns false");
+        CHECK(missing, "Missing config sets out_file_missing = true");
+    }
+
+    {
+        std::ofstream ofs(corrupt_path, std::ios::binary | std::ios::trunc);
+        ofs << "{ corrupt json !!!";
+    }
+    {
+        hd2::AppConfig bad_cfg = hd2::DefaultConfig();
+        std::string err;
+        bool missing = true;
+        CHECK(!hd2::LoadConfigFile(corrupt_path, bad_cfg, err, &missing), "Corrupt config returns false");
+        CHECK(!missing, "Corrupt config sets out_file_missing = false");
+        CHECK(std::filesystem::exists(bak_path, ec), "Corrupt config backed up to .corrupt.bak");
+    }
+
+    // Partial JSON preserves existing fields
+    {
+        hd2::AppConfig partial_cfg = hd2::DefaultConfig();
+        partial_cfg.wheel_source_mode = hd2::WheelSourceMode::Loadout4Plus6;
+        partial_cfg.open_key_behavior = hd2::OpenKeyBehavior::Toggle;
+        nlohmann::json partial = {{"wheel_scale", 1.25}};
+        hd2::ConfigFromJson(partial, partial_cfg);
+        CHECK(partial_cfg.wheel_source_mode == hd2::WheelSourceMode::Loadout4Plus6,
+              "Partial JSON preserves wheel_source_mode");
+        CHECK(partial_cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle,
+              "Partial JSON preserves open_key_behavior");
+        CHECK(std::fabs(partial_cfg.wheel_scale - 1.25f) < 0.01f, "Partial JSON updates wheel_scale");
+    }
+
+    // Round-trip save & load with RectI resolution
+    {
+        hd2::AppConfig save_cfg = hd2::DefaultConfig();
+        save_cfg.loadout_anchor_rect = {100, 200, 64, 64, 3840, 2160};
+        std::string err;
+        CHECK(hd2::SaveConfigFile(corrupt_path, save_cfg, err), "SaveConfigFile atomic write succeeds");
+        hd2::AppConfig loaded_cfg = hd2::DefaultConfig();
+        CHECK(hd2::LoadConfigFile(corrupt_path, loaded_cfg, err), "LoadConfigFile succeeds");
+        CHECK(loaded_cfg.loadout_anchor_rect.ref_w == 3840 && loaded_cfg.loadout_anchor_rect.ref_h == 2160,
+              "RectI ref_w/ref_h round-trips cleanly");
+        CHECK(loaded_cfg.loadout_anchor_rect.MatchesResolution(3840, 2160), "MatchesResolution true on 4K");
+        CHECK(!loaded_cfg.loadout_anchor_rect.MatchesResolution(2560, 1440), "MatchesResolution false on 1440p");
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void TestDatabase(const std::filesystem::path& repo_root, hd2::StratagemDatabase& db) {
+    std::cout << "--- TestDatabase ---\n";
+    std::string err;
+    CHECK(db.LoadFromFile(repo_root / L"data" / L"stratagems.json", err), "Load data/stratagems.json");
+    CHECK(db.Entries().size() >= 118, "Stratagem DB has >= 118 entries");
+
+    std::unordered_set<std::string> seen_ids;
+    int dup_ids = 0;
+    int missing_zh = 0;
+    for (const auto& e : db.Entries()) {
+        if (!seen_ids.insert(e.id).second) ++dup_ids;
+        if (e.name_zh.empty()) ++missing_zh;
+    }
+    CHECK(dup_ids == 0, "Zero duplicate IDs in stratagems.json");
+    CHECK(missing_zh == 0, "Zero missing Chinese names in stratagems.json");
+
+    auto check_yellow = [&](const char* id) {
+        const auto* e = db.FindById(id);
+        CHECK(e != nullptr, std::string("Found entry ") + id);
+        if (e) CHECK(e->color == hd2::StratagemColor::Yellow, std::string(id) + " is Yellow");
+    };
+    check_yellow("sos_beacon");
+    check_yellow("tectonic_drill");
+    check_yellow("activate_e_711_extraction_drill");
+    check_yellow("dark_fluid_vessel");
+    check_yellow("tactical_video_camera");
+
+    // Verify LRUUU matches upload_data first
+    {
+        const auto code = hd2::StringToCode("LRUUU");
+        std::vector<hd2::HudSlotObservation> slots(code.size());
+        for (size_t i = 0; i < code.size(); ++i) {
+            slots[i].valid = true;
+            slots[i].strong = true;
+            slots[i].crisp = true;
+            slots[i].best_dir = code[i];
+            slots[i].dir_scores.fill(0.0f);
+            slots[i].dir_scores[static_cast<int>(code[i])] = 0.95f;
+        }
+        const auto m = db.MatchHudSlots(slots, hd2::StratagemColor::Yellow, true);
+        CHECK(m.matched && m.entry && m.entry->id == "upload_data",
+              "LRUUU matches upload_data (上传数据) before link_hellpods_to_destroyer");
+    }
+
+    // Regression test for margin=1.0f single-candidate bypass bug:
+    // Use an 8-arrow code (unique length with few entries) with poor scores (0.40 avg).
+    {
+        const auto code = hd2::StringToCode("DULDURDU");  // Hellbomb
+        std::vector<hd2::HudSlotObservation> slots(code.size());
+        for (size_t i = 0; i < code.size(); ++i) {
+            slots[i].valid = true;
+            slots[i].strong = (i < 2);  // 2 weak-ish strong flags, low overall average
+            slots[i].crisp = false;
+            slots[i].best_dir = (i == 0) ? hd2::Direction::Up : code[i];  // 1 diff so fuzzy path runs
+            slots[i].dir_scores.fill(0.10f);
+            slots[i].dir_scores[static_cast<int>(code[i])] = 0.42f;
+        }
+        const auto m = db.MatchHudSlots(slots, hd2::StratagemColor::Yellow, true);
+        CHECK(!m.matched, "Low-score single-candidate fuzzy match (0.42 avg) is rejected");
+    }
+
+    // MergeWikiCargoJson abort invariant (<20 rows must not mutate entries_)
+    {
+        hd2::StratagemDatabase copy = db;
+        const size_t before = copy.Entries().size();
+        const auto r = copy.MergeWikiCargoJson(R"({"cargoquery":[{"title":{"name":"Tiny","codes":"Stratagem_Arrow_Up.svg Stratagem_Arrow_Down.svg"}}]})");
+        CHECK(!r.ok, "MergeWikiCargoJson fails on <20 rows");
+        CHECK(copy.Entries().size() == before, "MergeWikiCargoJson abort does not mutate entries_");
+    }
+
+    // PreserveCustomEntriesFrom test
+    {
+        hd2::StratagemDatabase synced = db;
+        hd2::StratagemDatabase live = db;
+        hd2::StratagemEntry custom{};
+        custom.name_zh = "测试自定义战备";
+        custom.name_en = "Test Custom Stratagem";
+        custom.code = hd2::StringToCode("UDLRUD");
+        custom.color = hd2::StratagemColor::Red;
+        custom.source = "custom";
+        live.UpsertCustom(custom);
+        CHECK(live.FindById("test_custom_stratagem") != nullptr, "Custom entry added to live DB");
+        synced.PreserveCustomEntriesFrom(live);
+        CHECK(synced.FindById("test_custom_stratagem") != nullptr,
+              "PreserveCustomEntriesFrom retains mid-sync custom stratagem");
+    }
+}
+
+void TestHd2SettingsParser() {
+    std::cout << "--- TestHd2SettingsParser ---\n";
+    const std::string sample_excl =
+        "borderless_fullscreen = false\n"
+        "fullscreen = true\n"
+        "hdr_enabled = true\n"
+        "screen_resolution = [\n"
+        "    3840\n"
+        "    2160\n"
+        "]\n"
+        "ui_brightness = 400\n"
+        "hud_scale = 0.85\n";
+    const auto s1 = hd2::ParseHd2UserSettingsContent(sample_excl);
+    CHECK(s1.found && s1.screen_w == 3840 && s1.screen_h == 2160, "Parsed 3840x2160 resolution");
+    CHECK(s1.IsExclusiveFullscreen(), "Detected Exclusive Fullscreen");
+    CHECK(s1.hdr_enabled && std::fabs(s1.hud_scale - 0.85f) < 0.01f, "Parsed HDR & hud_scale");
+
+    const std::string sample_bl =
+        "borderless_fullscreen = true\n"
+        "fullscreen = true\n"
+        "screen_resolution = [2560 1440]\n";
+    const auto s2 = hd2::ParseHd2UserSettingsContent(sample_bl);
+    CHECK(s2.found && !s2.IsExclusiveFullscreen() && s2.screen_w == 2560, "Borderless fullscreen OK");
+}
+
+void TestHudRegressionSamples(const std::filesystem::path& repo_root, const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestHudRegressionSamples ---\n";
+    const auto dir = repo_root / L"probe" / L"regression_samples";
+    if (!std::filesystem::exists(dir)) {
+        std::cout << "[SKIP] regression_samples not found\n";
+        return;
+    }
+
+    hd2::FastScreenCapturer loader;
+    std::vector<std::filesystem::path> jsons;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        if (e.is_regular_file() && e.path().extension() == L".json") {
+            jsons.push_back(e.path());
+        }
+    }
+    std::sort(jsons.begin(), jsons.end());
+    CHECK(!jsons.empty(), "Found regression sample JSONs");
+
+    int total_samples = 0;
+    int hdr_sky_samples = 0;
+    int hdr_sky_perfect_6of6 = 0;
+    int total_unknown_noise = 0;
+    double sum_ms = 0.0;
+
+    const std::vector<std::string> kExpectedHdrSky6 = {
+        "sos_beacon",
+        "resupply",
+        "m_105_stalwart",
+        "b_1_supply_pack",
+        "md_8_gas_mines",
+        "exo_49_emancipator_exosuit",
+    };
+
+    for (const auto& jp : jsons) {
+        std::ifstream ifs(jp, std::ios::binary);
+        if (!ifs) continue;
+        nlohmann::json meta = nlohmann::json::parse(ifs);
+        const std::string png_name = meta.value("png_file", "");
+        const int full_w = meta.value("full_width", 3840);
+        const int full_h = meta.value("full_height", 2160);
+        const auto& old_items = meta["items"];
+
+        hd2::BgraImage img;
+        std::string err;
+        const auto png_path = dir / hd2::Utf8ToWide(png_name);
+        if (!loader.LoadPng(png_path, img, err)) {
+            CHECK(false, "Failed to load regression PNG: " + png_name + " (" + err + ")");
+            continue;
+        }
+
+        // Fresh recognizer per sample so tests are order-independent
+        hd2::HudStratagemRecognizer rec;
+        const auto res = rec.Recognize(img, full_w, full_h, db);
+        ++total_samples;
+        sum_ms += res.elapsed_ms;
+
+        std::vector<std::string> got_ids;
+        for (const auto& gi : res.items) {
+            got_ids.push_back(gi.stratagem_id);
+            if (gi.unknown_new) ++total_unknown_noise;
+        }
+
+        if (png_name.find("hud_20261214_173459_719") != std::string::npos ||
+            png_name.find("hud_20261214_173500_078") != std::string::npos) {
+            // Closed-HUD pure-white HDR sky frames: must return 0 items (zero false positives).
+            CHECK(got_ids.empty(), png_name + " closed HUD returns 0 items");
+        } else if (png_name.find("hud_20261214_1734") != std::string::npos) {
+            ++hdr_sky_samples;
+            if (got_ids == kExpectedHdrSky6) {
+                ++hdr_sky_perfect_6of6;
+            } else {
+                std::cout << "  [HDR-SKY] " << png_name << ": got " << got_ids.size() << " [";
+                for (size_t i = 0; i < got_ids.size(); ++i) {
+                    if (i) std::cout << ", ";
+                    std::cout << got_ids[i];
+                }
+                std::cout << "] (" << res.elapsed_ms << "ms)\n";
+            }
+        } else {
+            // Normal daylight/combat captures (20261213_*): every old DB-verified item must still be recalled.
+            for (const auto& oi : old_items) {
+                if (!oi.value("db_verified", false)) continue;
+                const std::string exp_id = oi.value("id", "");
+                const bool found = std::find(got_ids.begin(), got_ids.end(), exp_id) != got_ids.end();
+                CHECK(found, png_name + " recalls DB-verified " + exp_id);
+            }
+            CHECK(!res.disruptor_detected, png_name + " does not falsely trigger Disruptor");
+        }
+    }
+
+    const double avg_ms = total_samples > 0 ? (sum_ms / total_samples) : 0.0;
+    std::cout << "  Samples: " << total_samples
+              << " | Pure-white HDR sky 6/6 exact: " << hdr_sky_perfect_6of6 << "/" << hdr_sky_samples
+              << " | Unknown/noise items: " << total_unknown_noise
+              << " | Avg recognize: " << avg_ms << " ms\n";
+
+    CHECK(hdr_sky_samples == 16 && hdr_sky_perfect_6of6 == 16,
+          "Pure-white HDR sky series achieves 16/16 (100%) exact 6-stratagem recall");
+    CHECK(total_unknown_noise == 0,
+          "Zero truncated/unknown noise artifacts across all 20 regression samples");
+}
+
+void TestSvgRasterizer() {
+    std::cout << "--- TestSvgRasterizer ---\n";
+    hd2::BgraImage out;
+    const std::string non_square_svg =
+        "<svg viewBox=\"0 0 120 60\" xmlns=\"http://www.w3.org/2000/svg\">"
+        "<rect x=\"0\" y=\"0\" width=\"120\" height=\"60\" fill=\"#facc15\"/></svg>";
+    CHECK(hd2::WikiIconFetcher::RasterizeSvgToBgra(non_square_svg, 96, out) &&
+          out.width == 96 && out.height == 96,
+          "Non-square SVG rasterizes cleanly to 96x96");
+    // Top row (y=2) should be charcoal letterbox, middle row (y=48) should be yellow!
+    const uint8_t top_r = out.bgra[(2 * 96 + 48) * 4 + 2];
+    const uint8_t mid_r = out.bgra[(48 * 96 + 48) * 4 + 2];
+    CHECK(top_r < 30 && mid_r > 200, "Non-square SVG preserves aspect ratio via centered letterboxing");
+}
+
+void TestGamepadAndWheelMath() {
+    std::cout << "--- TestGamepadAndWheelMath ---\n";
+    float nx = 1.0f, ny = 1.0f;
+    // Inside deadzone -> (0, 0)
+    hd2::GamepadEngine::NormalizeStick(5000, -4000, 0.28f, nx, ny);
+    CHECK(nx == 0.0f && ny == 0.0f, "Stick inside deadzone normalizes to (0, 0)");
+
+    // Full UP (+32767 in XInput Y) -> screen UP (ny = -1.0)
+    hd2::GamepadEngine::NormalizeStick(0, 32767, 0.28f, nx, ny);
+    CHECK(std::fabs(nx) < 0.01f && ny < -0.98f, "Stick full UP maps to screen -Y");
+
+    // Full RIGHT (+32767 in X) -> screen +X
+    hd2::GamepadEngine::NormalizeStick(32767, 0, 0.28f, nx, ny);
+    CHECK(nx > 0.98f && std::fabs(ny) < 0.01f, "Stick full RIGHT maps to screen +X");
+
+    // Diagonal clamped magnitude <= 1.0
+    hd2::GamepadEngine::NormalizeStick(32767, 32767, 0.28f, nx, ny);
+    CHECK(std::hypot(nx, ny) <= 1.001f && nx > 0.65f && ny < -0.65f, "Diagonal stick normalized & clamped");
+
+    // Button & trigger checks
+    CHECK(hd2::GamepadEngine::IsButtonPressed(0x0100, 0, 0, hd2::GamepadButton::LB), "LB bitmask detected");
+    CHECK(!hd2::GamepadEngine::IsButtonPressed(0x0100, 0, 0, hd2::GamepadButton::RB), "RB bitmask false when LB");
+    CHECK(hd2::GamepadEngine::IsButtonPressed(0, 150, 0, hd2::GamepadButton::LT), "LT analog threshold detected");
+    CHECK(!hd2::GamepadEngine::IsButtonPressed(0, 50, 0, hd2::GamepadButton::LT), "LT below threshold false");
+    CHECK(hd2::GamepadEngine::IsButtonPressed(0, 0, 200, hd2::GamepadButton::RT), "RT analog threshold detected");
+
+    // RadialWheelTracker::SetVector maps 4-sector cardinal directions cleanly
+    hd2::RadialWheelTracker tracker;
+    tracker.Configure(4, 30.0f, 128.0f);
+    CHECK(tracker.SetVector(0.0f, -100.0f).sector == 0, "SetVector UP -> sector 0");
+    CHECK(tracker.SetVector(100.0f, 0.0f).sector == 1, "SetVector RIGHT -> sector 1");
+    CHECK(tracker.SetVector(0.0f, 100.0f).sector == 2, "SetVector DOWN -> sector 2");
+    CHECK(tracker.SetVector(-100.0f, 0.0f).sector == 3, "SetVector LEFT -> sector 3");
+    CHECK(tracker.SetVector(0.0f, 0.0f).sector == -1, "SetVector center -> deadzone -1");
+
+    // GamepadConfig JSON round-trip & clamping
+    hd2::AppConfig cfg = hd2::DefaultConfig();
+    cfg.gamepad.enabled = true;
+    cfg.gamepad.open_button = hd2::GamepadButton::RB;
+    cfg.gamepad.open_behavior = hd2::OpenKeyBehavior::Toggle;
+    cfg.gamepad.select_stick = hd2::GamepadStick::LeftStick;
+    cfg.gamepad.confirm_button = hd2::GamepadButton::A;
+    cfg.gamepad.repeat_last_button = hd2::GamepadButton::Y;
+    cfg.gamepad.stick_deadzone = 0.35f;
+    cfg.gamepad.aim_crosshair_on_lt = false;
+    const auto j = hd2::ConfigToJson(cfg);
+    hd2::AppConfig restored = hd2::DefaultConfig();
+    hd2::ConfigFromJson(j, restored);
+    CHECK(restored.gamepad == cfg.gamepad, "GamepadConfig JSON round-trips identically");
+}
+
+void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestLoadoutAutoEquipLocator ---\n";
+
+    // Build 4 visually distinct synthetic 96x96 icons (2 red, 1 blue, 1 green) via software SVG rasterizer.
+    const std::pair<std::string, std::string> samples[4] = {
+        {"eagle_500kg_bomb",
+         "<svg viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\">"
+         "<rect x=\"2\" y=\"2\" width=\"60\" height=\"60\" fill=\"#2a0f0d\" stroke=\"#f25747\" stroke-width=\"4\"/>"
+         "<polygon points=\"32,10 52,50 12,50\" fill=\"#ffffff\"/></svg>"},
+        {"eagle_airstrike",
+         "<svg viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\">"
+         "<rect x=\"2\" y=\"2\" width=\"60\" height=\"60\" fill=\"#2a0f0d\" stroke=\"#f25747\" stroke-width=\"4\"/>"
+         "<rect x=\"12\" y=\"14\" width=\"40\" height=\"10\" fill=\"#ffffff\"/>"
+         "<rect x=\"12\" y=\"38\" width=\"40\" height=\"10\" fill=\"#facc15\"/></svg>"},
+        {"ac_8_autocannon",
+         "<svg viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\">"
+         "<rect x=\"2\" y=\"2\" width=\"60\" height=\"60\" fill=\"#0d1e2b\" stroke=\"#4db8f5\" stroke-width=\"4\"/>"
+         "<circle cx=\"32\" cy=\"32\" r=\"18\" fill=\"#ffffff\"/></svg>"},
+        {"a_g_16_gatling_sentry",
+         "<svg viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\">"
+         "<rect x=\"2\" y=\"2\" width=\"60\" height=\"60\" fill=\"#0e2416\" stroke=\"#52d975\" stroke-width=\"4\"/>"
+         "<rect x=\"26\" y=\"10\" width=\"12\" height=\"44\" fill=\"#ffffff\"/>"
+         "<rect x=\"10\" y=\"26\" width=\"44\" height=\"12\" fill=\"#ffffff\"/></svg>"},
+    };
+
+    hd2::LoadoutRecognizer rec;
+    std::array<hd2::BgraImage, 4> icons;
+    for (int i = 0; i < 4; ++i) {
+        CHECK(hd2::WikiIconFetcher::RasterizeSvgToBgra(samples[i].second, 96, icons[i]),
+              "Rasterize synthetic icon " + samples[i].first);
+        rec.RegisterWikiIcon(samples[i].first, icons[i]);
+    }
+
+    // Compose a 1920x1080 synthetic Hellpod screen:
+    // - Picker grid at (180 + col*82, 220 + row*82), icon size 64x64
+    // - Bottom 4-slot bar at y=860 containing a duplicate copy of eagle_500kg_bomb (must be excluded!)
+    hd2::BgraImage frame;
+    frame.width = 1920;
+    frame.height = 1080;
+    frame.bgra.assign(static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) * 4u, 22);
+    for (size_t i = 3; i < frame.bgra.size(); i += 4) frame.bgra[i] = 255;
+
+    auto blit_scaled = [&](const hd2::BgraImage& src, int dst_x, int dst_y, int dst_sz) {
+        hd2::BgraImage scaled = hd2::HudStratagemRecognizer::CropAndResizeIcon(src, 0, 0, src.width, src.height, dst_sz);
+        for (int y = 0; y < dst_sz; ++y) {
+            const uint8_t* srow = scaled.bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_sz) * 4u;
+            uint8_t* drow = frame.bgra.data() + (static_cast<size_t>(dst_y + y) * static_cast<size_t>(frame.width) + static_cast<size_t>(dst_x)) * 4u;
+            std::memcpy(drow, srow, static_cast<size_t>(dst_sz) * 4u);
+        }
+    };
+
+    const int gx[4] = {180, 262, 180, 262};
+    const int gy[4] = {220, 220, 302, 302};
+    for (int i = 0; i < 4; ++i) {
+        blit_scaled(icons[i], gx[i], gy[i], 64);
+    }
+    // Place duplicate eagle_500kg_bomb inside the bottom loadout bar
+    blit_scaled(icons[0], 200, 860, 72);
+
+    const hd2::RectI search_roi{0, 60, 1500, 920};
+    const hd2::RectI bar_exclude{160, 830, 500, 140};
+
+    int hint_sz = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto loc = hd2::LoadoutAutoEquipper::LocateIconInFrame(
+            frame, samples[i].first, rec, db, search_roi, bar_exclude, hint_sz, 0.60f);
+        CHECK(loc.found && loc.confirmed_top1, "LocateIconInFrame finds & #1-confirms " + samples[i].first);
+        if (loc.found) {
+            const int cx = loc.x + loc.size / 2;
+            const int cy = loc.y + loc.size / 2;
+            const int exp_cx = gx[i] + 32;
+            const int exp_cy = gy[i] + 32;
+            CHECK(std::abs(cx - exp_cx) <= 3 && std::abs(cy - exp_cy) <= 3,
+                  "Located center within 3px of picker icon (and excluded bottom bar!) for " + samples[i].first);
+            if (hint_sz == 0) hint_sz = loc.size;
+        }
+    }
+
+    // Single-pass multi-target locator (LocateAnyTargetInFrame) across all 4 targets
+    {
+        std::vector<std::string> remaining = {
+            samples[0].first, samples[1].first, samples[2].first, samples[3].first};
+        int found_multi = 0;
+        int multi_hint = 0;
+        while (!remaining.empty()) {
+            hd2::IconMatchLocation mloc{};
+            const int hit_idx = hd2::LoadoutAutoEquipper::LocateAnyTargetInFrame(
+                frame, remaining, rec, db, search_roi, bar_exclude, multi_hint, mloc, 0.58f);
+            if (hit_idx < 0 || hit_idx >= static_cast<int>(remaining.size())) break;
+            CHECK(mloc.found && mloc.confirmed_top1,
+                  "LocateAnyTargetInFrame #1-confirms " + remaining[static_cast<size_t>(hit_idx)]);
+            if (multi_hint == 0 && mloc.size > 0) multi_hint = mloc.size;
+            remaining.erase(remaining.begin() + hit_idx);
+            ++found_multi;
+        }
+        CHECK(found_multi == 4, "LocateAnyTargetInFrame locates all 4 targets in single-pass grid");
+    }
+
+    // Frame-diff scroll verifier (ComputeRoiMad): identical == 0, shifted grid >= 1.8, untouched region == 0
+    {
+        const hd2::RectI picker_roi{140, 180, 420, 320};
+        const hd2::RectI empty_roi{900, 180, 400, 300};
+        CHECK(hd2::LoadoutAutoEquipper::ComputeRoiMad(frame, frame, picker_roi) < 0.001f,
+              "ComputeRoiMad returns ~0 for identical frames");
+
+        hd2::BgraImage scrolled = frame;
+        // Simulate scrolling the 2x2 icon grid upward by 48 pixels inside picker_roi
+        for (int y = picker_roi.y; y < picker_roi.y + picker_roi.h; ++y) {
+            uint8_t* dst = scrolled.bgra.data() +
+                           (static_cast<size_t>(y) * static_cast<size_t>(scrolled.width) +
+                            static_cast<size_t>(picker_roi.x)) * 4u;
+            const int src_y = y + 48;
+            if (src_y < frame.height) {
+                const uint8_t* src = frame.bgra.data() +
+                                     (static_cast<size_t>(src_y) * static_cast<size_t>(frame.width) +
+                                      static_cast<size_t>(picker_roi.x)) * 4u;
+                std::memcpy(dst, src, static_cast<size_t>(picker_roi.w) * 4u);
+            }
+        }
+        const float mad_scrolled = hd2::LoadoutAutoEquipper::ComputeRoiMad(frame, scrolled, picker_roi);
+        const float mad_untouched = hd2::LoadoutAutoEquipper::ComputeRoiMad(frame, scrolled, empty_roi);
+        CHECK(mad_scrolled >= 1.8f, "ComputeRoiMad detects scrolled picker grid (>= 1.8)");
+        CHECK(mad_untouched < 0.001f, "ComputeRoiMad stays ~0 outside scrolled picker ROI");
+    }
+
+    // Color chroma gate: red/blue/green synthetic icons pass their own color and reject mismatched colors
+    CHECK(hd2::LoadoutAutoEquipper::PassesStratagemColorGate(frame, gx[0], gy[0], 64, hd2::StratagemColor::Red),
+          "PassesStratagemColorGate accepts red icon as Red");
+    CHECK(!hd2::LoadoutAutoEquipper::PassesStratagemColorGate(frame, gx[0], gy[0], 64, hd2::StratagemColor::Green),
+          "PassesStratagemColorGate rejects red icon as Green");
+    CHECK(hd2::LoadoutAutoEquipper::PassesStratagemColorGate(frame, gx[2], gy[2], 64, hd2::StratagemColor::Blue),
+          "PassesStratagemColorGate accepts blue icon as Blue");
+    CHECK(!hd2::LoadoutAutoEquipper::PassesStratagemColorGate(frame, gx[2], gy[2], 64, hd2::StratagemColor::Red),
+          "PassesStratagemColorGate rejects blue icon as Red");
+    CHECK(hd2::LoadoutAutoEquipper::PassesStratagemColorGate(frame, gx[3], gy[3], 64, hd2::StratagemColor::Green),
+          "PassesStratagemColorGate accepts green icon as Green");
+    CHECK(!hd2::LoadoutAutoEquipper::PassesStratagemColorGate(frame, 900, 180, 64, hd2::StratagemColor::Green),
+          "PassesStratagemColorGate rejects neutral dark background");
+
+    // DetectPickerLayout on synthetic 1920x1080 Player-2 open picker screen (col=1)
+    {
+        hd2::BgraImage p2_frame;
+        p2_frame.width = 1920;
+        p2_frame.height = 1080;
+        p2_frame.bgra.assign(static_cast<size_t>(p2_frame.width) * static_cast<size_t>(p2_frame.height) * 4u, 18);
+        for (size_t i = 3; i < p2_frame.bgra.size(); i += 4) p2_frame.bgra[i] = 255;
+
+        auto fill_rect = [&](int rx, int ry, int rw, int rh, uint8_t r, uint8_t g, uint8_t b) {
+            for (int y = ry; y < ry + rh && y < p2_frame.height; ++y) {
+                if (y < 0) continue;
+                uint8_t* row = p2_frame.bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(p2_frame.width) * 4u;
+                for (int x = rx; x < rx + rw && x < p2_frame.width; ++x) {
+                    if (x < 0) continue;
+                    row[x * 4 + 0] = b;
+                    row[x * 4 + 1] = g;
+                    row[x * 4 + 2] = r;
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        };
+
+        // Closed screen -> open == false
+        const auto closed_layout = hd2::LoadoutAutoEquipper::DetectPickerLayout(p2_frame);
+        CHECK(!closed_layout.open, "DetectPickerLayout returns open=false on blank/closed screen");
+
+        // Paint Player 2 column (x0 = 0.262 * 1920 = 503): [Z] & [C] white pills, yellow top slot, blue icon grid
+        const int c1_x0 = static_cast<int>(1920 * 0.262f);
+        fill_rect(c1_x0 + 60, static_cast<int>(1080 * 0.370f), 28, 28, 240, 240, 240);  // [Z]
+        fill_rect(c1_x0 + 360, static_cast<int>(1080 * 0.370f), 28, 28, 240, 240, 240); // [C]
+        fill_rect(c1_x0 + 14, static_cast<int>(1080 * 0.255f), 78, 4, 235, 210, 60);    // top yellow border
+        fill_rect(c1_x0 + 80, static_cast<int>(1080 * 0.50f), 220, 260, 70, 195, 245);  // blue icon glyphs
+
+        const auto open_layout = hd2::LoadoutAutoEquipper::DetectPickerLayout(p2_frame);
+        CHECK(open_layout.open && open_layout.player_col == 1,
+              "DetectPickerLayout detects open picker in Player 2 column");
+        CHECK(open_layout.dominant_category == 1,
+              "DetectPickerLayout identifies Blue/Supply dominant category");
+        CHECK(open_layout.hover_pt.x > c1_x0 && open_layout.hover_pt.x < c1_x0 + 430,
+              "DetectPickerLayout hover_pt lands cleanly inside Player 2 picker grid");
+
+        // Paint a distracting multiplayer teammate in Player 3 column (bright yellow cape + wide white tooltip text
+        // overlapping y=0.354..0.415) and verify DetectPickerLayout refuses to hijack onto P3!
+        const int c2_x0 = static_cast<int>(1920 * 0.502f);
+        fill_rect(c2_x0 + 10, static_cast<int>(1080 * 0.245f), 360, 100, 240, 215, 50);   // giant yellow teammate cape
+        fill_rect(c2_x0 + 40, static_cast<int>(1080 * 0.354f), 340, 62, 16, 16, 18);      // dark tooltip background
+        fill_rect(c2_x0 + 50, static_cast<int>(1080 * 0.356f), 260, 10, 240, 240, 240);   // tooltip subtitle above [Z]
+        fill_rect(c2_x0 + 50, static_cast<int>(1080 * 0.382f), 320, 8, 240, 240, 240);    // thin wide Chinese title line
+        fill_rect(c2_x0 + 60, static_cast<int>(1080 * 0.52f), 260, 240, 230, 80, 70);     // bright red teammate banner
+        const auto mp_layout = hd2::LoadoutAutoEquipper::DetectPickerLayout(p2_frame);
+        CHECK(mp_layout.open && mp_layout.player_col == 1,
+              "DetectPickerLayout ignores teammate column covered by wide tooltip popup");
+        const auto locked_p2 = hd2::LoadoutAutoEquipper::DetectPickerLayout(p2_frame, 1);
+        CHECK(locked_p2.open && locked_p2.player_col == 1,
+              "DetectPickerLayout respects locked_col=1 on valid open column");
+        const auto locked_p3 = hd2::LoadoutAutoEquipper::DetectPickerLayout(p2_frame, 2);
+        CHECK(!locked_p3.open,
+              "DetectPickerLayout rejects tooltip-covered teammate column when locked_col=2");
+    }
+
+    // Multi-slot replacement (ABCD -> EBGF): verify exact 4-slot inspection + ChooseClosedSlotToReplace sequence
+    {
+        hd2::BgraImage closed_frame;
+        closed_frame.width = 1920;
+        closed_frame.height = 1080;
+        closed_frame.bgra.assign(static_cast<size_t>(closed_frame.width) * static_cast<size_t>(closed_frame.height) * 4u, 20);
+        for (size_t i = 3; i < closed_frame.bgra.size(); i += 4) closed_frame.bgra[i] = 255;
+
+        // Place 4 stratagems [A=eagle_500kg, B=b_1_supply_pack, C=orbital_laser, D=mg_43_sentry] into P1 bottom slots
+        const int slot_sz = static_cast<int>(std::lround(1080.0f * 0.0625f));
+        const int slot_y = static_cast<int>(std::lround(1080.0f * 0.7795f));
+        const int order[4] = {0, 2, 1, 3};  // A, B, C, D
+        for (int s = 0; s < 4; ++s) {
+            const int sx = static_cast<int>(std::lround(1920.0f * (0.022f + 0.0102f + static_cast<float>(s) * 0.0440f)));
+            hd2::BgraImage scaled = hd2::HudStratagemRecognizer::CropAndResizeIcon(
+                icons[order[s]], 0, 0, icons[order[s]].width, icons[order[s]].height, slot_sz);
+            for (int y = 0; y < slot_sz; ++y) {
+                const uint8_t* srow = scaled.bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(slot_sz) * 4u;
+                uint8_t* drow = closed_frame.bgra.data() +
+                                (static_cast<size_t>(slot_y + y) * static_cast<size_t>(closed_frame.width) +
+                                 static_cast<size_t>(sx)) * 4u;
+                std::memcpy(drow, srow, static_cast<size_t>(slot_sz) * 4u);
+            }
+        }
+        // Draw bright yellow active border ring around Slot 2 (index 2 = C)
+        {
+            const int sx2 = static_cast<int>(std::lround(1920.0f * (0.022f + 0.0102f + 2.0f * 0.0440f)));
+            for (int y = slot_y - 4; y < slot_y + slot_sz + 4; ++y) {
+                uint8_t* row = closed_frame.bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(closed_frame.width) * 4u;
+                for (int x = sx2 - 4; x < sx2 + slot_sz + 4; ++x) {
+                    if (x >= sx2 && x < sx2 + slot_sz && y >= slot_y && y < slot_y + slot_sz) continue;
+                    row[x * 4 + 0] = 40;
+                    row[x * 4 + 1] = 220;
+                    row[x * 4 + 2] = 245;
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        }
+
+        auto snap = hd2::LoadoutAutoEquipper::InspectPlayerLoadoutSlots(closed_frame, 0, false, rec, db);
+        CHECK(snap.slot_ids[0] == samples[0].first && snap.slot_ids[1] == samples[2].first &&
+              snap.slot_ids[2] == samples[1].first && snap.slot_ids[3] == samples[3].first,
+              "InspectPlayerLoadoutSlots accurately identifies all 4 bottom slots [A, B, C, D]");
+        CHECK(snap.active_slot_idx == 2,
+              "InspectPlayerLoadoutSlots detects yellow active border ring on Slot 3 (index 2)");
+
+        // Target is [E, B, G, F] where B == samples[2].first (already in Slot 1!)
+        const std::unordered_set<std::string> desired_ebgf = {
+            "orbital_120mm_he_barrage", samples[2].first, "gl_21_grenade_launcher", "eagle_strafing_run"};
+        std::array<bool, 4> prot{false, false, false, false};
+
+        // Step 1: Must pick Slot 0 (A) to replace with E
+        const int pick1 = hd2::LoadoutAutoEquipper::ChooseClosedSlotToReplace(snap, desired_ebgf, prot);
+        CHECK(pick1 == 0, "ABCD->EBGF step 1 replaces Slot 0 (A), keeping Slot 1 (B)");
+
+        // Step 2: Simulate A -> E equipped in Slot 0 (both via slot_ids update & protected_slots)
+        snap.slot_ids[0] = "orbital_120mm_he_barrage";
+        prot[0] = true;
+        const int pick2 = hd2::LoadoutAutoEquipper::ChooseClosedSlotToReplace(snap, desired_ebgf, prot);
+        CHECK(pick2 == 2, "ABCD->EBGF step 2 skips Slot 0 (E) & Slot 1 (B) and replaces Slot 2 (C)");
+
+        // Step 3: Simulate C -> G equipped in Slot 2
+        snap.slot_ids[2] = "gl_21_grenade_launcher";
+        prot[2] = true;
+        const int pick3 = hd2::LoadoutAutoEquipper::ChooseClosedSlotToReplace(snap, desired_ebgf, prot);
+        CHECK(pick3 == 3, "ABCD->EBGF step 3 skips Slots 0..2 and replaces Slot 3 (D)");
+
+        // Step 4: Simulate D -> F equipped in Slot 3 -> must return -2 (all desired already equipped!)
+        snap.slot_ids[3] = "eagle_strafing_run";
+        prot[3] = true;
+        const int pick4 = hd2::LoadoutAutoEquipper::ChooseClosedSlotToReplace(snap, desired_ebgf, prot);
+        CHECK(pick4 == -2, "ABCD->EBGF step 4 returns -2 (all 4 desired stratagems equipped, no extra click)");
+
+        // Also verify partially-empty [A, B, _, _] prefers empty Slot 2 before replacing filled Slot 0!
+        hd2::LoadoutSlotsSnapshot partial = snap;
+        partial.slot_ids = {samples[0].first, samples[2].first, "", ""};
+        partial.is_empty = {false, false, true, true};
+        const std::array<bool, 4> no_prot{false, false, false, false};
+        const int pick_empty = hd2::LoadoutAutoEquipper::ChooseClosedSlotToReplace(partial, desired_ebgf, no_prot);
+        CHECK(pick_empty == 2, "Partially-empty [A,B,_,_] prefers empty Slot 2 first to minimize reopens");
+    }
+
+    // Config round-trip & LoadoutPreset CRUD (including UTF-8 safety and min-1-preset invariant)
+    hd2::AppConfig cfg = hd2::DefaultConfig();
+    hd2::EnsureLoadoutPresetsInitialized(cfg);
+    CHECK(!cfg.loadout_presets.empty() && hd2::GetActiveLoadoutPreset(cfg) != nullptr,
+          "EnsureLoadoutPresetsInitialized guarantees at least 1 active loadout preset");
+
+    cfg.loadout_equip_hotkey_vk = VK_F10;
+    cfg.loadout_equip_step_delay_ms = 240;
+    cfg.loadout_equip_debug_captures = true;
+
+    const std::array<std::string, 4> bug_slots = {
+        "eagle_500kg_bomb", "orbital_laser", "m_105_stalwart", "b_1_supply_pack"};
+    const std::string long_preset_zh = "虫族高难度单刷超级爆炸输出配装预设超长名称测试123456";
+    const std::string new_pid = hd2::CreateLoadoutPreset(cfg, long_preset_zh, bug_slots);
+    CHECK(!new_pid.empty() && cfg.active_loadout_preset_id == new_pid,
+          "CreateLoadoutPreset creates and switches to new preset");
+    CHECK(cfg.loadout_presets.size() == 2, "Now have 2 loadout presets");
+    CHECK(hd2::RenameLoadoutPreset(cfg, new_pid, "虫族速刷"), "RenameLoadoutPreset succeeds");
+
+    const std::array<std::string, 4> updated_slots = {
+        "eagle_500kg_bomb", "orbital_railcannon_strike", "m_105_stalwart", "sh_32_shield_generator_pack"};
+    CHECK(hd2::UpdateLoadoutPresetSlots(cfg, new_pid, updated_slots), "UpdateLoadoutPresetSlots succeeds");
+
+    const auto j = hd2::ConfigToJson(cfg);
+    bool dump_ok = false;
+    try {
+        dump_ok = !j.dump(2).empty();
+    } catch (...) {
+        dump_ok = false;
+    }
+    CHECK(dump_ok, "LoadoutPreset UTF-8 JSON dumps cleanly without throwing");
+
+    hd2::AppConfig restored = hd2::DefaultConfig();
+    hd2::ConfigFromJson(j, restored);
+    CHECK(restored.loadout_equip_hotkey_vk == VK_F10 &&
+              restored.loadout_equip_step_delay_ms == 240 &&
+              restored.loadout_equip_debug_captures,
+          "Auto-Equip config fields round-trip cleanly");
+    CHECK(restored.loadout_presets.size() == 2 && restored.active_loadout_preset_id == new_pid,
+          "LoadoutPresets list and active_loadout_preset_id round-trip cleanly");
+    const hd2::LoadoutPreset* active_restored = hd2::GetActiveLoadoutPreset(restored);
+    CHECK(active_restored != nullptr &&
+              active_restored->name == "虫族速刷" &&
+              active_restored->slots == updated_slots,
+          "Restored active LoadoutPreset name and 4 slots match");
+
+    // Deleting active preset switches to remaining preset, and deleting the last preset is blocked
+    CHECK(hd2::DeleteLoadoutPreset(restored, new_pid), "DeleteLoadoutPreset removes extra preset");
+    CHECK(restored.loadout_presets.size() == 1, "One preset remains after deletion");
+    CHECK(!hd2::DeleteLoadoutPreset(restored, restored.loadout_presets[0].id),
+          "DeleteLoadoutPreset refuses to delete the last remaining preset");
+}
+
+}  // namespace
+
+int main() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const auto repo = FindRepoRoot();
+    std::cout << "Repo root: " << hd2::WideToUtf8(repo.wstring()) << "\n";
+
+    TestUtf8AndConfig();
+    hd2::StratagemDatabase db;
+    TestDatabase(repo, db);
+    TestHd2SettingsParser();
+    TestHudRegressionSamples(repo, db);
+    TestSvgRasterizer();
+    TestGamepadAndWheelMath();
+    TestLoadoutAutoEquipLocator(db);
+
+    CoUninitialize();
+    std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
+    return (g_failed == 0) ? 0 : 1;
+}

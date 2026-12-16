@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace hd2 {
 
@@ -48,10 +49,15 @@ private:
     void InitWebView2();
     void ResizeWebView();
     void LoadHtmlIntoWebView();
+    void FlushPendingJson();
+    void ShowWebViewInitError(HRESULT hr);
 
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
+    HBRUSH bg_brush_ = nullptr;
+    UINT taskbar_created_msg_ = 0;
     bool class_registered_ = false;
+    bool webview_error_shown_ = false;
     std::filesystem::path html_path_;
     MessageHandler on_web_message_;
     TrayForwarder on_tray_or_cmd_;
@@ -60,8 +66,10 @@ private:
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     EventRegistrationToken web_msg_token_{};
+    EventRegistrationToken nav_completed_token_{};
     bool webview_ready_ = false;
-    std::string pending_json_;
+    bool navigation_completed_ = false;
+    std::vector<std::string> pending_json_queue_;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 

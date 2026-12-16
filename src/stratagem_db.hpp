@@ -2,9 +2,11 @@
 
 #include "types.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hd2 {
@@ -61,19 +63,25 @@ public:
     void UpsertCustom(const StratagemEntry& entry);
     bool DeleteCustom(std::string_view id);
 
+    // Reconciles non-wiki (custom / hud_discovered) additions, edits, and deletions from `other`
+    // onto `*this` after a background Wiki sync so mid-sync user edits are never lost.
+    void PreserveCustomEntriesFrom(const StratagemDatabase& other);
+
     // Parses raw JSON response from https://helldivers.wiki.gg/api.php?action=cargoquery&tables=Stratagems...
     // Merges into entries_ while preserving existing Chinese translations and custom user entries.
     WikiSyncResult MergeWikiCargoJson(const std::string& raw_json);
 
     // Direct HTTPS GET against helldivers.wiki.gg via WinHTTP (zero external HTTP libs).
-    WikiSyncResult SyncFromHelldiversWiki();
+    WikiSyncResult SyncFromHelldiversWiki(const std::atomic<bool>* cancel_flag = nullptr);
 
 private:
+    void RebuildIndex();
     static std::string SlugifyId(std::string_view name);
     static std::string LowerAscii(std::string_view s);
     static std::vector<Direction> ParseWikiCodeHtml(std::string_view html);
 
     std::vector<StratagemEntry> entries_;
+    std::unordered_map<std::string, size_t> id_to_index_;
     std::string synced_at_utc_;
     std::string source_url_ = "https://helldivers.wiki.gg/api.php";
 };

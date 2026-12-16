@@ -37,9 +37,9 @@ LRESULT CALLBACK CrosshairOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 }
 
 bool CrosshairOverlay::VisualsEqual(const CrosshairConfig& a, const CrosshairConfig& b) {
+    // Opacity is applied via UpdateLayeredWindow SourceConstantAlpha (zero DIB repaint needed).
     return a.style == b.style &&
            a.color_hex == b.color_hex &&
-           std::fabs(a.opacity - b.opacity) < 0.005f &&
            std::fabs(a.size_px - b.size_px) < 0.05f &&
            std::fabs(a.thickness_px - b.thickness_px) < 0.05f &&
            std::fabs(a.gap_px - b.gap_px) < 0.05f &&
@@ -85,18 +85,11 @@ bool CrosshairOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
         return false;
     }
 
-    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-    if (FAILED(d2d_factory_->CreateDCRenderTarget(&props, &rt_))) {
-        err_out = "Crosshair CreateDCRenderTarget failed";
+    if (!CreateRenderTargetAndBrushes()) {
+        err_out = "Crosshair CreateDCRenderTarget / CreateSolidColorBrush failed";
         Shutdown();
         return false;
     }
-
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.95f, 1.0f, 0.92f), &br_fg_);
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.85f), &br_outline_);
 
     if (!EnsureBackbuffer()) {
         err_out = "Crosshair EnsureBackbuffer failed";
@@ -105,6 +98,29 @@ bool CrosshairOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
     }
 
     CenterOn(nullptr, 0, 0);
+    return true;
+}
+
+bool CrosshairOverlay::CreateRenderTargetAndBrushes() {
+    if (!d2d_factory_) return false;
+    br_fg_.Reset();
+    br_outline_.Reset();
+    rt_.Reset();
+
+    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (FAILED(d2d_factory_->CreateDCRenderTarget(&props, &rt_))) {
+        return false;
+    }
+    if (FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.95f, 1.0f, 1.0f), &br_fg_)) ||
+        FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.92f), &br_outline_))) {
+        br_fg_.Reset();
+        br_outline_.Reset();
+        rt_.Reset();
+        return false;
+    }
     return true;
 }
 
@@ -188,77 +204,110 @@ void CrosshairOverlay::CenterOn(HWND ref_wnd, int offset_x, int offset_y) {
 }
 
 bool CrosshairOverlay::PaintToBackbuffer(const CrosshairConfig& cfg) {
-    if (!rt_ || !mem_dc_ || !br_fg_ || !br_outline_) return false;
+    if (!mem_dc_) return false;
+    if ((!rt_ || !br_fg_ || !br_outline_) && !CreateRenderTargetAndBrushes()) return false;
 
-    RECT bind_rc{0, 0, kSize, kSize};
-    if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return false;
-
-    const float alpha = std::clamp(cfg.opacity, 0.25f, 1.0f);
     const float sz = std::clamp(cfg.size_px, 4.0f, 36.0f);
     const float thick = std::clamp(cfg.thickness_px, 1.0f, 5.0f);
     const float gap = std::clamp(cfg.gap_px, 0.0f, 14.0f);
     const float dot_r = std::clamp(cfg.dot_radius_px, 1.0f, 6.0f);
 
-    br_fg_->SetColor(ParseHexColor(cfg.color_hex, alpha));
-    br_outline_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, std::min(0.92f, alpha * 0.92f)));
-
     const float cx = static_cast<float>(kSize) * 0.5f;
     const float cy = static_cast<float>(kSize) * 0.5f;
+    // Snap horizontal/vertical lines to pixel centers (+0.5px) for odd integer stroke widths (1px, 3px, 5px).
+    const bool odd_stroke = (static_cast<int>(std::lround(thick)) & 1) != 0;
+    const float line_cx = odd_stroke ? (cx + 0.5f) : cx;
+    const float line_cy = odd_stroke ? (cy + 0.5f) : cy;
 
-    rt_->BeginDraw();
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
-    rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    RECT bind_rc{0, 0, kSize, kSize};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if ((!rt_ || !br_fg_ || !br_outline_) && !CreateRenderTargetAndBrushes()) return false;
+        if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return false;
 
-    auto draw_pass = [&](ID2D1Brush* br, float stroke_pad, float radius_pad) {
-        const float sw = thick + stroke_pad;
-        const float dr = dot_r + radius_pad;
-        const float arm_in = std::max(0.0f, gap - stroke_pad * 0.35f);
-        const float arm_out = gap + sz + stroke_pad * 0.35f;
+        // Paint foreground at full 1.0f alpha (outline at 0.92f) so overlapping arms at gap=0
+        // never create a double-blended hotspot; user opacity is applied uniformly via SourceConstantAlpha.
+        br_fg_->SetColor(ParseHexColor(cfg.color_hex, 1.0f));
+        br_outline_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.92f));
 
-        switch (cfg.style) {
-            case CrosshairStyle::Dot:
-                rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dr, dr), br);
-                break;
+        rt_->BeginDraw();
+        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+        rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            case CrosshairStyle::Cross:
-                rt_->DrawLine(D2D1::Point2F(cx - arm_out, cy), D2D1::Point2F(cx - arm_in, cy), br, sw);
-                rt_->DrawLine(D2D1::Point2F(cx + arm_in, cy), D2D1::Point2F(cx + arm_out, cy), br, sw);
-                rt_->DrawLine(D2D1::Point2F(cx, cy - arm_out), D2D1::Point2F(cx, cy - arm_in), br, sw);
-                rt_->DrawLine(D2D1::Point2F(cx, cy + arm_in), D2D1::Point2F(cx, cy + arm_out), br, sw);
-                break;
+        auto draw_pass = [&](ID2D1Brush* br, float stroke_pad, float radius_pad) {
+            const float sw = thick + stroke_pad;
+            const float dr = dot_r + radius_pad;
+            const float arm_in = std::max(0.0f, gap - stroke_pad * 0.35f);
+            const float arm_out = gap + sz + stroke_pad * 0.35f;
 
-            case CrosshairStyle::CircleDot: {
-                const float ring_r = std::max(5.0f, sz);
-                rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ring_r, ring_r), br, sw);
-                rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dr, dr), br);
-                break;
+            switch (cfg.style) {
+                case CrosshairStyle::Dot:
+                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dr, dr), br);
+                    break;
+
+                case CrosshairStyle::Cross:
+                    if (arm_in <= 0.01f) {
+                        rt_->DrawLine(D2D1::Point2F(line_cx - arm_out, line_cy),
+                                      D2D1::Point2F(line_cx + arm_out, line_cy), br, sw);
+                        rt_->DrawLine(D2D1::Point2F(line_cx, line_cy - arm_out),
+                                      D2D1::Point2F(line_cx, line_cy + arm_out), br, sw);
+                    } else {
+                        rt_->DrawLine(D2D1::Point2F(line_cx - arm_out, line_cy),
+                                      D2D1::Point2F(line_cx - arm_in, line_cy), br, sw);
+                        rt_->DrawLine(D2D1::Point2F(line_cx + arm_in, line_cy),
+                                      D2D1::Point2F(line_cx + arm_out, line_cy), br, sw);
+                        rt_->DrawLine(D2D1::Point2F(line_cx, line_cy - arm_out),
+                                      D2D1::Point2F(line_cx, line_cy - arm_in), br, sw);
+                        rt_->DrawLine(D2D1::Point2F(line_cx, line_cy + arm_in),
+                                      D2D1::Point2F(line_cx, line_cy + arm_out), br, sw);
+                    }
+                    break;
+
+                case CrosshairStyle::CircleDot: {
+                    const float ring_r = std::max(5.0f, sz);
+                    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ring_r, ring_r), br, sw);
+                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dr, dr), br);
+                    break;
+                }
+
+                case CrosshairStyle::TPost:
+                    // Open top sightline for clear headshots/weakpoint tracking + crisp center dot
+                    rt_->DrawLine(D2D1::Point2F(line_cx - arm_out, line_cy),
+                                  D2D1::Point2F(line_cx - arm_in, line_cy), br, sw);
+                    rt_->DrawLine(D2D1::Point2F(line_cx + arm_in, line_cy),
+                                  D2D1::Point2F(line_cx + arm_out, line_cy), br, sw);
+                    rt_->DrawLine(D2D1::Point2F(line_cx, line_cy + arm_in),
+                                  D2D1::Point2F(line_cx, line_cy + arm_out), br, sw);
+                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(line_cx, line_cy), dr, dr), br);
+                    break;
             }
+        };
 
-            case CrosshairStyle::TPost:
-                // Open top sightline for clear headshots/weakpoint tracking + crisp center dot
-                rt_->DrawLine(D2D1::Point2F(cx - arm_out, cy), D2D1::Point2F(cx - arm_in, cy), br, sw);
-                rt_->DrawLine(D2D1::Point2F(cx + arm_in, cy), D2D1::Point2F(cx + arm_out, cy), br, sw);
-                rt_->DrawLine(D2D1::Point2F(cx, cy + arm_in), D2D1::Point2F(cx, cy + arm_out), br, sw);
-                rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dr, dr), br);
-                break;
+        if (cfg.outline) {
+            draw_pass(br_outline_.Get(), 2.0f, 1.2f);
         }
-    };
+        draw_pass(br_fg_.Get(), 0.0f, 0.0f);
 
-    if (cfg.outline) {
-        draw_pass(br_outline_.Get(), 2.2f, 1.2f);
+        const HRESULT end_hr = rt_->EndDraw();
+        if (SUCCEEDED(end_hr)) {
+            painted_cfg_ = cfg;
+            surface_painted_ = true;
+            return true;
+        }
+        if (end_hr == D2DERR_RECREATE_TARGET) {
+            if (!CreateRenderTargetAndBrushes()) return false;
+            continue;
+        }
+        return false;
     }
-    draw_pass(br_fg_.Get(), 0.0f, 0.0f);
-
-    if (FAILED(rt_->EndDraw())) return false;
-
-    painted_cfg_ = cfg;
-    surface_painted_ = true;
-    return true;
+    return false;
 }
 
 bool CrosshairOverlay::CommitSurface(bool ensure_shown, BYTE const_alpha) {
     if (!hwnd_ || !mem_dc_) return false;
+
+    const bool was_shown = hwnd_shown_;
+    const bool waking_visible = (const_alpha > 0) && !alpha_visible_;
 
     POINT pt_dst{win_x_, win_y_};
     SIZE sz{kSize, kSize};
@@ -283,12 +332,17 @@ bool CrosshairOverlay::CommitSurface(bool ensure_shown, BYTE const_alpha) {
     last_ulw_error_ = 0;
     geometry_dirty_ = false;
 
-    if (ensure_shown && !hwnd_shown_) {
+    if (ensure_shown && !was_shown) {
         SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
         hwnd_shown_ = true;
+    } else if (ensure_shown && was_shown && waking_visible) {
+        // Re-assert TOPMOST when waking from transparent standby so other overlays cannot bury the reticle.
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
     alpha_visible_ = (const_alpha > 0);
+    last_const_alpha_ = const_alpha;
     return true;
 }
 
@@ -317,18 +371,22 @@ bool CrosshairOverlay::ShowCrosshair(HWND ref_wnd, const CrosshairConfig& cfg) {
         if (!PaintToBackbuffer(cfg)) return false;
     }
 
-    if (hwnd_shown_ && alpha_visible_ && !need_paint && !geometry_dirty_) {
+    const float alpha = std::clamp(cfg.opacity, 0.25f, 1.0f);
+    const BYTE target_alpha = static_cast<BYTE>(std::clamp<long>(std::lround(alpha * 255.0f), 1L, 255L));
+
+    if (hwnd_shown_ && alpha_visible_ && !need_paint && !geometry_dirty_ && last_const_alpha_ == target_alpha) {
         return true;
     }
 
-    // Always commit the 128x128 surface with mem_dc_ + SourceConstantAlpha=255 (identical to WheelOverlay::Render)
+    // Commit the 128x128 surface with mem_dc_ + SourceConstantAlpha=round(opacity*255)
     // so Win11 4K HDR DirectFlip/MPO reliably composites the crosshair on wake from alpha=0 standby.
-    return CommitSurface(true, 255);
+    return CommitSurface(true, target_alpha);
 }
 
 bool CrosshairOverlay::ClearToTransparent() {
     if (!hwnd_ || !hwnd_shown_) {
         alpha_visible_ = false;
+        last_const_alpha_ = 0;
         return true;
     }
     if (!alpha_visible_ && !geometry_dirty_) return true;
@@ -341,6 +399,7 @@ bool CrosshairOverlay::ClearToTransparent() {
         if (UpdateLayeredWindow(hwnd_, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &bf, ULW_ALPHA)) {
             last_ulw_error_ = 0;
             alpha_visible_ = false;
+            last_const_alpha_ = 0;
             return true;
         }
         last_ulw_error_ = GetLastError();
@@ -355,6 +414,7 @@ void CrosshairOverlay::Hide() {
         hwnd_shown_ = false;
     }
     alpha_visible_ = false;
+    last_const_alpha_ = 0;
 }
 
 void CrosshairOverlay::Shutdown() {

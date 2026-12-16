@@ -6,7 +6,9 @@
 #include <dwmapi.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -91,6 +93,38 @@ private:
     Fn fn_;
 };
 
+template <typename Fn>
+class NavCompletedHandler final : public ICoreWebView2NavigationCompletedEventHandler {
+public:
+    explicit NavCompletedHandler(Fn fn) : fn_(std::move(fn)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(--ref_);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NavigationCompletedEventHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) override {
+        return fn_(sender, args);
+    }
+private:
+    std::atomic<long> ref_{1};
+    Fn fn_;
+};
+
+constexpr size_t kMaxPendingJsonQueue = 16;
+
+bool IsStateJsonPayload(const std::string& json_utf8) {
+    return json_utf8.find("\"type\":\"state\"") != std::string::npos ||
+           json_utf8.find("\"type\": \"state\"") != std::string::npos;
+}
+
 std::filesystem::path GetWebViewUserDataDir() {
     PWSTR local_app = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app)) && local_app) {
@@ -117,7 +151,43 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     }
 
     if (self) {
+        if (self->taskbar_created_msg_ != 0 && msg == self->taskbar_created_msg_) {
+            if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
+            return 0;
+        }
+        if (msg >= (WM_APP + 60) && msg <= (WM_APP + 99)) {
+            if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
+            return 0;
+        }
         switch (msg) {
+            case WM_SHOWWINDOW:
+                // Restore WebView2 visibility when shown externally (e.g. single-instance ShowWindow(SW_RESTORE)).
+                if (wp == TRUE && self->controller_) {
+                    self->controller_->put_IsVisible(TRUE);
+                    self->ResizeWebView();
+                }
+                break;
+            case WM_GETMINMAXINFO: {
+                auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+                if (mmi) {
+                    const UINT wnd_dpi = GetDpiForWindow(hwnd);
+                    const int dpi = (wnd_dpi > 0) ? static_cast<int>(wnd_dpi) : 96;
+                    mmi->ptMinTrackSize.x = MulDiv(860, dpi, 96);
+                    mmi->ptMinTrackSize.y = MulDiv(580, dpi, 96);
+                }
+                return 0;
+            }
+            case WM_DPICHANGED: {
+                if (const auto* suggested = reinterpret_cast<const RECT*>(lp)) {
+                    SetWindowPos(hwnd, nullptr,
+                                 suggested->left, suggested->top,
+                                 suggested->right - suggested->left,
+                                 suggested->bottom - suggested->top,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                self->ResizeWebView();
+                return 0;
+            }
             case WM_SIZE:
                 self->ResizeWebView();
                 return 0;
@@ -153,6 +223,8 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
     html_path_ = html_path;
     on_web_message_ = std::move(on_web_message);
     on_tray_or_cmd_ = std::move(on_tray_or_cmd);
+    taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+    webview_error_shown_ = false;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -161,12 +233,15 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
     wc.hIcon = icon;
     wc.hIconSm = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    HBRUSH bg_brush = CreateSolidBrush(RGB(13, 16, 22));
-    wc.hbrBackground = bg_brush;
+    bg_brush_ = CreateSolidBrush(RGB(13, 16, 22));
+    wc.hbrBackground = bg_brush_;
     wc.lpszClassName = kSettingsWndClass;
     if (!RegisterClassExW(&wc)) {
         const DWORD gle = GetLastError();
-        if (bg_brush) DeleteObject(bg_brush);
+        if (bg_brush_) {
+            DeleteObject(bg_brush_);
+            bg_brush_ = nullptr;
+        }
         if (gle != ERROR_CLASS_ALREADY_EXISTS) {
             err_out = "RegisterClassExW for settings window failed";
             return false;
@@ -174,31 +249,56 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
     }
     class_registered_ = true;
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    if (HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)) {
-        if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
-    }
-    const int work_w = (work.right - work.left) > 640 ? static_cast<int>(work.right - work.left) : 640;
-    const int work_h = (work.bottom - work.top) > 480 ? static_cast<int>(work.bottom - work.top) : 480;
+    auto compute_centered_rect = [](HMONITOR mon, int dpi, RECT& out_rc) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            work = mi.rcWork;
+        }
+        const int work_w = (work.right - work.left) > 640 ? static_cast<int>(work.right - work.left) : 640;
+        const int work_h = (work.bottom - work.top) > 480 ? static_cast<int>(work.bottom - work.top) : 480;
+        const int max_w = static_cast<int>(work_w * 0.90f);
+        const int max_h = static_cast<int>(work_h * 0.90f);
+        const int scaled_w = MulDiv(1080, dpi, 96);
+        const int scaled_h = MulDiv(760, dpi, 96);
+        const int w = (scaled_w < max_w) ? scaled_w : max_w;
+        const int h = (scaled_h < max_h) ? scaled_h : max_h;
+        const int sx = work.left + (work_w - w) / 2;
+        const int sy = work.top + (work_h - h) / 2;
+        out_rc = {sx, sy, sx + w, sy + h};
+    };
+
+    POINT cur{};
+    HMONITOR init_mon = GetCursorPos(&cur)
+                            ? MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST)
+                            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     const UINT sys_dpi = GetDpiForSystem();
-    const int dpi = (sys_dpi > 0) ? static_cast<int>(sys_dpi) : 96;
-    const int max_w = static_cast<int>(work_w * 0.90f);
-    const int max_h = static_cast<int>(work_h * 0.90f);
-    const int scaled_w = MulDiv(1080, dpi, 96);
-    const int scaled_h = MulDiv(760, dpi, 96);
-    const int w = (scaled_w < max_w) ? scaled_w : max_w;
-    const int h = (scaled_h < max_h) ? scaled_h : max_h;
-    const int sx = work.left + (work_w - w) / 2;
-    const int sy = work.top + (work_h - h) / 2;
+    const int init_dpi = (sys_dpi > 0) ? static_cast<int>(sys_dpi) : 96;
+    RECT init_rc{};
+    compute_centered_rect(init_mon, init_dpi, init_rc);
 
     hwnd_ = CreateWindowExW(0, kSettingsWndClass, initial_title.c_str(),
-                            WS_OVERLAPPEDWINDOW, sx, sy, w, h,
+                            WS_OVERLAPPEDWINDOW,
+                            init_rc.left, init_rc.top,
+                            init_rc.right - init_rc.left, init_rc.bottom - init_rc.top,
                             nullptr, nullptr, hinst_, this);
     if (!hwnd_) {
         err_out = "CreateWindowExW for settings window failed";
+        Shutdown();
         return false;
+    }
+
+    // Re-scale using exact per-monitor window DPI if the target monitor differs from system DPI.
+    const UINT wnd_dpi = GetDpiForWindow(hwnd_);
+    if (wnd_dpi > 0 && static_cast<int>(wnd_dpi) != init_dpi) {
+        HMONITOR actual_mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        RECT dpi_rc{};
+        compute_centered_rect(actual_mon ? actual_mon : init_mon, static_cast<int>(wnd_dpi), dpi_rc);
+        SetWindowPos(hwnd_, nullptr,
+                     dpi_rc.left, dpi_rc.top,
+                     dpi_rc.right - dpi_rc.left, dpi_rc.bottom - dpi_rc.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     // Enable Windows 11 dark title bar cleanly.
@@ -207,6 +307,32 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
 
     InitWebView2();
     return true;
+}
+
+void SettingsWindow::ShowWebViewInitError(HRESULT hr) {
+    if (webview_error_shown_) return;
+    webview_error_shown_ = true;
+
+    wchar_t code_buf[32]{};
+    std::swprintf(code_buf, _countof(code_buf), L"0x%08lX", static_cast<unsigned long>(hr));
+
+    std::wstring msg =
+        L"设置面板 WebView2 初始化失败（错误码 " + std::wstring(code_buf) + L"）。\n\n"
+        L"常见原因：\n"
+        L"1. 系统尚未安装或损坏了 Microsoft Edge WebView2 Runtime。\n"
+        L"2. 本地用户数据目录权限不匹配（例如先以管理员运行后再以普通权限启动）。\n\n"
+        L"提示：后台战备轮盘与快捷键仍可正常使用，可通过系统托盘菜单操作。\n\n"
+        L"---\n"
+        L"Settings UI WebView2 failed to initialize (HRESULT " + std::wstring(code_buf) + L").\n"
+        L"Common causes:\n"
+        L"1. Microsoft Edge WebView2 Runtime is missing or corrupted.\n"
+        L"2. User-data folder permission mismatch (e.g. elevated vs non-elevated launch).\n"
+        L"Note: The background wheel & hotkeys remain available via the system tray icon.";
+
+    MessageBoxW(IsWindow(hwnd_) ? hwnd_ : nullptr,
+                msg.c_str(),
+                L"HD2 Stratagem Wheel — WebView2",
+                MB_ICONWARNING | MB_OK);
 }
 
 void SettingsWindow::InitWebView2() {
@@ -232,21 +358,37 @@ void SettingsWindow::InitWebView2() {
     alive->store(true, std::memory_order_release);
 
     auto* env_handler = new EnvCompletedHandler([this, alive](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
-        if (!alive->load(std::memory_order_acquire) || FAILED(hr) || !env || !hwnd_) return hr;
+        if (!alive->load(std::memory_order_acquire) || !hwnd_) return hr;
+        if (FAILED(hr) || !env) {
+            ShowWebViewInitError(FAILED(hr) ? hr : E_FAIL);
+            return hr;
+        }
         env_ = env;
 
         auto* ctrl_handler = new ControllerCompletedHandler(
             [this, alive](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
-                if (!alive->load(std::memory_order_acquire) || FAILED(chr) || !ctrl || !hwnd_) return chr;
+                if (!alive->load(std::memory_order_acquire) || !hwnd_) return chr;
+                if (FAILED(chr) || !ctrl) {
+                    ShowWebViewInitError(FAILED(chr) ? chr : E_FAIL);
+                    return chr;
+                }
                 controller_ = ctrl;
                 controller_->get_CoreWebView2(&webview_);
-                if (!webview_) return E_FAIL;
+                if (!webview_) {
+                    ShowWebViewInitError(E_FAIL);
+                    return E_FAIL;
+                }
 
                 Microsoft::WRL::ComPtr<ICoreWebView2Settings> settings;
                 if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
                     settings->put_IsStatusBarEnabled(FALSE);
                     settings->put_AreDefaultContextMenusEnabled(FALSE);
                     settings->put_IsZoomControlEnabled(FALSE);
+                    Microsoft::WRL::ComPtr<ICoreWebView2Settings3> settings3;
+                    if (SUCCEEDED(settings.As(&settings3)) && settings3) {
+                        // Prevent F5 / Ctrl+R / Mouse X1 from reloading & blanking the NavigateToString SPA.
+                        settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+                    }
                 }
 
                 // Match dark background before HTML paints (prevents white flash).
@@ -270,29 +412,42 @@ void SettingsWindow::InitWebView2() {
                 webview_->add_WebMessageReceived(msg_handler, &web_msg_token_);
                 msg_handler->Release();
 
+                auto* nav_handler = new NavCompletedHandler(
+                    [this, alive](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
+                        if (!alive->load(std::memory_order_acquire) || !webview_) return S_OK;
+                        navigation_completed_ = true;
+                        FlushPendingJson();
+                        return S_OK;
+                    });
+                webview_->add_NavigationCompleted(nav_handler, &nav_completed_token_);
+                nav_handler->Release();
+
                 webview_ready_ = true;
+                navigation_completed_ = false;
                 controller_->put_IsVisible(IsWindowVisible(hwnd_) ? TRUE : FALSE);
                 ResizeWebView();
                 LoadHtmlIntoWebView();
-
-                if (!pending_json_.empty()) {
-                    PostJsonToUi(pending_json_);
-                    pending_json_.clear();
-                }
                 return S_OK;
             });
 
-        env_->CreateCoreWebView2Controller(hwnd_, ctrl_handler);
+        const HRESULT ctrl_hr = env_->CreateCoreWebView2Controller(hwnd_, ctrl_handler);
         ctrl_handler->Release();
+        if (FAILED(ctrl_hr)) {
+            ShowWebViewInitError(ctrl_hr);
+        }
         return S_OK;
     });
 
-    CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, env_handler);
+    const HRESULT init_hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, env_handler);
     env_handler->Release();
+    if (FAILED(init_hr)) {
+        ShowWebViewInitError(init_hr);
+    }
 }
 
 void SettingsWindow::LoadHtmlIntoWebView() {
     if (!webview_) return;
+    navigation_completed_ = false;
     std::ifstream ifs(html_path_, std::ios::binary);
     if (ifs) {
         std::ostringstream oss;
@@ -308,6 +463,16 @@ void SettingsWindow::LoadHtmlIntoWebView() {
             L"<h2>UI file not found: ui/index.html</h2>"
             L"<p>Please make sure ui\\index.html exists next to the executable.</p></body></html>";
         webview_->NavigateToString(fallback.c_str());
+    }
+}
+
+void SettingsWindow::FlushPendingJson() {
+    if (!webview_ready_ || !navigation_completed_ || !webview_ || pending_json_queue_.empty()) return;
+    std::vector<std::string> batch;
+    batch.swap(pending_json_queue_);
+    for (const auto& payload : batch) {
+        const std::wstring w = Utf8ToWide(payload);
+        webview_->PostWebMessageAsJson(w.c_str());
     }
 }
 
@@ -341,8 +506,26 @@ bool SettingsWindow::IsVisible() const {
 }
 
 void SettingsWindow::PostJsonToUi(const std::string& json_utf8) {
-    if (!webview_ready_ || !webview_) {
-        pending_json_ = json_utf8;
+    if (!webview_ready_ || !navigation_completed_ || !webview_) {
+        // Queue messages until NavigationCompleted so DOM/JS listeners never miss startup events.
+        const bool is_state = IsStateJsonPayload(json_utf8);
+        if (is_state && !pending_json_queue_.empty() && IsStateJsonPayload(pending_json_queue_.back())) {
+            pending_json_queue_.back() = json_utf8;
+            return;
+        }
+        if (pending_json_queue_.size() >= kMaxPendingJsonQueue) {
+            if (is_state) {
+                auto it = std::find_if(pending_json_queue_.begin(), pending_json_queue_.end(), IsStateJsonPayload);
+                if (it != pending_json_queue_.end()) {
+                    pending_json_queue_.erase(it);
+                } else {
+                    pending_json_queue_.erase(pending_json_queue_.begin());
+                }
+            } else {
+                pending_json_queue_.erase(pending_json_queue_.begin());
+            }
+        }
+        pending_json_queue_.push_back(json_utf8);
         return;
     }
     const std::wstring w = Utf8ToWide(json_utf8);
@@ -351,9 +534,16 @@ void SettingsWindow::PostJsonToUi(const std::string& json_utf8) {
 
 void SettingsWindow::Shutdown() {
     if (alive_) alive_->store(false, std::memory_order_release);
-    if (webview_ && web_msg_token_.value != 0) {
-        webview_->remove_WebMessageReceived(web_msg_token_);
-        web_msg_token_.value = 0;
+    pending_json_queue_.clear();
+    if (webview_) {
+        if (web_msg_token_.value != 0) {
+            webview_->remove_WebMessageReceived(web_msg_token_);
+            web_msg_token_.value = 0;
+        }
+        if (nav_completed_token_.value != 0) {
+            webview_->remove_NavigationCompleted(nav_completed_token_);
+            nav_completed_token_.value = 0;
+        }
     }
     if (controller_) {
         controller_->Close();
@@ -362,6 +552,7 @@ void SettingsWindow::Shutdown() {
     webview_.Reset();
     env_.Reset();
     webview_ready_ = false;
+    navigation_completed_ = false;
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -369,6 +560,10 @@ void SettingsWindow::Shutdown() {
     if (class_registered_ && hinst_) {
         UnregisterClassW(kSettingsWndClass, hinst_);
         class_registered_ = false;
+    }
+    if (bg_brush_) {
+        DeleteObject(bg_brush_);
+        bg_brush_ = nullptr;
     }
 }
 

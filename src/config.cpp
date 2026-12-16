@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <stdexcept>
 
 namespace hd2 {
 
@@ -68,6 +69,60 @@ void CrosshairFromJson(const nlohmann::json& j, CrosshairConfig& ch) {
     ch.offset_y = std::clamp(j.value("offset_y", ch.offset_y), -15, 15);
 }
 
+nlohmann::json GamepadToJson(const GamepadConfig& gp) {
+    return nlohmann::json{
+        {"enabled", gp.enabled},
+        {"open_button", static_cast<int>(gp.open_button)},
+        {"open_behavior", gp.open_behavior == OpenKeyBehavior::Toggle ? "toggle" : "hold"},
+        {"select_stick", static_cast<int>(gp.select_stick)},
+        {"confirm_button", static_cast<int>(gp.confirm_button)},
+        {"repeat_last_button", static_cast<int>(gp.repeat_last_button)},
+        {"stick_deadzone", gp.stick_deadzone},
+        {"aim_crosshair_on_lt", gp.aim_crosshair_on_lt},
+    };
+}
+
+void GamepadFromJson(const nlohmann::json& j, GamepadConfig& gp) {
+    if (!j.is_object()) return;
+    if (j.contains("enabled") && j["enabled"].is_boolean()) {
+        gp.enabled = j["enabled"].get<bool>();
+    }
+    if (j.contains("open_button") && j["open_button"].is_number_integer()) {
+        const int v = std::clamp(j["open_button"].get<int>(),
+                                 static_cast<int>(GamepadButton::None),
+                                 static_cast<int>(GamepadButton::DpadRight));
+        gp.open_button = static_cast<GamepadButton>(v);
+    }
+    if (j.contains("open_behavior") && j["open_behavior"].is_string()) {
+        const std::string beh = j["open_behavior"].get<std::string>();
+        gp.open_behavior = (beh == "toggle") ? OpenKeyBehavior::Toggle : OpenKeyBehavior::Hold;
+    }
+    if (j.contains("select_stick") && j["select_stick"].is_number_integer()) {
+        const int v = std::clamp(j["select_stick"].get<int>(),
+                                 static_cast<int>(GamepadStick::RightStick),
+                                 static_cast<int>(GamepadStick::LeftStick));
+        gp.select_stick = static_cast<GamepadStick>(v);
+    }
+    if (j.contains("confirm_button") && j["confirm_button"].is_number_integer()) {
+        const int v = std::clamp(j["confirm_button"].get<int>(),
+                                 static_cast<int>(GamepadButton::None),
+                                 static_cast<int>(GamepadButton::DpadRight));
+        gp.confirm_button = static_cast<GamepadButton>(v);
+    }
+    if (j.contains("repeat_last_button") && j["repeat_last_button"].is_number_integer()) {
+        const int v = std::clamp(j["repeat_last_button"].get<int>(),
+                                 static_cast<int>(GamepadButton::None),
+                                 static_cast<int>(GamepadButton::DpadRight));
+        gp.repeat_last_button = static_cast<GamepadButton>(v);
+    }
+    if (j.contains("stick_deadzone") && j["stick_deadzone"].is_number()) {
+        gp.stick_deadzone = std::clamp(j["stick_deadzone"].get<float>(), 0.15f, 0.65f);
+    }
+    if (j.contains("aim_crosshair_on_lt") && j["aim_crosshair_on_lt"].is_boolean()) {
+        gp.aim_crosshair_on_lt = j["aim_crosshair_on_lt"].get<bool>();
+    }
+}
+
 nlohmann::json ProfileToJson(const ConfigProfile& p) {
     nlohmann::json loadout_arr = nlohmann::json::array();
     for (const auto& s : p.loadout_slots) loadout_arr.push_back(s);
@@ -97,10 +152,12 @@ ConfigProfile ProfileFromJson(const nlohmann::json& j, const ConfigProfile& fall
     if (!j.is_object()) return p;
     p.id = j.value("id", p.id);
     p.name = j.value("name", p.name);
-    const std::string mode_str = j.value("wheel_source_mode", "dynamic_hud");
-    p.wheel_source_mode = (mode_str == "loadout_4_plus_6")
-                              ? WheelSourceMode::Loadout4Plus6
-                              : WheelSourceMode::DynamicHud;
+    if (j.contains("wheel_source_mode") && j["wheel_source_mode"].is_string()) {
+        const std::string mode_str = j["wheel_source_mode"].get<std::string>();
+        p.wheel_source_mode = (mode_str == "loadout_4_plus_6")
+                                  ? WheelSourceMode::Loadout4Plus6
+                                  : WheelSourceMode::DynamicHud;
+    }
     p.pin_mission_sectors = j.value("pin_mission_sectors", p.pin_mission_sectors);
     if (j.contains("loadout_slots") && j["loadout_slots"].is_array()) {
         const auto& arr = j["loadout_slots"];
@@ -165,7 +222,152 @@ std::string MakeUniqueProfileId(const AppConfig& cfg, std::string_view name) {
     return std::string(buf);
 }
 
+nlohmann::json LoadoutPresetToJson(const LoadoutPreset& lp) {
+    nlohmann::json slots = nlohmann::json::array();
+    for (const auto& s : lp.slots) slots.push_back(s);
+    return nlohmann::json{
+        {"id", lp.id},
+        {"name", lp.name},
+        {"slots", std::move(slots)},
+    };
+}
+
+LoadoutPreset LoadoutPresetFromJson(const nlohmann::json& j) {
+    LoadoutPreset lp{};
+    if (!j.is_object()) return lp;
+    lp.id = j.value("id", std::string());
+    lp.name = TruncateUtf8Safe(j.value("name", std::string()), 48);
+    if (j.contains("slots") && j["slots"].is_array()) {
+        const auto& arr = j["slots"];
+        for (size_t i = 0; i < 4 && i < arr.size(); ++i) {
+            if (arr[i].is_string()) lp.slots[i] = arr[i].get<std::string>();
+        }
+    }
+    return lp;
+}
+
+std::string MakeUniqueLoadoutPresetId(const AppConfig& cfg, std::string_view name) {
+    std::string base = "lp_";
+    for (unsigned char c : name) {
+        if (std::isalnum(c)) {
+            base.push_back(static_cast<char>(std::tolower(c)));
+        } else if ((c == ' ' || c == '-' || c == '_') && base.back() != '_') {
+            base.push_back('_');
+        }
+        if (base.size() >= 24) break;
+    }
+    while (base.size() > 3 && base.back() == '_') base.pop_back();
+    if (base.size() <= 3) base = "lp_preset";
+
+    auto exists = [&](const std::string& cand) {
+        return std::any_of(cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+                           [&](const LoadoutPreset& p) { return p.id == cand; });
+    };
+    if (!exists(base)) return base;
+    for (int n = 2; n < 1000; ++n) {
+        std::string cand = base + "_" + std::to_string(n);
+        if (!exists(cand)) return cand;
+    }
+    return base + "_x";
+}
+
 }  // namespace
+
+void EnsureLoadoutPresetsInitialized(AppConfig& cfg) {
+    if (cfg.loadout_presets.empty()) {
+        LoadoutPreset def{};
+        def.id = "default_loadout";
+        def.name = IsEnglish(cfg.language) ? "Default Loadout" : "默认配装";
+        def.slots = cfg.loadout_slots;
+        cfg.loadout_presets.push_back(std::move(def));
+        cfg.active_loadout_preset_id = "default_loadout";
+        return;
+    }
+    const bool found = std::any_of(cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+                                   [&](const LoadoutPreset& p) { return p.id == cfg.active_loadout_preset_id; });
+    if (!found) {
+        cfg.active_loadout_preset_id = cfg.loadout_presets.front().id;
+    }
+}
+
+const LoadoutPreset* GetActiveLoadoutPreset(const AppConfig& cfg) {
+    for (const auto& p : cfg.loadout_presets) {
+        if (p.id == cfg.active_loadout_preset_id) return &p;
+    }
+    return cfg.loadout_presets.empty() ? nullptr : &cfg.loadout_presets.front();
+}
+
+std::string CreateLoadoutPreset(AppConfig& cfg, const std::string& name, const std::array<std::string, 4>& slots) {
+    EnsureLoadoutPresetsInitialized(cfg);
+    std::string trimmed = name;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
+    if (trimmed.empty()) {
+        trimmed = IsEnglish(cfg.language)
+                      ? ("Loadout " + std::to_string(cfg.loadout_presets.size() + 1))
+                      : ("配装方案 " + std::to_string(cfg.loadout_presets.size() + 1));
+    }
+    trimmed = TruncateUtf8Safe(trimmed, 48);
+
+    LoadoutPreset lp{};
+    lp.id = MakeUniqueLoadoutPresetId(cfg, trimmed);
+    lp.name = trimmed;
+    lp.slots = slots;
+    const std::string new_id = lp.id;
+    cfg.loadout_presets.push_back(std::move(lp));
+    cfg.active_loadout_preset_id = new_id;
+    return new_id;
+}
+
+bool SwitchActiveLoadoutPreset(AppConfig& cfg, const std::string& preset_id) {
+    EnsureLoadoutPresetsInitialized(cfg);
+    auto it = std::find_if(cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+                           [&](const LoadoutPreset& p) { return p.id == preset_id; });
+    if (it == cfg.loadout_presets.end()) return false;
+    cfg.active_loadout_preset_id = it->id;
+    return true;
+}
+
+bool RenameLoadoutPreset(AppConfig& cfg, const std::string& preset_id, const std::string& new_name) {
+    EnsureLoadoutPresetsInitialized(cfg);
+    std::string trimmed = new_name;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
+    if (trimmed.empty()) return false;
+    trimmed = TruncateUtf8Safe(trimmed, 48);
+
+    for (auto& p : cfg.loadout_presets) {
+        if (p.id == preset_id) {
+            p.name = trimmed;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool UpdateLoadoutPresetSlots(AppConfig& cfg, const std::string& preset_id, const std::array<std::string, 4>& slots) {
+    EnsureLoadoutPresetsInitialized(cfg);
+    for (auto& p : cfg.loadout_presets) {
+        if (p.id == preset_id) {
+            p.slots = slots;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DeleteLoadoutPreset(AppConfig& cfg, const std::string& preset_id) {
+    EnsureLoadoutPresetsInitialized(cfg);
+    if (cfg.loadout_presets.size() <= 1) return false;
+    auto it = std::find_if(cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+                           [&](const LoadoutPreset& p) { return p.id == preset_id; });
+    if (it == cfg.loadout_presets.end()) return false;
+    cfg.loadout_presets.erase(it);
+    if (cfg.active_loadout_preset_id == preset_id) {
+        cfg.active_loadout_preset_id = cfg.loadout_presets.front().id;
+    }
+    return true;
+}
 
 void EnsureProfilesInitialized(AppConfig& cfg) {
     if (cfg.profiles.empty()) {
@@ -217,7 +419,12 @@ std::string CreateProfileFromActive(AppConfig& cfg, const std::string& name) {
                       ? ("Profile " + std::to_string(cfg.profiles.size() + 1))
                       : ("预设 " + std::to_string(cfg.profiles.size() + 1));
     }
-    if (trimmed.size() > 48) trimmed.resize(48);
+    trimmed = TruncateUtf8Safe(trimmed, 48);
+    if (trimmed.empty()) {
+        trimmed = IsEnglish(cfg.language)
+                      ? ("Profile " + std::to_string(cfg.profiles.size() + 1))
+                      : ("预设 " + std::to_string(cfg.profiles.size() + 1));
+    }
 
     ConfigProfile p{};
     p.id = MakeUniqueProfileId(cfg, trimmed);
@@ -235,7 +442,8 @@ bool RenameProfile(AppConfig& cfg, const std::string& profile_id, const std::str
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
     if (trimmed.empty()) return false;
-    if (trimmed.size() > 48) trimmed.resize(48);
+    trimmed = TruncateUtf8Safe(trimmed, 48);
+    if (trimmed.empty()) return false;
 
     for (auto& p : cfg.profiles) {
         if (p.id == profile_id) {
@@ -284,12 +492,14 @@ AppConfig DefaultConfig() {
     cfg.custom_slots[5].stratagem_id = "sos_beacon";
 
     EnsureProfilesInitialized(cfg);
+    EnsureLoadoutPresetsInitialized(cfg);
     return cfg;
 }
 
 nlohmann::json ConfigToJson(const AppConfig& cfg) {
     AppConfig synced = cfg;
     SyncActiveFieldsToProfile(synced);
+    EnsureLoadoutPresetsInitialized(synced);
 
     nlohmann::json loadout_arr = nlohmann::json::array();
     for (const auto& s : synced.loadout_slots) loadout_arr.push_back(s);
@@ -306,6 +516,11 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
     nlohmann::json profiles_arr = nlohmann::json::array();
     for (const auto& p : synced.profiles) {
         profiles_arr.push_back(ProfileToJson(p));
+    }
+
+    nlohmann::json loadout_presets_arr = nlohmann::json::array();
+    for (const auto& lp : synced.loadout_presets) {
+        loadout_presets_arr.push_back(LoadoutPresetToJson(lp));
     }
 
     return nlohmann::json{
@@ -339,14 +554,22 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"wheel_opacity", synced.wheel_opacity},
         {"repeat_last_hotkey_vk", synced.repeat_last_hotkey_vk},
         {"crosshair", CrosshairToJson(synced.crosshair)},
+        {"gamepad", GamepadToJson(synced.gamepad)},
         {"loadout_slots", std::move(loadout_arr)},
         {"custom_slots", std::move(custom_arr)},
         {"loadout_scan_hotkey_vk", synced.loadout_scan_hotkey_vk},
+        {"loadout_equip_hotkey_vk", synced.loadout_equip_hotkey_vk},
+        {"loadout_equip_step_delay_ms", synced.loadout_equip_step_delay_ms},
+        {"loadout_equip_debug_captures", synced.loadout_equip_debug_captures},
+        {"active_loadout_preset_id", synced.active_loadout_preset_id},
+        {"loadout_presets", std::move(loadout_presets_arr)},
         {"loadout_anchor_rect", {
             {"x", synced.loadout_anchor_rect.x},
             {"y", synced.loadout_anchor_rect.y},
             {"w", synced.loadout_anchor_rect.w},
             {"h", synced.loadout_anchor_rect.h},
+            {"ref_w", synced.loadout_anchor_rect.ref_w},
+            {"ref_h", synced.loadout_anchor_rect.ref_h},
         }},
         {"active_profile_id", synced.active_profile_id},
         {"profiles", std::move(profiles_arr)},
@@ -356,20 +579,29 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
 void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     if (!j.is_object()) return;
 
+    const std::string prev_active_id = cfg.active_profile_id;
+    const bool has_profile_scoped_top_fields =
+        j.contains("wheel_source_mode") || j.contains("pin_mission_sectors") ||
+        j.contains("loadout_slots") || j.contains("custom_slots") || j.contains("crosshair");
+
     if (j.contains("language") && j["language"].is_string()) {
         cfg.language = StringToLanguage(j["language"].get<std::string>());
     }
 
-    const std::string mode_str = j.value("wheel_source_mode", "dynamic_hud");
-    cfg.wheel_source_mode = (mode_str == "loadout_4_plus_6")
-                                ? WheelSourceMode::Loadout4Plus6
-                                : WheelSourceMode::DynamicHud;
+    if (j.contains("wheel_source_mode") && j["wheel_source_mode"].is_string()) {
+        const std::string mode_str = j["wheel_source_mode"].get<std::string>();
+        cfg.wheel_source_mode = (mode_str == "loadout_4_plus_6")
+                                    ? WheelSourceMode::Loadout4Plus6
+                                    : WheelSourceMode::DynamicHud;
+    }
 
     cfg.open_key_vk = j.value("open_key_vk", cfg.open_key_vk);
     if (cfg.open_key_vk == 0) cfg.open_key_vk = VK_LCONTROL;
 
-    const std::string beh = j.value("open_key_behavior", "hold");
-    cfg.open_key_behavior = (beh == "toggle") ? OpenKeyBehavior::Toggle : OpenKeyBehavior::Hold;
+    if (j.contains("open_key_behavior") && j["open_key_behavior"].is_string()) {
+        const std::string beh = j["open_key_behavior"].get<std::string>();
+        cfg.open_key_behavior = (beh == "toggle") ? OpenKeyBehavior::Toggle : OpenKeyBehavior::Hold;
+    }
 
     const int tm = j.value("trigger_mode", static_cast<int>(cfg.trigger_mode));
     if (tm >= 0 && tm <= static_cast<int>(TriggerMode::CustomKey)) {
@@ -425,6 +657,9 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     if (j.contains("crosshair") && j["crosshair"].is_object()) {
         CrosshairFromJson(j["crosshair"], cfg.crosshair);
     }
+    if (j.contains("gamepad") && j["gamepad"].is_object()) {
+        GamepadFromJson(j["gamepad"], cfg.gamepad);
+    }
 
     if (j.contains("loadout_slots") && j["loadout_slots"].is_array()) {
         const auto& arr = j["loadout_slots"];
@@ -444,21 +679,59 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     }
 
     cfg.loadout_scan_hotkey_vk = j.value("loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
+    if (j.contains("loadout_equip_hotkey_vk") && j["loadout_equip_hotkey_vk"].is_number_integer()) {
+        const int64_t vk = j["loadout_equip_hotkey_vk"].get<int64_t>();
+        if (vk >= 0 && vk <= 0xFF) {
+            cfg.loadout_equip_hotkey_vk = static_cast<UINT>(vk);
+        }
+    }
+    if (j.contains("loadout_equip_step_delay_ms") && j["loadout_equip_step_delay_ms"].is_number()) {
+        const double raw_ms = j["loadout_equip_step_delay_ms"].get<double>();
+        if (std::isfinite(raw_ms)) {
+            cfg.loadout_equip_step_delay_ms = static_cast<int>(
+                std::lround(std::clamp(raw_ms, 80.0, 500.0)));
+        }
+    }
+    cfg.loadout_equip_step_delay_ms = std::clamp(cfg.loadout_equip_step_delay_ms, 80, 500);
+    if (j.contains("loadout_equip_debug_captures") && j["loadout_equip_debug_captures"].is_boolean()) {
+        cfg.loadout_equip_debug_captures = j["loadout_equip_debug_captures"].get<bool>();
+    }
+    if (j.contains("loadout_presets") && j["loadout_presets"].is_array() && !j["loadout_presets"].empty()) {
+        std::vector<LoadoutPreset> parsed_lp;
+        for (const auto& lpj : j["loadout_presets"]) {
+            if (!lpj.is_object()) continue;
+            LoadoutPreset lp = LoadoutPresetFromJson(lpj);
+            if (!lp.id.empty() && !lp.name.empty()) {
+                const bool dup = std::any_of(parsed_lp.begin(), parsed_lp.end(),
+                                             [&](const LoadoutPreset& e) { return e.id == lp.id; });
+                if (!dup) parsed_lp.push_back(std::move(lp));
+            }
+        }
+        if (!parsed_lp.empty()) {
+            cfg.loadout_presets = std::move(parsed_lp);
+        }
+    }
+    if (j.contains("active_loadout_preset_id") && j["active_loadout_preset_id"].is_string()) {
+        cfg.active_loadout_preset_id = j["active_loadout_preset_id"].get<std::string>();
+    }
+    EnsureLoadoutPresetsInitialized(cfg);
     if (j.contains("loadout_anchor_rect") && j["loadout_anchor_rect"].is_object()) {
         const auto& r = j["loadout_anchor_rect"];
         cfg.loadout_anchor_rect.x = r.value("x", 0);
         cfg.loadout_anchor_rect.y = r.value("y", 0);
         cfg.loadout_anchor_rect.w = r.value("w", 0);
         cfg.loadout_anchor_rect.h = r.value("h", 0);
+        cfg.loadout_anchor_rect.ref_w = r.value("ref_w", 0);
+        cfg.loadout_anchor_rect.ref_h = r.value("ref_h", 0);
     }
 
+    bool has_profiles_array = false;
     if (j.contains("profiles") && j["profiles"].is_array() && !j["profiles"].empty()) {
         std::vector<ConfigProfile> parsed;
-        ConfigProfile base{};
-        CopyActiveToProfile(cfg, base);
+        const ConfigProfile clean_base{};
         for (const auto& pj : j["profiles"]) {
             if (!pj.is_object()) continue;
-            ConfigProfile p = ProfileFromJson(pj, base);
+            ConfigProfile p = ProfileFromJson(pj, clean_base);
             if (!p.id.empty() && !p.name.empty()) {
                 bool dup = std::any_of(parsed.begin(), parsed.end(),
                                        [&](const ConfigProfile& e) { return e.id == p.id; });
@@ -467,49 +740,129 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         }
         if (!parsed.empty()) {
             cfg.profiles = std::move(parsed);
+            has_profiles_array = true;
         }
     }
+
+    bool active_id_provided = false;
+    std::string next_active_id = prev_active_id;
     if (j.contains("active_profile_id") && j["active_profile_id"].is_string()) {
-        cfg.active_profile_id = j["active_profile_id"].get<std::string>();
+        active_id_provided = true;
+        next_active_id = j["active_profile_id"].get<std::string>();
     }
-    SyncActiveFieldsToProfile(cfg);
+    const bool active_id_changed = active_id_provided && (next_active_id != prev_active_id);
+
+    if (active_id_changed && has_profiles_array) {
+        // Active profile changed alongside a profiles array: load the newly selected profile
+        // rather than clobbering it with stale top-level fields.
+        cfg.active_profile_id = next_active_id;
+        EnsureProfilesInitialized(cfg);
+        auto it = std::find_if(cfg.profiles.begin(), cfg.profiles.end(),
+                               [&](const ConfigProfile& p) { return p.id == cfg.active_profile_id; });
+        if (it != cfg.profiles.end()) {
+            CopyProfileToActive(*it, cfg);
+        }
+    } else if (active_id_changed && !has_profiles_array) {
+        EnsureProfilesInitialized(cfg);
+        auto it = std::find_if(cfg.profiles.begin(), cfg.profiles.end(),
+                               [&](const ConfigProfile& p) { return p.id == next_active_id; });
+        if (it != cfg.profiles.end()) {
+            cfg.active_profile_id = it->id;
+            if (!has_profile_scoped_top_fields) {
+                CopyProfileToActive(*it, cfg);
+            } else {
+                SyncActiveFieldsToProfile(cfg);
+            }
+        } else {
+            cfg.active_profile_id = next_active_id;
+            EnsureProfilesInitialized(cfg);
+            if (has_profile_scoped_top_fields) {
+                SyncActiveFieldsToProfile(cfg);
+            }
+        }
+    } else {
+        if (active_id_provided) {
+            cfg.active_profile_id = next_active_id;
+        }
+        EnsureProfilesInitialized(cfg);
+        if (!has_profiles_array || has_profile_scoped_top_fields) {
+            // Migrating legacy config (no profiles array) or editing active fields.
+            SyncActiveFieldsToProfile(cfg);
+        } else {
+            auto it = std::find_if(cfg.profiles.begin(), cfg.profiles.end(),
+                                   [&](const ConfigProfile& p) { return p.id == cfg.active_profile_id; });
+            if (it != cfg.profiles.end()) {
+                CopyProfileToActive(*it, cfg);
+            }
+        }
+    }
 }
 
-bool LoadConfigFile(const std::filesystem::path& path, AppConfig& cfg, std::string& err_out) {
+bool LoadConfigFile(const std::filesystem::path& path,
+                    AppConfig& cfg,
+                    std::string& err_out,
+                    bool* out_file_missing) {
     cfg = DefaultConfig();
+    if (out_file_missing) *out_file_missing = false;
+
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (!ec && !exists) {
+        if (out_file_missing) *out_file_missing = true;
+        err_out = "Config file not found, using defaults: " + WideToUtf8(path.wstring());
+        return false;
+    }
+
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
-        err_out = "Config file not found, using defaults";
+        err_out = "Cannot open existing config file: " + WideToUtf8(path.wstring());
         return false;
     }
     try {
         nlohmann::json j = nlohmann::json::parse(ifs);
+        if (!j.is_object()) {
+            throw std::runtime_error("Config root JSON value is not an object");
+        }
         ConfigFromJson(j, cfg);
         return true;
     } catch (const std::exception& ex) {
-        err_out = std::string("Config JSON error: ") + ex.what();
+        ifs.close();
+        const std::wstring bak_path = path.wstring() + L".corrupt.bak";
+        const bool backed_up = CopyFileW(path.c_str(), bak_path.c_str(), FALSE) != FALSE;
+        cfg = DefaultConfig();
+        err_out = std::string("Config JSON error (") + WideToUtf8(path.wstring()) + "): " + ex.what();
+        if (backed_up) {
+            err_out += " — backed up corrupt config to " + WideToUtf8(bak_path);
+        } else {
+            err_out += " — failed to back up corrupt config (Win32 error " + std::to_string(GetLastError()) + ")";
+        }
         return false;
     }
 }
 
 bool SaveConfigFile(const std::filesystem::path& path, const AppConfig& cfg, std::string& err_out) {
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const auto tmp = path.wstring() + L".tmp";
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    const std::wstring tmp = path.wstring() + L".tmp";
     {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            err_out = "Cannot open temp config file for writing";
+            err_out = "Cannot open temp config file for writing: " + WideToUtf8(tmp);
             return false;
         }
         ofs << ConfigToJson(cfg).dump(2);
+        ofs.flush();
         if (!ofs.good()) {
-            err_out = "Failed writing config file";
+            err_out = "Failed writing config file: " + WideToUtf8(tmp);
             return false;
         }
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        err_out = "Failed replacing config.json";
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD gle = GetLastError();
+        err_out = "Failed replacing config file " + WideToUtf8(path.wstring()) +
+                  " (Win32 error " + std::to_string(gle) + ")";
         DeleteFileW(tmp.c_str());
         return false;
     }

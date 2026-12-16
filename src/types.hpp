@@ -123,6 +123,44 @@ struct CrosshairConfig {
     bool operator==(const CrosshairConfig&) const = default;
 };
 
+enum class GamepadButton : uint8_t {
+    None = 0,
+    LB = 1,
+    RB = 2,
+    LT = 3,
+    RT = 4,
+    Back = 5,
+    Start = 6,
+    LS = 7,
+    RS = 8,
+    A = 9,
+    B = 10,
+    X = 11,
+    Y = 12,
+    DpadUp = 13,
+    DpadDown = 14,
+    DpadLeft = 15,
+    DpadRight = 16,
+};
+
+enum class GamepadStick : uint8_t {
+    RightStick = 0,
+    LeftStick = 1,
+};
+
+struct GamepadConfig {
+    bool enabled = false;                                  // Opt-in, default OFF
+    GamepadButton open_button = GamepadButton::LB;         // HD2 default Stratagem list button (LB / L1)
+    OpenKeyBehavior open_behavior = OpenKeyBehavior::Hold; // Hold or Toggle
+    GamepadStick select_stick = GamepadStick::RightStick;  // Right Stick lets Left Stick keep sprinting!
+    GamepadButton confirm_button = GamepadButton::None;    // None = release open button (or 2nd tap in Toggle)
+    GamepadButton repeat_last_button = GamepadButton::None;
+    float stick_deadzone = 0.28f;                          // Normalized [0.15, 0.65]
+    bool aim_crosshair_on_lt = true;                       // Also show AimOnly crosshair while holding LT (L2)
+
+    bool operator==(const GamepadConfig&) const = default;
+};
+
 struct BgraImage {
     int width = 0;
     int height = 0;
@@ -169,12 +207,26 @@ struct ConfigProfile {
     CrosshairConfig crosshair{};
 };
 
+struct LoadoutPreset {
+    std::string id;
+    std::string name;
+    std::array<std::string, 4> slots{};
+
+    bool operator==(const LoadoutPreset&) const = default;
+};
+
 struct RectI {
     int x = 0;
     int y = 0;
     int w = 0;
     int h = 0;
+    int ref_w = 0;  // Screen/frame width at calibration time (0 = legacy/unknown)
+    int ref_h = 0;  // Screen/frame height at calibration time (0 = legacy/unknown)
     bool Valid() const { return w > 0 && h > 0; }
+    bool MatchesResolution(int fw, int fh) const {
+        if (ref_w <= 0 || ref_h <= 0) return true;
+        return ref_w == fw && ref_h == fh;
+    }
 };
 
 struct AppConfig {
@@ -213,11 +265,18 @@ struct AppConfig {
 
     UINT repeat_last_hotkey_vk = 0;  // Default 0 (unbound); optional repeat-last stratagem hotkey
     CrosshairConfig crosshair{};
+    GamepadConfig gamepad{};
 
     std::array<std::string, 4> loadout_slots{};
     std::array<CustomSlotConfig, 6> custom_slots{};
     UINT loadout_scan_hotkey_vk = VK_F8;
+    UINT loadout_equip_hotkey_vk = VK_F9;
+    int loadout_equip_step_delay_ms = 180;
+    bool loadout_equip_debug_captures = false;
     RectI loadout_anchor_rect{};
+
+    std::string active_loadout_preset_id = "default_loadout";
+    std::vector<LoadoutPreset> loadout_presets;
 
     std::string active_profile_id = "default";
     std::vector<ConfigProfile> profiles;
@@ -266,6 +325,15 @@ public:
         if (std::isfinite(dx) && std::isfinite(dy)) {
             vx_ += dx;
             vy_ += dy;
+            Clamp();
+        }
+        return Evaluate();
+    }
+
+    WheelMathResult SetVector(float vx, float vy) {
+        if (std::isfinite(vx) && std::isfinite(vy)) {
+            vx_ = vx;
+            vy_ = vy;
             Clamp();
         }
         return Evaluate();
@@ -418,11 +486,27 @@ inline const char* ColorToString(StratagemColor c) {
 }
 
 inline StratagemColor StringToColor(std::string_view s) {
-    if (s == "red" || s == "offensive" || s == "offense") return StratagemColor::Red;
-    if (s == "blue" || s == "supply") return StratagemColor::Blue;
-    if (s == "green" || s == "defensive" || s == "defense") return StratagemColor::Green;
-    if (s == "yellow" || s == "mission") return StratagemColor::Yellow;
+    std::string low;
+    low.reserve(s.size());
+    for (unsigned char c : s) {
+        low.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+    }
+    if (low == "red" || low == "offensive" || low == "offense") return StratagemColor::Red;
+    if (low == "blue" || low == "supply") return StratagemColor::Blue;
+    if (low == "green" || low == "defensive" || low == "defense") return StratagemColor::Green;
+    if (low == "yellow" || low == "mission") return StratagemColor::Yellow;
     return StratagemColor::Unknown;
+}
+
+// Truncates a UTF-8 string cleanly at code-point boundaries without splitting multi-byte chars.
+inline std::string TruncateUtf8Safe(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return std::string(s);
+    size_t cut = max_bytes;
+    // Walk back past UTF-8 continuation bytes (10xxxxxx)
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return std::string(s.substr(0, cut));
 }
 
 inline std::wstring Utf8ToWide(std::string_view s) {

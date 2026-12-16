@@ -8,14 +8,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(HD2StratagemWheel WIN32
     src/main.cpp
     src/config.cpp
+    src/hd2_settings.cpp
     src/stratagem_db.cpp
     src/capture.cpp
     src/hud_recognizer.cpp
     src/loadout_recognizer.cpp
+    src/loadout_auto_equip.cpp
     src/wheel_overlay.cpp
     src/crosshair_overlay.cpp
+    src/status_banner_overlay.cpp
     src/wiki_icon_fetcher.cpp
     src/input_engine.cpp
+    src/gamepad_engine.cpp
     src/tray_icon.cpp
     src/settings_window.cpp
     src/app.rc
@@ -61,4 +65,47 @@ add_custom_command(TARGET HD2StratagemWheel POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/ui" "$<TARGET_FILE_DIR:HD2StratagemWheel>/ui"
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:HD2StratagemWheel>/data"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/data/stratagems.json" "$<TARGET_FILE_DIR:HD2StratagemWheel>/data/stratagems.json"
+)
+
+add_executable(HD2RegressionTests
+    tests/regression_tests.cpp
+    src/config.cpp
+    src/hd2_settings.cpp
+    src/stratagem_db.cpp
+    src/capture.cpp
+    src/hud_recognizer.cpp
+    src/loadout_recognizer.cpp
+    src/loadout_auto_equip.cpp
+    src/input_engine.cpp
+    src/wiki_icon_fetcher.cpp
+    src/gamepad_engine.cpp
+)
+
+target_include_directories(HD2RegressionTests PRIVATE
+    src
+    third_party
+)
+
+target_compile_definitions(HD2RegressionTests PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if (MSVC)
+    target_compile_options(HD2RegressionTests PRIVATE /W4 /utf-8 /EHsc /permissive-)
+endif()
+
+target_link_libraries(HD2RegressionTests PRIVATE
+    user32
+    gdi32
+    ole32
+    shell32
+    d3d11
+    dxgi
+    d2d1
+    windowscodecs
+    winhttp
+    winmm
 )

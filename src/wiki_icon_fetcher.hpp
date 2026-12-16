@@ -25,6 +25,7 @@ class WikiIconFetcher {
 public:
     // Downloads missing stratagem icons from helldivers.wiki.gg, rasterizes SVGs to 96x96 PNG
     // via pure-software Direct2D 1.3 (WARP, zero hardware GPU contact), and saves to wiki_icons_dir.
+    // Keeps wiki_icons_dir self-sufficient (only skips icons already present in wiki_icons_dir).
     static WikiIconFetchResult FetchMissingIcons(
         const std::vector<StratagemEntry>& entries,
         const std::filesystem::path& game_icon_cache_dir,

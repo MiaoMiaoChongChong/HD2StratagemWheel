@@ -1,5 +1,6 @@
 #include "tray_icon.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -59,7 +60,9 @@ HICON TrayIcon::CreateTacticalIcon(bool& owns_out) {
         }
     }
 
-    HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, nullptr);
+    // Zero-initialized 1bpp monochrome mask so GDI never reads uninitialized mask bits.
+    std::array<uint8_t, kSz * (kSz / 8)> mask_bits{};
+    HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, mask_bits.data());
     ICONINFO ii{};
     ii.fIcon = TRUE;
     ii.hbmColor = color_bmp;
@@ -75,10 +78,26 @@ HICON TrayIcon::CreateTacticalIcon(bool& owns_out) {
     return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
+const wchar_t* TrayIcon::DefaultTooltip(UiLanguage lang) {
+    return IsEnglish(lang)
+               ? L"HD2 Stratagem Wheel (Right-click menu / Click to open settings)"
+               : L"HD2 战备轮盘助手 (右键菜单 / 单击打开设置)";
+}
+
+UINT TrayIcon::TaskbarCreatedMsg() const {
+    if (taskbar_created_msg_ != 0) return taskbar_created_msg_;
+    static const UINT kMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    return kMsg;
+}
+
 bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb, UiLanguage lang) {
+    Destroy();
     owner_hwnd_ = owner_hwnd;
     cb_ = std::move(cb);
     lang_ = lang;
+    if (taskbar_created_msg_ == 0) {
+        taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+    }
     icon_ = CreateTacticalIcon(owns_icon_);
 
     nid_ = {};
@@ -88,20 +107,31 @@ bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb, UiLanguage lang) {
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kWmTrayCallback;
     nid_.hIcon = icon_;
-    const wchar_t* tip = IsEnglish(lang_)
-                             ? L"HD2 Stratagem Wheel (Right-click menu / Click for settings)"
-                             : L"HD2 战备轮盘助手 (右键菜单 / 双击设置)";
-    wcsncpy_s(nid_.szTip, tip, _TRUNCATE);
+    wcsncpy_s(nid_.szTip, DefaultTooltip(lang_), _TRUNCATE);
 
     added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
     return added_;
 }
 
+void TrayIcon::ReaddAfterExplorerRestart() {
+    if (!owner_hwnd_ || !icon_) return;
+    nid_.cbSize = sizeof(NOTIFYICONDATAW);
+    nid_.hWnd = owner_hwnd_;
+    nid_.uID = 1;
+    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid_.uCallbackMessage = kWmTrayCallback;
+    nid_.hIcon = icon_;
+    if (nid_.szTip[0] == L'\0') {
+        wcsncpy_s(nid_.szTip, DefaultTooltip(lang_), _TRUNCATE);
+    }
+    nid_.szInfo[0] = L'\0';
+    nid_.szInfoTitle[0] = L'\0';
+    added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+}
+
 void TrayIcon::SetLanguage(UiLanguage lang) {
     lang_ = lang;
-    UpdateTooltip(IsEnglish(lang_)
-                      ? L"HD2 Stratagem Wheel (Right-click menu / Click for settings)"
-                      : L"HD2 战备轮盘助手 (右键菜单 / 双击设置)");
+    UpdateTooltip(DefaultTooltip(lang_));
 }
 
 void TrayIcon::Destroy() {
@@ -117,9 +147,9 @@ void TrayIcon::Destroy() {
 }
 
 void TrayIcon::UpdateTooltip(const std::wstring& tip) {
+    wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     if (!added_) return;
     nid_.uFlags = NIF_TIP;
-    wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 
@@ -134,7 +164,7 @@ void TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& body) 
 
 void TrayIcon::HandleTrayMessage(LPARAM lp, const TrayMenuState& menu_state) {
     const UINT evt = LOWORD(lp);
-    if (evt == WM_LBUTTONDBLCLK || evt == WM_LBUTTONUP) {
+    if (evt == WM_LBUTTONUP) {
         if (cb_.on_open_settings) cb_.on_open_settings();
     } else if (evt == WM_RBUTTONUP) {
         HMENU menu = CreatePopupMenu();

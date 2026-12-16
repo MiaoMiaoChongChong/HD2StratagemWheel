@@ -59,16 +59,22 @@ public:
     void HandleTrayMessage(LPARAM lp, const TrayMenuState& menu_state);
     bool HandleCommand(UINT cmd_id);
 
+    // Explorer restart recovery: forward TaskbarCreatedMsg() from WndProc to ReaddAfterExplorerRestart().
+    UINT TaskbarCreatedMsg() const;
+    void ReaddAfterExplorerRestart();
+
     HICON IconHandle() const { return icon_; }
 
 private:
     static HICON CreateTacticalIcon(bool& owns_out);
+    static const wchar_t* DefaultTooltip(UiLanguage lang);
 
     HWND owner_hwnd_ = nullptr;
     HICON icon_ = nullptr;
     bool owns_icon_ = false;
     NOTIFYICONDATAW nid_{};
     bool added_ = false;
+    UINT taskbar_created_msg_ = 0;
     UiLanguage lang_ = UiLanguage::ZhCn;
     TrayCallbacks cb_{};
     std::vector<std::string> last_menu_profile_ids_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -22,7 +23,6 @@ std::string HrHex(HRESULT hr) {
 FastScreenCapturer::FastScreenCapturer() {
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                      IID_PPV_ARGS(&wic_factory_));
-    RebuildFp16Lut(240.0f);
 }
 
 FastScreenCapturer::~FastScreenCapturer() {
@@ -83,14 +83,96 @@ void FastScreenCapturer::ReleaseDuplication() {
     context_.Reset();
     device_.Reset();
     current_monitor_ = nullptr;
+    current_monitor_device_.clear();
+    output_color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    last_sdr_white_query_ms_ = 0;
+    dxgi_has_valid_frame_ = false;
 }
 
 void FastScreenCapturer::RebuildFp16Lut(float sdr_white_nits) {
-    if (std::fabs(lut_built_for_nits_ - sdr_white_nits) < 1.0f) return;
+    if (fp16_to_srgb_lut_.size() == 65536u && std::fabs(lut_built_for_nits_ - sdr_white_nits) < 1.0f) return;
+    fp16_to_srgb_lut_.resize(65536u);
     for (uint32_t i = 0; i < 65536u; ++i) {
         fp16_to_srgb_lut_[i] = ScRgbLinearToSrgb8(HalfToFloat(static_cast<uint16_t>(i)), sdr_white_nits);
     }
     lut_built_for_nits_ = sdr_white_nits;
+}
+
+void FastScreenCapturer::RebuildPq10Lut(float sdr_white_nits, bool studio_range) {
+    if (pq10_to_linear_lut_.size() == 1024u &&
+        linear_to_srgb_lut_.size() == 4096u &&
+        pq_lut_studio_range_ == studio_range &&
+        std::fabs(pq_lut_built_for_nits_ - sdr_white_nits) < 1.0f) {
+        return;
+    }
+
+    // SMPTE ST.2084 (PQ EOTF) constants
+    constexpr double kM1 = 2610.0 / 16384.0;
+    constexpr double kM2 = (2523.0 / 4096.0) * 128.0;
+    constexpr double kC1 = 3424.0 / 4096.0;
+    constexpr double kC2 = (2413.0 / 4096.0) * 32.0;
+    constexpr double kC3 = (2392.0 / 4096.0) * 32.0;
+    const double sdr_nits = std::max(80.0, static_cast<double>(sdr_white_nits));
+
+    pq10_to_linear_lut_.resize(1024u);
+    for (uint32_t i = 0; i < 1024u; ++i) {
+        const double e = studio_range
+                             ? std::clamp((static_cast<double>(i) - 64.0) / (940.0 - 64.0), 0.0, 1.0)
+                             : (static_cast<double>(i) / 1023.0);
+        if (e <= 0.0) {
+            pq10_to_linear_lut_[i] = 0.0f;
+            continue;
+        }
+        const double ep = std::pow(e, 1.0 / kM2);
+        const double num = std::max(ep - kC1, 0.0);
+        const double den = std::max(kC2 - kC3 * ep, 1e-6);
+        const double l_norm = std::pow(num / den, 1.0 / kM1);
+        const double l_nits = l_norm * 10000.0;
+        pq10_to_linear_lut_[i] = static_cast<float>(l_nits / sdr_nits);
+    }
+
+    if (linear_to_srgb_lut_.size() != 4096u) {
+        linear_to_srgb_lut_.resize(4096u);
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            const float v = static_cast<float>(i) / 4095.0f;
+            const float srgb = (v <= 0.0031308f)
+                                   ? (12.92f * v)
+                                   : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+            linear_to_srgb_lut_[i] = static_cast<uint8_t>(std::lround(std::clamp(srgb, 0.0f, 1.0f) * 255.0f));
+        }
+    }
+
+    pq_lut_built_for_nits_ = sdr_white_nits;
+    pq_lut_studio_range_ = studio_range;
+}
+
+RECT FastScreenCapturer::ResolveTargetCaptureRect(HWND target_wnd, const RECT& monitor_rect) {
+    if (!target_wnd || !IsWindow(target_wnd) || IsIconic(target_wnd)) {
+        return monitor_rect;
+    }
+    RECT client_rc{};
+    if (!GetClientRect(target_wnd, &client_rc)) {
+        return monitor_rect;
+    }
+    const int cw = static_cast<int>(client_rc.right - client_rc.left);
+    const int ch = static_cast<int>(client_rc.bottom - client_rc.top);
+    if (cw < 320 || ch < 240) {
+        return monitor_rect;
+    }
+    POINT tl{client_rc.left, client_rc.top};
+    POINT br{client_rc.right, client_rc.bottom};
+    if (!ClientToScreen(target_wnd, &tl) || !ClientToScreen(target_wnd, &br)) {
+        return monitor_rect;
+    }
+    RECT client_scr{tl.x, tl.y, br.x, br.y};
+    RECT inter{};
+    if (!IntersectRect(&inter, &client_scr, &monitor_rect)) {
+        return monitor_rect;
+    }
+    if ((inter.right - inter.left) < 320 || (inter.bottom - inter.top) < 240) {
+        return monitor_rect;
+    }
+    return inter;
 }
 
 float FastScreenCapturer::QuerySdrWhiteLevelNits(const std::wstring& gdi_device_name) const {
@@ -126,14 +208,22 @@ float FastScreenCapturer::QuerySdrWhiteLevelNits(const std::wstring& gdi_device_
 }
 
 bool FastScreenCapturer::EnsureInitForWindow(HWND target_wnd, std::string& err_out) {
-    HMONITOR mon = target_wnd
+    HMONITOR mon = (target_wnd && IsWindow(target_wnd))
                        ? MonitorFromWindow(target_wnd, MONITOR_DEFAULTTONEAREST)
                        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     if (!mon) {
         err_out = "MonitorFromWindow failed";
         return false;
     }
-    if (duplication_ && current_monitor_ == mon) return true;
+    if (duplication_ && current_monitor_ == mon) {
+        const uint64_t now_ms = GetTickCount64();
+        if (!current_monitor_device_.empty() &&
+            (now_ms < last_sdr_white_query_ms_ || (now_ms - last_sdr_white_query_ms_) >= 10000ULL)) {
+            sdr_white_nits_ = QuerySdrWhiteLevelNits(current_monitor_device_);
+            last_sdr_white_query_ms_ = now_ms;
+        }
+        return true;
+    }
     return InitForMonitor(mon, err_out);
 }
 
@@ -147,8 +237,9 @@ bool FastScreenCapturer::InitForMonitor(HMONITOR monitor, std::string& err_out) 
         return false;
     }
     monitor_rect_ = mi.rcMonitor;
-    sdr_white_nits_ = QuerySdrWhiteLevelNits(mi.szDevice);
-    RebuildFp16Lut(sdr_white_nits_);
+    current_monitor_device_ = mi.szDevice;
+    sdr_white_nits_ = QuerySdrWhiteLevelNits(current_monitor_device_);
+    last_sdr_white_query_ms_ = GetTickCount64();
 
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
@@ -177,6 +268,15 @@ bool FastScreenCapturer::InitForMonitor(HMONITOR monitor, std::string& err_out) 
     if (!matched_adapter || !matched_output) {
         err_out = "Failed to match HMONITOR to DXGI output";
         return false;
+    }
+
+    output_color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    ComPtr<IDXGIOutput6> output6;
+    if (SUCCEEDED(matched_output.As(&output6))) {
+        DXGI_OUTPUT_DESC1 desc1{};
+        if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+            output_color_space_ = desc1.ColorSpace;
+        }
     }
 
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -258,21 +358,43 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
 
     DXGI_OUTDUPL_FRAME_INFO fi{};
     ComPtr<IDXGIResource> desktop_res;
-    HRESULT hr = duplication_->AcquireNextFrame(timeout_ms, &fi, &desktop_res);
-    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_REMOVED) {
-        ReleaseDuplication();
-        if (!EnsureInitForWindow(target_wnd, err)) {
-            res.error = "DXGI reinit failed: " + err;
+    HRESULT hr = E_FAIL;
+    constexpr int kMaxBlankRetries = 3;
+    for (int attempt = 0; attempt <= kMaxBlankRetries; ++attempt) {
+        const UINT wait_ms = (attempt == 0) ? timeout_ms : std::min<UINT>(timeout_ms, 25u);
+        fi = {};
+        desktop_res.Reset();
+        hr = duplication_->AcquireNextFrame(wait_ms, &fi, &desktop_res);
+        if (attempt == 0 &&
+            (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_REMOVED)) {
+            ReleaseDuplication();
+            if (!EnsureInitForWindow(target_wnd, err)) {
+                res.error = "DXGI reinit failed: " + err;
+                return res;
+            }
+            hr = duplication_->AcquireNextFrame(wait_ms, &fi, &desktop_res);
+        }
+        if (FAILED(hr)) {
+            if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
+                ReleaseDuplication();
+            }
+            res.error = "AcquireNextFrame failed: " + HrHex(hr);
             return res;
         }
-        hr = duplication_->AcquireNextFrame(timeout_ms, &fi, &desktop_res);
-    }
-    if (FAILED(hr)) {
-        if (hr != DXGI_ERROR_WAIT_TIMEOUT) {
-            ReleaseDuplication();
+        if (fi.LastPresentTime.QuadPart != 0) {
+            dxgi_has_valid_frame_ = true;
+            break;
         }
-        res.error = "AcquireNextFrame failed: " + HrHex(hr);
-        return res;
+        // Blank / cursor-only frame (LastPresentTime == 0): retry up to 3 times before accepting or falling back to GDI.
+        if (attempt < kMaxBlankRetries) {
+            desktop_res.Reset();
+            duplication_->ReleaseFrame();
+        } else if (!dxgi_has_valid_frame_) {
+            desktop_res.Reset();
+            duplication_->ReleaseFrame();
+            res.error = "AcquireNextFrame returned blank frame after init (LastPresentTime=0)";
+            return res;
+        }
     }
 
     // Use a reference (never `&desktop_res`, because WRL ComPtr::operator& calls ReleaseAndGetAddressOf!).
@@ -288,19 +410,14 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     ComPtr<ID3D11Texture2D> desktop_tex;
     hr = desktop_res.As(&desktop_tex);
     if (FAILED(hr)) {
-        res.error = "As ID3D11Texture2D failed";
+        res.error = "As ID3D11Texture2D failed: " + HrHex(hr);
         return res;
     }
 
     D3D11_TEXTURE2D_DESC sd{};
     desktop_tex->GetDesc(&sd);
 
-    RECT base = monitor_rect_;
-    RECT wnd_rect{};
-    if (target_wnd && IsWindow(target_wnd) && GetWindowRect(target_wnd, &wnd_rect)) {
-        RECT inter{};
-        if (IntersectRect(&inter, &wnd_rect, &monitor_rect_)) base = inter;
-    }
+    const RECT base = ResolveTargetCaptureRect(target_wnd, monitor_rect_);
 
     const int base_w = std::max<int>(1, static_cast<int>(base.right - base.left));
     const int base_h = std::max<int>(1, static_cast<int>(base.bottom - base.top));
@@ -349,14 +466,16 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
     uint8_t* dst_base = res.image.bgra.data();
 
     if (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
-        const size_t row_bytes = static_cast<size_t>(w) * 4u;
         for (int y = 0; y < h; ++y) {
-            std::memcpy(dst_base + static_cast<size_t>(y) * row_bytes,
-                        src_base + static_cast<size_t>(y) * mapped.RowPitch,
-                        row_bytes);
+            const uint32_t* s = reinterpret_cast<const uint32_t*>(src_base + static_cast<size_t>(y) * mapped.RowPitch);
+            uint32_t* d = reinterpret_cast<uint32_t*>(dst_base + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u);
+            for (int x = 0; x < w; ++x) {
+                d[x] = s[x] | 0xFF000000u;
+            }
         }
     } else if (sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-        // Ultra-fast 64KB lookup table: zero floating-point math / zero std::pow per pixel!
+        // Lazy 64KB lookup table: computed only when an FP16 HDR surface is actually captured.
+        RebuildFp16Lut(sdr_white_nits_);
         const uint8_t* lut = fp16_to_srgb_lut_.data();
         for (int y = 0; y < h; ++y) {
             const uint16_t* s = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(y) * mapped.RowPitch);
@@ -380,15 +499,53 @@ CaptureFrameResult FastScreenCapturer::CaptureRectDxgi(HWND target_wnd, float w_
             }
         }
     } else if (sd.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-        for (int y = 0; y < h; ++y) {
-            const uint32_t* s = reinterpret_cast<const uint32_t*>(src_base + static_cast<size_t>(y) * mapped.RowPitch);
-            uint8_t* d = dst_base + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
-            for (int x = 0; x < w; ++x) {
-                const uint32_t p = s[x];
-                d[x * 4 + 0] = static_cast<uint8_t>(((p >> 20) & 0x3FFu) >> 2);
-                d[x * 4 + 1] = static_cast<uint8_t>(((p >> 10) & 0x3FFu) >> 2);
-                d[x * 4 + 2] = static_cast<uint8_t>((p & 0x3FFu) >> 2);
-                d[x * 4 + 3] = 255;
+        const bool is_pq_full = (output_color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        const bool is_pq_studio = (output_color_space_ == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
+        if (is_pq_full || is_pq_studio) {
+            RebuildPq10Lut(sdr_white_nits_, is_pq_studio);
+            const float* pq_lin = pq10_to_linear_lut_.data();
+            const uint8_t* lin_srgb = linear_to_srgb_lut_.data();
+            auto tonemap_srgb8 = [lin_srgb](float v) -> uint8_t {
+                if (v <= 0.0f) return 0;
+                if (v > 0.85f) {
+                    const float excess = v - 0.85f;
+                    v = 0.85f + (0.15f * excess) / (0.15f + excess);
+                }
+                const int idx = std::clamp(static_cast<int>(v * 4095.0f + 0.5f), 0, 4095);
+                return lin_srgb[static_cast<size_t>(idx)];
+            };
+            for (int y = 0; y < h; ++y) {
+                const uint32_t* s = reinterpret_cast<const uint32_t*>(src_base + static_cast<size_t>(y) * mapped.RowPitch);
+                uint8_t* d = dst_base + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t p = s[x];
+                    const float r2020 = pq_lin[p & 0x3FFu];
+                    const float g2020 = pq_lin[(p >> 10) & 0x3FFu];
+                    const float b2020 = pq_lin[(p >> 20) & 0x3FFu];
+                    // ITU-R BT.2020 linear -> BT.709/sRGB linear matrix
+                    const float r709 = 1.6604910f * r2020 - 0.5876411f * g2020 - 0.0728499f * b2020;
+                    const float g709 = -0.1245505f * r2020 + 1.1328999f * g2020 - 0.0083494f * b2020;
+                    const float b709 = -0.0181508f * r2020 - 0.1005789f * g2020 + 1.1187297f * b2020;
+                    d[x * 4 + 0] = tonemap_srgb8(b709);
+                    d[x * 4 + 1] = tonemap_srgb8(g709);
+                    d[x * 4 + 2] = tonemap_srgb8(r709);
+                    d[x * 4 + 3] = 255;
+                }
+            }
+        } else {
+            for (int y = 0; y < h; ++y) {
+                const uint32_t* s = reinterpret_cast<const uint32_t*>(src_base + static_cast<size_t>(y) * mapped.RowPitch);
+                uint8_t* d = dst_base + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t p = s[x];
+                    const uint32_t r10 = p & 0x3FFu;
+                    const uint32_t g10 = (p >> 10) & 0x3FFu;
+                    const uint32_t b10 = (p >> 20) & 0x3FFu;
+                    d[x * 4 + 0] = static_cast<uint8_t>((b10 * 255u + 511u) / 1023u);
+                    d[x * 4 + 1] = static_cast<uint8_t>((g10 * 255u + 511u) / 1023u);
+                    d[x * 4 + 2] = static_cast<uint8_t>((r10 * 255u + 511u) / 1023u);
+                    d[x * 4 + 3] = 255;
+                }
             }
         }
     } else {
@@ -408,7 +565,7 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
     CaptureFrameResult res{};
     res.used_dxgi = false;
 
-    HMONITOR mon = target_wnd
+    HMONITOR mon = (target_wnd && IsWindow(target_wnd))
                        ? MonitorFromWindow(target_wnd, MONITOR_DEFAULTTONEAREST)
                        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
@@ -418,12 +575,7 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
         return res;
     }
 
-    RECT base = mi.rcMonitor;
-    RECT wnd_rect{};
-    if (target_wnd && IsWindow(target_wnd) && GetWindowRect(target_wnd, &wnd_rect)) {
-        RECT inter{};
-        if (IntersectRect(&inter, &wnd_rect, &mi.rcMonitor)) base = inter;
-    }
+    const RECT base = ResolveTargetCaptureRect(target_wnd, mi.rcMonitor);
 
     const int base_w = std::max<int>(1, static_cast<int>(base.right - base.left));
     const int base_h = std::max<int>(1, static_cast<int>(base.bottom - base.top));
@@ -480,69 +632,205 @@ CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd,
 }
 
 CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd, CaptureBackend backend) {
+    CaptureFrameResult res{};
     if (backend == CaptureBackend::GdiSafe) {
-        return CaptureRectGdi(target_wnd, 1.0f, 1.0f);
+        res = CaptureRectGdi(target_wnd, 1.0f, 1.0f);
+    } else {
+        auto r = CaptureRectDxgi(target_wnd, 1.0f, 1.0f, 80);
+        res = r.ok ? std::move(r) : CaptureRectGdi(target_wnd, 1.0f, 1.0f);
     }
-    auto r = CaptureRectDxgi(target_wnd, 1.0f, 1.0f, 80);
-    if (r.ok) return r;
-    return CaptureRectGdi(target_wnd, 1.0f, 1.0f);
+
+    // Memory hygiene: release oversized full-frame DIB / staging texture immediately after a rare full-screen scan
+    // so 4+6 Loadout mode never keeps ~33-66 MB allocated indefinitely.
+    if (static_cast<int64_t>(gdi_w_) * static_cast<int64_t>(gdi_h_) >= 1280LL * 720LL) {
+        ReleaseGdiCache();
+    }
+    if (static_cast<int64_t>(staging_w_) * static_cast<int64_t>(staging_h_) >= 1280LL * 720LL) {
+        staging_tex_.Reset();
+        staging_w_ = 0;
+        staging_h_ = 0;
+        staging_fmt_ = DXGI_FORMAT_UNKNOWN;
+    }
+    return res;
 }
 
 bool FastScreenCapturer::SavePng(const BgraImage& img, const std::filesystem::path& path, std::string& err_out) {
+    err_out.clear();
     if (!wic_factory_ || img.Empty()) {
         err_out = "WIC unavailable or empty image";
         return false;
     }
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    if (!path.parent_path().empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            err_out = "create_directories failed (" + WideToUtf8(path.parent_path().wstring()) +
+                      "): code=" + std::to_string(ec.value());
+            return false;
+        }
+    }
 
-    ComPtr<IWICStream> stream;
-    if (FAILED(wic_factory_->CreateStream(&stream))) return false;
-    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
+    const std::filesystem::path tmp_path(path.wstring() + L".tmp");
+    const std::string utf8_path = WideToUtf8(path.wstring());
+    const std::string utf8_tmp = WideToUtf8(tmp_path.wstring());
 
-    ComPtr<IWICBitmapEncoder> enc;
-    if (FAILED(wic_factory_->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc))) return false;
-    if (FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
+    {
+        ComPtr<IWICStream> stream;
+        HRESULT hr = wic_factory_->CreateStream(&stream);
+        if (FAILED(hr)) {
+            err_out = "WIC CreateStream failed: " + HrHex(hr);
+            return false;
+        }
+        hr = stream->InitializeFromFilename(tmp_path.c_str(), GENERIC_WRITE);
+        if (FAILED(hr)) {
+            err_out = "WIC InitializeFromFilename failed (" + utf8_tmp + "): " + HrHex(hr);
+            return false;
+        }
 
-    ComPtr<IWICBitmapFrameEncode> frame;
-    if (FAILED(enc->CreateNewFrame(&frame, nullptr))) return false;
-    if (FAILED(frame->Initialize(nullptr))) return false;
-    if (FAILED(frame->SetSize(static_cast<UINT>(img.width), static_cast<UINT>(img.height)))) return false;
+        ComPtr<IWICBitmapEncoder> enc;
+        hr = wic_factory_->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc);
+        if (FAILED(hr)) {
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC CreateEncoder failed: " + HrHex(hr);
+            return false;
+        }
+        hr = enc->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        if (FAILED(hr)) {
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Encoder Initialize failed: " + HrHex(hr);
+            return false;
+        }
 
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-    if (FAILED(frame->SetPixelFormat(&fmt))) return false;
-    if (FAILED(frame->WritePixels(static_cast<UINT>(img.height), static_cast<UINT>(img.width) * 4u,
-                                  static_cast<UINT>(img.bgra.size()),
-                                  const_cast<BYTE*>(img.bgra.data())))) return false;
-    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return false;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        hr = enc->CreateNewFrame(&frame, nullptr);
+        if (FAILED(hr)) {
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC CreateNewFrame failed: " + HrHex(hr);
+            return false;
+        }
+        hr = frame->Initialize(nullptr);
+        if (FAILED(hr)) {
+            frame.Reset();
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Frame Initialize failed: " + HrHex(hr);
+            return false;
+        }
+        hr = frame->SetSize(static_cast<UINT>(img.width), static_cast<UINT>(img.height));
+        if (FAILED(hr)) {
+            frame.Reset();
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Frame SetSize failed: " + HrHex(hr);
+            return false;
+        }
+
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        hr = frame->SetPixelFormat(&fmt);
+        if (FAILED(hr)) {
+            frame.Reset();
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Frame SetPixelFormat failed: " + HrHex(hr);
+            return false;
+        }
+        hr = frame->WritePixels(static_cast<UINT>(img.height), static_cast<UINT>(img.width) * 4u,
+                                static_cast<UINT>(img.bgra.size()),
+                                const_cast<BYTE*>(img.bgra.data()));
+        if (FAILED(hr)) {
+            frame.Reset();
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Frame WritePixels failed: " + HrHex(hr);
+            return false;
+        }
+        hr = frame->Commit();
+        if (FAILED(hr)) {
+            frame.Reset();
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Frame Commit failed: " + HrHex(hr);
+            return false;
+        }
+        hr = enc->Commit();
+        if (FAILED(hr)) {
+            frame.Reset();
+            enc.Reset();
+            stream.Reset();
+            DeleteFileW(tmp_path.c_str());
+            err_out = "WIC Encoder Commit failed: " + HrHex(hr);
+            return false;
+        }
+    }
+
+    if (!MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD gle = GetLastError();
+        DeleteFileW(tmp_path.c_str());
+        err_out = "MoveFileExW failed (" + utf8_path + "): win32=" + std::to_string(gle);
+        return false;
+    }
     return true;
 }
 
 bool FastScreenCapturer::LoadPng(const std::filesystem::path& path, BgraImage& out_img, std::string& err_out) {
+    err_out.clear();
     if (!wic_factory_) {
         err_out = "WIC unavailable";
         return false;
     }
+    const std::string utf8_path = WideToUtf8(path.wstring());
+
     ComPtr<IWICBitmapDecoder> dec;
-    if (FAILED(wic_factory_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                       WICDecodeMetadataCacheOnDemand, &dec))) {
-        err_out = "Cannot decode PNG";
+    HRESULT hr = wic_factory_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                         WICDecodeMetadataCacheOnDemand, &dec);
+    if (FAILED(hr)) {
+        err_out = "Cannot decode PNG (" + utf8_path + "): " + HrHex(hr);
         return false;
     }
     ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(dec->GetFrame(0, &frame))) return false;
+    hr = dec->GetFrame(0, &frame);
+    if (FAILED(hr)) {
+        err_out = "WIC GetFrame failed (" + utf8_path + "): " + HrHex(hr);
+        return false;
+    }
     ComPtr<IWICFormatConverter> conv;
-    if (FAILED(wic_factory_->CreateFormatConverter(&conv))) return false;
-    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
-                                nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    hr = wic_factory_->CreateFormatConverter(&conv);
+    if (FAILED(hr)) {
+        err_out = "WIC CreateFormatConverter failed: " + HrHex(hr);
+        return false;
+    }
+    hr = conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                          nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        err_out = "WIC FormatConverter Initialize failed (" + utf8_path + "): " + HrHex(hr);
+        return false;
+    }
     UINT w = 0, h = 0;
-    conv->GetSize(&w, &h);
-    if (w == 0 || h == 0 || w > 8192 || h > 8192) return false;
+    hr = conv->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0 || w > 8192 || h > 8192) {
+        err_out = "Invalid PNG dimensions (" + utf8_path + "): " + std::to_string(w) + "x" + std::to_string(h);
+        return false;
+    }
     out_img.width = static_cast<int>(w);
     out_img.height = static_cast<int>(h);
     out_img.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-    return SUCCEEDED(conv->CopyPixels(nullptr, w * 4u, static_cast<UINT>(out_img.bgra.size()),
-                                      out_img.bgra.data()));
+    hr = conv->CopyPixels(nullptr, w * 4u, static_cast<UINT>(out_img.bgra.size()), out_img.bgra.data());
+    if (FAILED(hr)) {
+        out_img = {};
+        err_out = "WIC CopyPixels failed (" + utf8_path + "): " + HrHex(hr);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace hd2

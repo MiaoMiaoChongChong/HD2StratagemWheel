@@ -82,7 +82,8 @@ Write-Host "[build] vcvars : $vcvars"
 Write-Host "[build] WinSDK : $sdkRoot ($sdkVer)"
 Write-Host "[build] Config : $Config"
 
-$cmd = "call `"$vcvars`" >nul && set `"INCLUDE=!INCLUDE!;$incAdd`" && set `"LIB=!LIB!;$libAdd`" && set `"PATH=!PATH!;$binAdd`" && cmake -S `"$RootDir`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config && cmake --build `"$BuildDir`""
+$acp = [System.Text.Encoding]::Default.CodePage
+$cmd = "chcp $acp >nul && call `"$vcvars`" >nul && set `"INCLUDE=!INCLUDE!;$incAdd`" && set `"LIB=!LIB!;$libAdd`" && set `"PATH=!PATH!;$binAdd`" && cmake -S `"$RootDir`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config && cmake --build `"$BuildDir`""
 
 cmd /v:on /c $cmd
 if ($LASTEXITCODE -ne 0) {

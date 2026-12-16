@@ -44,6 +44,7 @@ public:
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    bool CreateRenderTargetAndBrushes();
     bool EnsureBackbuffer();
     void ReleaseBackbuffer();
     bool PaintToBackbuffer(const CrosshairConfig& cfg);
@@ -60,6 +61,7 @@ private:
     bool alpha_visible_ = false;
     bool surface_painted_ = false;
     bool geometry_dirty_ = true;
+    BYTE last_const_alpha_ = 0;
     DWORD last_ulw_error_ = 0;
 
     int win_x_ = 0;

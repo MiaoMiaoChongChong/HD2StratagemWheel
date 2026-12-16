@@ -8,9 +8,10 @@
 #include <windows.h>
 #include <wrl/client.h>
 
-#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace hd2 {
 
@@ -55,16 +56,28 @@ private:
     bool EnsureStaging(int w, int h, DXGI_FORMAT fmt, std::string& err_out);
     bool EnsureGdiBuffer(HDC screen_dc, int w, int h);
     void RebuildFp16Lut(float sdr_white_nits);
+    void RebuildPq10Lut(float sdr_white_nits, bool studio_range);
     float QuerySdrWhiteLevelNits(const std::wstring& gdi_device_name) const;
+    static RECT ResolveTargetCaptureRect(HWND target_wnd, const RECT& monitor_rect);
 
     CaptureFrameResult CaptureRectDxgi(HWND target_wnd, float w_ratio, float h_ratio, UINT timeout_ms);
     CaptureFrameResult CaptureRectGdi(HWND target_wnd, float w_ratio, float h_ratio);
 
     HMONITOR current_monitor_ = nullptr;
+    std::wstring current_monitor_device_;
     RECT monitor_rect_{};
+    DXGI_COLOR_SPACE_TYPE output_color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     float sdr_white_nits_ = 240.0f;
+    uint64_t last_sdr_white_query_ms_ = 0;
+    bool dxgi_has_valid_frame_ = false;
+
+    // Lazy-initialized HDR LUTs: allocated & computed only on first HDR DXGI capture.
     float lut_built_for_nits_ = -1.0f;
-    std::array<uint8_t, 65536> fp16_to_srgb_lut_{};
+    std::vector<uint8_t> fp16_to_srgb_lut_;
+    float pq_lut_built_for_nits_ = -1.0f;
+    bool pq_lut_studio_range_ = false;
+    std::vector<float> pq10_to_linear_lut_;
+    std::vector<uint8_t> linear_to_srgb_lut_;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;

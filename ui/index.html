@@ -130,6 +130,29 @@
     background: #64748b;
   }
   .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.warn { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .gp-status-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .tip-card {
+    border-color: rgba(71, 184, 245, 0.35);
+    background: rgba(71, 184, 245, 0.05);
+  }
+  .tip-card h3 { color: var(--blue); }
+  .tip-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: #cbd5e1;
+  }
   main {
     flex: 1;
     overflow-y: auto;
@@ -227,8 +250,20 @@
     font-weight: 700;
   }
   .btn.primary:hover { filter: brightness(1.06); color: #0b0e14; }
+  .btn.primary.dirty {
+    box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.45), 0 0 12px rgba(250, 204, 21, 0.25);
+  }
   .btn.danger { border-color: rgba(242, 87, 71, 0.5); color: var(--red); }
   .btn.danger:hover { background: rgba(242, 87, 71, 0.12); }
+  .btn.danger.confirm-armed {
+    background: rgba(242, 87, 71, 0.28);
+    border-color: var(--red);
+    color: #fff;
+    font-weight: 700;
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  input[type="range"]:disabled { opacity: 0.32; cursor: not-allowed; }
+  .dimmed { opacity: 0.38; }
   .key-btn {
     min-width: 122px;
     text-align: center;
@@ -384,6 +419,455 @@
     border-radius: 8px;
     padding: 8px 10px;
   }
+  .warning-card {
+    border-color: rgba(250, 204, 21, 0.65);
+    background: rgba(250, 204, 21, 0.07);
+  }
+  .warning-card.severe {
+    border-color: rgba(242, 87, 71, 0.78);
+    background: rgba(242, 87, 71, 0.09);
+  }
+  .warning-card.severe h3 { color: var(--red); }
+  .warning-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .warning-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text);
+  }
+  .warning-item .warn-tag {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    margin-top: 2px;
+  }
+  .warn-tag.severe { background: rgba(242, 87, 71, 0.22); color: var(--red); }
+  .warn-tag.amber { background: rgba(250, 204, 21, 0.2); color: var(--gold); }
+  .info-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .info-chip.ok {
+    color: var(--green);
+    border-color: rgba(82, 217, 117, 0.35);
+    background: rgba(82, 217, 117, 0.08);
+  }
+  .info-chip.warn {
+    color: var(--red);
+    border-color: rgba(242, 87, 71, 0.45);
+    background: rgba(242, 87, 71, 0.1);
+  }
+  .conflict-banner {
+    display: none;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(250, 204, 21, 0.55);
+    background: rgba(250, 204, 21, 0.1);
+    color: #fde68a;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .progress-wrap {
+    margin: 10px 0 4px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+  }
+  .progress-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .progress-track {
+    height: 6px;
+    border-radius: 99px;
+    background: #0d121b;
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #eab308, #facc15);
+    transition: width 0.2s ease;
+  }
+  .progress-fill.indeterminate {
+    animation: progressPulse 1.1s ease-in-out infinite alternate;
+  }
+  @keyframes progressPulse {
+    from { opacity: 0.45; }
+    to { opacity: 1; }
+  }
+  .auto-equip-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 10px 0 6px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(250, 204, 21, 0.55);
+    background: rgba(250, 204, 21, 0.1);
+    color: #fde68a;
+    font-size: 12.5px;
+  }
+  .dot.active-pulse {
+    background: var(--gold);
+    box-shadow: 0 0 8px var(--gold);
+    animation: progressPulse 0.85s ease-in-out infinite alternate;
+  }
+  .universal-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 13px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--green);
+    background: rgba(82, 217, 117, 0.11);
+    border: 1px solid rgba(82, 217, 117, 0.45);
+    margin-bottom: 14px;
+  }
+  .ae-preset-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .ae-preset-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1.5px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.12s;
+  }
+  .ae-preset-pill:hover {
+    border-color: rgba(250, 204, 21, 0.55);
+  }
+  .ae-preset-pill.active {
+    border-color: var(--gold);
+    background: rgba(250, 204, 21, 0.11);
+    color: var(--gold);
+    box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.22);
+  }
+  .ae-preset-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ae-mini-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: rgba(139, 151, 171, 0.2);
+    border: 1px solid rgba(139, 151, 171, 0.45);
+  }
+  .ae-mini-dot.red { background: var(--red); border-color: var(--red); }
+  .ae-mini-dot.blue { background: var(--blue); border-color: var(--blue); }
+  .ae-mini-dot.green { background: var(--green); border-color: var(--green); }
+  .ae-mini-dot.yellow { background: var(--yellow); border-color: var(--yellow); }
+  .ae-quick-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(39, 49, 69, 0.55);
+  }
+  .ae-slots-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 960px) {
+    .ae-slots-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  .ae-slot-card {
+    position: relative;
+    background: var(--panel-2);
+    border: 1.5px solid var(--border);
+    border-top-width: 3px;
+    border-radius: 10px;
+    padding: 11px 12px 12px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 116px;
+    transition: all 0.13s;
+  }
+  .ae-slot-card:hover {
+    border-color: rgba(250, 204, 21, 0.6);
+    transform: translateY(-1px);
+  }
+  .ae-slot-card.empty {
+    border-style: dashed;
+    border-top-style: dashed;
+    border-top-width: 1.5px;
+    background: rgba(26, 33, 48, 0.55);
+  }
+  .ae-slot-card.color-red { border-top-color: var(--red); }
+  .ae-slot-card.color-blue { border-top-color: var(--blue); }
+  .ae-slot-card.color-green { border-top-color: var(--green); }
+  .ae-slot-card.color-yellow { border-top-color: var(--yellow); }
+  .ae-slot-card.picking {
+    border-color: var(--gold);
+    border-style: solid;
+    background: rgba(250, 204, 21, 0.08);
+    box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.25);
+  }
+  .ae-slot-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .ae-slot-num {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--gold);
+    letter-spacing: 0.3px;
+  }
+  .ae-slot-clear {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    transition: all 0.12s;
+  }
+  .ae-slot-clear:hover {
+    color: var(--red);
+    border-color: rgba(242, 87, 71, 0.5);
+    background: rgba(242, 87, 71, 0.12);
+  }
+  .ae-slot-name {
+    font-weight: 700;
+    font-size: 13.5px;
+    line-height: 1.35;
+    color: var(--text);
+    word-break: break-word;
+  }
+  .ae-slot-sub {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.3;
+    word-break: break-word;
+  }
+  .ae-slot-empty-hint {
+    margin: auto 0;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 10px 0;
+  }
+  .ae-slot-arrows {
+    margin-top: auto;
+    font-size: 12px;
+    letter-spacing: 1.5px;
+  }
+  .ae-picker-drawer {
+    display: none;
+    margin-top: 14px;
+    padding: 14px;
+    border-radius: 10px;
+    background: #10151f;
+    border: 1.5px solid rgba(250, 204, 21, 0.45);
+  }
+  .ae-picker-drawer.open {
+    display: block;
+  }
+  .ae-picker-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .ae-picker-title {
+    font-weight: 700;
+    font-size: 13.5px;
+    color: var(--gold);
+  }
+  .ae-picker-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .ae-picker-search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 220px;
+  }
+  .ae-picker-search-wrap input {
+    flex: 1;
+    min-width: 0;
+  }
+  .ae-filter-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .ae-filter-pill {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    transition: all 0.12s;
+  }
+  .ae-filter-pill:hover {
+    color: var(--text);
+    border-color: rgba(250, 204, 21, 0.45);
+  }
+  .ae-filter-pill.active {
+    background: var(--gold-dim);
+    border-color: var(--gold);
+    color: var(--gold);
+  }
+  .ae-filter-pill.pill-red.active {
+    background: rgba(242, 87, 71, 0.18);
+    border-color: var(--red);
+    color: var(--red);
+  }
+  .ae-filter-pill.pill-blue.active {
+    background: rgba(71, 184, 245, 0.18);
+    border-color: var(--blue);
+    color: var(--blue);
+  }
+  .ae-filter-pill.pill-green.active {
+    background: rgba(82, 217, 117, 0.18);
+    border-color: var(--green);
+    color: var(--green);
+  }
+  .ae-picker-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 8px;
+    max-height: 300px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .ae-pick-item {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-left-width: 3px;
+    border-radius: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    text-align: left;
+    color: var(--text);
+    transition: all 0.11s;
+  }
+  .ae-pick-item:hover {
+    border-color: rgba(250, 204, 21, 0.65);
+    background: var(--panel-2);
+  }
+  .ae-pick-item.color-red { border-left-color: var(--red); }
+  .ae-pick-item.color-blue { border-left-color: var(--blue); }
+  .ae-pick-item.color-green { border-left-color: var(--green); }
+  .ae-pick-item.in-current {
+    border-color: var(--gold);
+    background: rgba(250, 204, 21, 0.11);
+  }
+  .ae-pick-item.in-other {
+    border-color: rgba(82, 217, 117, 0.45);
+    background: rgba(82, 217, 117, 0.06);
+  }
+  .ae-pick-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .ae-pick-name {
+    font-weight: 600;
+    font-size: 12.5px;
+    line-height: 1.3;
+    word-break: break-word;
+  }
+  .ae-pick-sub {
+    font-size: 10.5px;
+    color: var(--muted);
+    line-height: 1.25;
+  }
+  .ae-pick-arrows {
+    font-size: 11.5px;
+    letter-spacing: 1.2px;
+  }
+  .ae-picked-tag {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(250, 204, 21, 0.2);
+    color: var(--gold);
+  }
+  .ae-picked-tag.other {
+    background: rgba(82, 217, 117, 0.18);
+    color: var(--green);
+  }
+  .ae-picker-empty {
+    grid-column: 1 / -1;
+    padding: 20px 10px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
 </style>
 </head>
 <body>
@@ -399,7 +883,9 @@
     <button class="nav-btn active" onclick="switchTab('overview', this)" data-i18n="navOverview">总览与实时状态</button>
     <button class="nav-btn" onclick="switchTab('wheel', this)" data-i18n="navWheel">轮盘与按键习惯</button>
     <button class="nav-btn" onclick="switchTab('slots', this)" data-i18n="navSlots">4+6 槽位与热键</button>
+    <button class="nav-btn" onclick="switchTab('autoequip', this)" data-i18n="navAutoEquip">空投舱自动配装</button>
     <button class="nav-btn" onclick="switchTab('crosshair', this)" data-i18n="navCrosshair">辅助准星 (可选)</button>
+    <button class="nav-btn" onclick="switchTab('gamepad', this)" data-i18n="navGamepad">手柄支持 (XInput)</button>
     <button class="nav-btn" onclick="switchTab('library', this)" data-i18n="navLibrary">战备库与 Wiki 同步</button>
     <div class="sidebar-footer">
       <div class="lang-switch" role="group" aria-label="Language">
@@ -409,7 +895,7 @@
       <div class="pill-status"><span id="gameDot" class="dot"></span><span id="gameStatusText">等待游戏前台</span></div>
       <div class="pill-status"><span id="elevBadge" style="color:var(--muted);font-weight:600">权</span><span id="elevStatusText">标准权限</span></div>
       <div class="pill-status"><span id="dbBadgeLabel" style="color:var(--gold);font-weight:600">库</span><span id="dbCountText">0 条战备</span></div>
-      <button class="btn" onclick="postNative({type:'preview_wheel'})" data-i18n="btnPreview">预览轮盘效果</button>
+      <button class="btn" onclick="previewWheel()" data-i18n="btnPreview">预览轮盘效果</button>
       <button class="btn danger" onclick="postNative({type:'quit'})" data-i18n="btnQuit">退出程序</button>
     </div>
   </aside>
@@ -418,10 +904,18 @@
     <!-- TAB 1: OVERVIEW -->
     <section id="tab-overview" class="tab active">
       <h2 data-i18n="overviewTitle">总览与实时识别状态</h2>
+      <div id="hd2WarningCard" class="card warning-card" style="display:none;">
+        <h3 id="hd2WarningTitle" style="margin-bottom:8px;"></h3>
+        <div id="hd2WarningBody" class="warning-list"></div>
+      </div>
+
       <div class="card">
         <h3>
           <span data-i18n="hudCardTitle">最近一次战局 HUD 实时识别结果</span>
-          <span id="hudTimingText" style="color:var(--muted);font-weight:400;font-size:12px;">尚未在战局触发识别</span>
+          <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+            <span id="hd2SettingsBadge" class="info-chip" style="display:none;"></span>
+            <span id="hudTimingText" style="color:var(--muted);font-weight:400;font-size:12px;">尚未在战局触发识别</span>
+          </span>
         </h3>
         <div id="hudItemsBox" class="hud-chip-grid">
           <div style="color:var(--muted);grid-column:1 / -1;" data-i18n="hudEmptyHint">进入游戏按呼出键（默认左 Ctrl）后，此处将显示从左上角 HUD 实时识别出的全部可用战备与双向校验状态。</div>
@@ -474,8 +968,9 @@
     <section id="tab-wheel" class="tab">
       <h2>
         <span data-i18n="wheelTabTitle">轮盘与操作习惯设置</span>
-        <button class="btn primary" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
+        <button class="btn primary js-save-btn" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
       </h2>
+      <div id="hotkeyConflictBanner" class="conflict-banner js-hotkey-conflict-banner"></div>
 
       <div class="card">
         <h3><span>界面语言 / Language</span></h3>
@@ -566,14 +1061,14 @@
         <div class="row">
           <div class="row-label"><div class="name" data-i18n="keyTimingName">单键按压时长 / 键间间隔（ms）</div><div class="sub" data-i18n="keyTimingSub">默认 30ms / 30ms（已在 4K 实机验证 100% 稳定）</div></div>
           <div style="display:flex;gap:8px;align-items:center;">
-            <input id="inpHoldMs" type="number" min="12" max="150" style="width:74px" onchange="markDirty()" />
+            <input id="inpHoldMs" type="number" min="12" max="150" style="width:74px" oninput="markDirty()" onchange="markDirty()" />
             <span style="color:var(--muted)">/</span>
-            <input id="inpGapMs" type="number" min="12" max="150" style="width:74px" onchange="markDirty()" />
+            <input id="inpGapMs" type="number" min="12" max="150" style="width:74px" oninput="markDirty()" onchange="markDirty()" />
           </div>
         </div>
         <div class="row">
           <div class="row-label"><div class="name" data-i18n="hudDelayName">HUD 展开后等待抓帧延迟（ms）</div><div class="sub" data-i18n="hudDelaySub">按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 160ms</div></div>
-          <input id="inpHudDelay" type="number" min="50" max="500" style="width:86px" onchange="markDirty()" />
+          <input id="inpHudDelay" type="number" min="50" max="500" style="width:86px" oninput="markDirty()" onchange="markDirty()" />
         </div>
       </div>
 
@@ -661,8 +1156,8 @@
             <div class="name"><span data-i18n="scalePrefix">轮盘缩放：</span><span id="lblScale">1.00</span>x / <span data-i18n="opacityPrefix">不透明度：</span><span id="lblOpacity">88</span>%</div>
           </div>
           <div style="display:flex;gap:12px;align-items:center;">
-            <input id="rngScale" type="range" min="0.7" max="1.5" step="0.05" style="width:110px" oninput="document.getElementById('lblScale').textContent=Number(this.value).toFixed(2);markDirty()" />
-            <input id="rngOpacity" type="range" min="0.4" max="1.0" step="0.02" style="width:110px" oninput="document.getElementById('lblOpacity').textContent=Math.round(this.value*100);markDirty()" />
+            <input id="rngScale" type="range" min="0.65" max="1.60" step="0.05" style="width:110px" oninput="document.getElementById('lblScale').textContent=Number(this.value).toFixed(2);markDirty()" />
+            <input id="rngOpacity" type="range" min="0.35" max="1.00" step="0.01" style="width:110px" oninput="document.getElementById('lblOpacity').textContent=Math.round(this.value*100);markDirty()" />
           </div>
         </div>
       </div>
@@ -672,15 +1167,20 @@
     <section id="tab-slots" class="tab">
       <h2>
         <span data-i18n="slotsTabTitle">4 自己携带 + 6 自定义孔位</span>
-        <button class="btn primary" onclick="saveConfig()" data-i18n="saveSlotsBtn">保存槽位配置</button>
+        <button class="btn primary js-save-btn" onclick="saveConfig()" data-i18n="saveSlotsBtn">保存槽位配置</button>
       </h2>
+      <div id="hotkeyConflictBannerSlots" class="conflict-banner js-hotkey-conflict-banner"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">
+        <input id="inpSlotSearch" type="text" data-i18n-placeholder="slotSearchPlaceholder" placeholder="快速筛选下方 4+6 槽位下拉选项（名称或方向码，如 500、炮台、URDDD）..." style="flex:1;" oninput="renderSlots()" />
+        <button id="btnClearSlotSearch" class="btn" style="display:none;" onclick="clearSlotSearch()" data-i18n="btnClearKey">清空</button>
+      </div>
 
       <div class="card">
         <h3>
           <span data-i18n="loadoutCardTitle">4 个自己携带战备槽位（4+6 模式下填入轮盘 1~4 号位）</span>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn" onclick="postNative({type:'sync_loadout_from_hud'})" data-i18n="syncLoadoutBtn">从最近战局自动填入</button>
-            <button class="btn" onclick="triggerWikiIconsFetch()" data-i18n="fetchWikiIconsShortBtn">拉取 Wiki 图标</button>
+            <button class="btn" onclick="syncLoadoutFromHud()" data-i18n="syncLoadoutBtn">从最近战局自动填入</button>
+            <button id="btnFetchWikiIconsShort" class="btn" onclick="triggerWikiIconsFetch()" data-i18n="fetchWikiIconsShortBtn">拉取 Wiki 图标</button>
             <button class="btn" onclick="postNative({type:'clear_loadout_calibration'})" data-i18n="resetCalibBtn">重置选装标定</button>
             <button class="btn danger" onclick="postNative({type:'clear_icon_cache'})" data-i18n="clearIconCacheBtn">清理图标缓存</button>
           </div>
@@ -704,15 +1204,140 @@
       </div>
     </section>
 
+    <!-- TAB 3B: HELLPOD LOADOUT AUTO-EQUIP -->
+    <section id="tab-autoequip" class="tab">
+      <h2>
+        <span data-i18n="autoEquipTabTitle">空投舱自动配装</span>
+        <button class="btn primary js-save-btn" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
+      </h2>
+      <div class="universal-badge">
+        <span class="dot ok"></span>
+        <span data-i18n="aeUniversalBadge">全轮盘模式通用（含实时全识别模式）</span>
+      </div>
+      <div id="hotkeyConflictBannerAutoEquip" class="conflict-banner js-hotkey-conflict-banner"></div>
+      <div id="autoEquipBanner" class="auto-equip-banner" style="display:none;">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+          <span class="dot active-pulse"></span>
+          <span id="autoEquipStatusText" style="overflow:hidden;text-overflow:ellipsis;"></span>
+        </div>
+        <button id="btnCancelAutoEquip" class="btn danger" onclick="cancelLoadoutEquip()" data-i18n="btnCancelAutoEquip">中止配装</button>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span data-i18n="aePresetsCardTitle">空投舱配装预设（多套方案一键切换）</span>
+          <span id="aeIconReadyChip" class="info-chip">
+            <span id="aeIconReadyDot" class="dot"></span>
+            <span id="aeIconReadyText"></span>
+          </span>
+        </h3>
+        <div id="aePresetList" class="ae-preset-pills"></div>
+        <div class="inline-form" style="margin-top:0;">
+          <input id="inpLoadoutPresetName" type="text" data-i18n-placeholder="aePresetNamePlaceholder" placeholder="输入配装预设名（如：虫族火海 / 机器人反重甲）" style="flex:1;min-width:190px;" />
+          <button id="btnCreateLoadoutPreset" class="btn primary" onclick="createLoadoutPreset()" data-i18n="btnCreateLoadoutPreset">新建预设</button>
+          <button id="btnRenameLoadoutPreset" class="btn" onclick="renameActiveLoadoutPreset()" data-i18n="btnRenameLoadoutPreset">重命名当前</button>
+          <button id="btnDeleteLoadoutPreset" class="btn danger" onclick="deleteActiveLoadoutPreset()" data-i18n="btnDeleteLoadoutPreset">删除当前</button>
+        </div>
+        <div class="ae-quick-actions">
+          <button class="btn" onclick="importHudToLoadoutPreset()" data-i18n="btnImportHudToPreset">从最近战局导入 4 槽</button>
+          <button class="btn" onclick="syncLoadoutPresetTo46()" data-i18n="btnSyncPresetTo46">同步到 4+6 携带槽</button>
+          <button id="btnFetchWikiIconsAutoEquip" class="btn" onclick="triggerWikiIconsFetch()" data-i18n="fetchWikiIconsBtn">拉取缺失 Wiki 图标</button>
+          <button id="btnCancelWikiIconsAutoEquip" class="btn danger" style="display:none;" onclick="cancelWikiIconsFetch()" data-i18n="btnCancel">取消</button>
+        </div>
+        <div id="aeWikiIconsProgressWrap" class="progress-wrap" style="display:none;">
+          <div class="progress-meta">
+            <span id="aeWikiIconsProgressText"></span>
+            <span id="aeWikiIconsProgressPct" style="font-family:Consolas,monospace;color:var(--gold);">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="aeWikiIconsProgressBar" class="progress-fill" style="width:0%;"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span><span data-i18n="aeSlotsCardTitlePrefix">当前配装方案：</span><span id="aeActivePresetTitle" style="color:var(--text);"></span></span>
+          <span id="aeSlotsFilledBadge" class="info-chip">0 / 4</span>
+        </h3>
+        <div style="font-size:12px;color:var(--muted);margin:-4px 0 12px;" data-i18n="aeSlotsCardHint">点击任意槽位卡片打开战备搜索器，支持中英文名与方向码即时筛选，点选后自动跳至下一个空槽。</div>
+        <div id="aeSlotsGrid" class="ae-slots-grid"></div>
+        <div id="aePickerDrawer" class="ae-picker-drawer">
+          <div class="ae-picker-header">
+            <span id="aePickerTitle" class="ae-picker-title"></span>
+            <button id="btnCloseAePicker" class="btn" style="padding:4px 10px;font-size:12px;" onclick="closeAePicker()" data-i18n="aeBtnClosePicker">收起</button>
+          </div>
+          <div class="ae-picker-controls">
+            <div class="ae-picker-search-wrap">
+              <input id="inpAePickerSearch" type="text" data-i18n-placeholder="aePickerSearchPlaceholder" placeholder="搜索战备（支持中文、英文、ID 或方向码，如 500、炮台、URDDD、机炮、补给背包）..." oninput="renderAePickerGrid()" />
+              <button id="btnClearAeSearch" class="btn" style="display:none;padding:5px 9px;font-size:12px;" onclick="clearAePickerSearch()" data-i18n="btnClearKey">清空</button>
+            </div>
+            <div id="aePickerColorPills" class="ae-filter-pills">
+              <button class="ae-filter-pill active" data-ae-color="" onclick="setAePickerColor('')" data-i18n="aeFilterAll">全部</button>
+              <button class="ae-filter-pill pill-red" data-ae-color="red" onclick="setAePickerColor('red')" data-i18n="filterRed">进攻 (红)</button>
+              <button class="ae-filter-pill pill-blue" data-ae-color="blue" onclick="setAePickerColor('blue')" data-i18n="filterBlue">支援 (蓝)</button>
+              <button class="ae-filter-pill pill-green" data-ae-color="green" onclick="setAePickerColor('green')" data-i18n="filterGreen">防御 (绿)</button>
+            </div>
+          </div>
+          <div id="aePickerGrid" class="ae-picker-grid"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span data-i18n="aeSettingsCardTitle">自动配装热键与执行设置</span>
+          <button class="btn primary js-save-btn" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
+        </h3>
+        <div class="row" style="padding-top:0;">
+          <div class="row-label">
+            <div class="name" data-i18n="loadoutEquipName">空投舱一键自动配装热键（默认 F9）</div>
+            <div class="sub" data-i18n="loadoutEquipSub">按上方当前配装预设的 4 个战备自动查找并点选空投舱槽位，支持键盘或鼠标中键/侧键（可清空解绑）</div>
+          </div>
+          <div class="key-group">
+            <button id="btnLoadoutEquipKey" class="key-btn" onclick="startRecordKey('loadout_equip_hotkey_vk', this, -1, true)">F9</button>
+            <button class="btn-clear-key" onclick="clearOptionalKey('loadout_equip_hotkey_vk')" data-i18n="btnClearKey">清空</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="loadoutEquipDelayName">配装点击/滚轮间隔 (ms)</div>
+            <div class="sub" data-i18n="loadoutEquipDelaySub">每次点选槽位或滚轮翻页后的等待时间（80~500ms，默认 180ms；帧率较低或动画偏慢时可适当调大）</div>
+          </div>
+          <input id="inpLoadoutEquipDelay" type="number" min="80" max="500" value="180" style="width:86px" oninput="markDirty()" onchange="markDirty()" />
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="loadoutEquipDebugName">保存自动配装诊断截图（排查图标匹配与滚动）</div>
+            <div class="sub" data-i18n="loadoutEquipDebugSub">开启后每次执行自动配装会保存槽位识别与匹配诊断截图到 debug_captures/，方便定位匹配问题（切换即生效）</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn" onclick="postNative({type:'open_debug_captures_dir'})" data-i18n="openDebugCapturesDirBtn">打开截图目录</button>
+            <input id="chkLoadoutEquipDebug" type="checkbox" onchange="saveConfig()" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card tip-card">
+        <h3><span data-i18n="loadoutEquipTipTitle">空投舱自动配装使用指南</span></h3>
+        <ul class="tip-list">
+          <li data-i18n="loadoutEquipTip1">全轮盘模式通用：无论是默认的「实时 HUD 全识别」还是「4+6 槽位模式」，均可直接按热键自动配装，并可在此自由切换多套配装预设；</li>
+          <li data-i18n="loadoutEquipTip2">先在上方选好配装预设及 4 个战备，并点击「拉取缺失 Wiki 图标」（或进战局自动缓存游戏原图）确保视觉匹配模板就绪；</li>
+          <li data-i18n="loadoutEquipTip3">进入空投舱选装界面（P2–P4 玩家也可先点开 1 号槽战备弹窗）后按 F9，助手会自动识别图标并自动上下滚轮翻页点选完整列表；</li>
+          <li data-i18n="loadoutEquipTip4">运行期间随时按 Esc、再次按 F9、大幅移动鼠标或 Alt+Tab 切出游戏，都会立刻安全中止。</li>
+        </ul>
+      </div>
+    </section>
+
     <!-- TAB 4: TACTICAL CROSSHAIR -->
     <section id="tab-crosshair" class="tab">
       <h2>
         <span data-i18n="crosshairTabTitle">辅助准星（可选 · 默认关闭）</span>
         <div style="display:flex;gap:8px;">
           <button class="btn" onclick="previewCrosshair()" data-i18n="btnPreviewCrosshair">屏幕预览 2.5s</button>
-          <button class="btn primary" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
+          <button class="btn primary js-save-btn" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
         </div>
       </h2>
+      <div id="hotkeyConflictBannerCrosshair" class="conflict-banner js-hotkey-conflict-banner"></div>
 
       <div class="card">
         <h3><span data-i18n="chBasicTitle">开关与显示时机（独立超小软件层 · 保护 160Hz VRR）</span></h3>
@@ -762,7 +1387,7 @@
         </div>
         <div class="row">
           <div class="row-label"><div class="name" data-i18n="chStyleName">准星样式</div></div>
-          <select id="selChStyle" onchange="drawCrosshairPreview(); markDirty()">
+          <select id="selChStyle" onchange="updateCrosshairSliderVisibility(); drawCrosshairPreview(); markDirty()">
             <option value="2" data-i18n="optChCircleDot">战术圆环 + 中心点（贴近原版手感）</option>
             <option value="0" data-i18n="optChDot">极简中心红点 / 荧光点</option>
             <option value="1" data-i18n="optChCross">经典十字准星</option>
@@ -772,33 +1397,33 @@
         <div class="row">
           <div class="row-label"><div class="name" data-i18n="chColorName">准星颜色</div></div>
           <div class="swatch-row">
-            <span class="swatch" data-color="#38f2ff" style="background:#38f2ff" onclick="pickChColor('#38f2ff')"></span>
-            <span class="swatch" data-color="#4dff7c" style="background:#4dff7c" onclick="pickChColor('#4dff7c')"></span>
-            <span class="swatch" data-color="#facc15" style="background:#facc15" onclick="pickChColor('#facc15')"></span>
-            <span class="swatch" data-color="#ff4d4d" style="background:#ff4d4d" onclick="pickChColor('#ff4d4d')"></span>
-            <span class="swatch" data-color="#ffffff" style="background:#ffffff" onclick="pickChColor('#ffffff')"></span>
-            <input id="inpChColor" type="color" value="#38f2ff" style="width:34px;height:26px;padding:0;border:1px solid var(--border);background:none;cursor:pointer;" oninput="pickChColor(this.value)" />
+            <span class="swatch" data-color="#38f2ff" style="background:#38f2ff" onclick="pickChColor('#38f2ff', true)"></span>
+            <span class="swatch" data-color="#4dff7c" style="background:#4dff7c" onclick="pickChColor('#4dff7c', true)"></span>
+            <span class="swatch" data-color="#facc15" style="background:#facc15" onclick="pickChColor('#facc15', true)"></span>
+            <span class="swatch" data-color="#ff4d4d" style="background:#ff4d4d" onclick="pickChColor('#ff4d4d', true)"></span>
+            <span class="swatch" data-color="#ffffff" style="background:#ffffff" onclick="pickChColor('#ffffff', true)"></span>
+            <input id="inpChColor" type="color" value="#38f2ff" style="width:34px;height:26px;padding:0;border:1px solid var(--border);background:none;cursor:pointer;" oninput="pickChColor(this.value, true)" />
           </div>
         </div>
         <div class="row">
-          <div class="row-label"><div class="name"><span data-i18n="chSizePrefix">尺寸 / 半径：</span><span id="lblChSize">14</span> px · <span data-i18n="chThickPrefix">线宽：</span><span id="lblChThick">2.0</span> px</div></div>
+          <div class="row-label"><div class="name"><span id="wrapLblChSize"><span data-i18n="chSizePrefix">尺寸 / 半径：</span><span id="lblChSize">14</span> px</span> · <span id="wrapLblChThick"><span data-i18n="chThickPrefix">线宽：</span><span id="lblChThick">2.0</span> px</span></div></div>
           <div style="display:flex;gap:12px;align-items:center;">
-            <input id="rngChSize" type="range" min="4" max="32" step="1" style="width:110px" oninput="document.getElementById('lblChSize').textContent=this.value;drawCrosshairPreview()" />
-            <input id="rngChThick" type="range" min="1" max="5" step="0.5" style="width:110px" oninput="document.getElementById('lblChThick').textContent=Number(this.value).toFixed(1);drawCrosshairPreview()" />
+            <input id="rngChSize" type="range" min="4" max="36" step="1" style="width:110px" oninput="document.getElementById('lblChSize').textContent=this.value;drawCrosshairPreview();markDirty()" />
+            <input id="rngChThick" type="range" min="1" max="5" step="0.5" style="width:110px" oninput="document.getElementById('lblChThick').textContent=Number(this.value).toFixed(1);drawCrosshairPreview();markDirty()" />
           </div>
         </div>
         <div class="row">
-          <div class="row-label"><div class="name"><span data-i18n="chGapPrefix">十字间隙：</span><span id="lblChGap">4</span> px · <span data-i18n="chDotPrefix">中心点：</span><span id="lblChDot">2.2</span> px</div></div>
+          <div class="row-label"><div class="name"><span id="wrapLblChGap"><span data-i18n="chGapPrefix">十字间隙：</span><span id="lblChGap">4</span> px</span> · <span id="wrapLblChDot"><span data-i18n="chDotPrefix">中心点：</span><span id="lblChDot">2.2</span> px</span></div></div>
           <div style="display:flex;gap:12px;align-items:center;">
-            <input id="rngChGap" type="range" min="0" max="14" step="1" style="width:110px" oninput="document.getElementById('lblChGap').textContent=this.value;drawCrosshairPreview()" />
-            <input id="rngChDot" type="range" min="1" max="6" step="0.2" style="width:110px" oninput="document.getElementById('lblChDot').textContent=Number(this.value).toFixed(1);drawCrosshairPreview()" />
+            <input id="rngChGap" type="range" min="0" max="14" step="1" style="width:110px" oninput="document.getElementById('lblChGap').textContent=this.value;drawCrosshairPreview();markDirty()" />
+            <input id="rngChDot" type="range" min="1" max="6" step="0.2" style="width:110px" oninput="document.getElementById('lblChDot').textContent=Number(this.value).toFixed(1);drawCrosshairPreview();markDirty()" />
           </div>
         </div>
         <div class="row">
           <div class="row-label"><div class="name"><span data-i18n="chOpacityPrefix">不透明度：</span><span id="lblChOpacity">92</span>% · <span data-i18n="chOutlineLabel">HDR 黑色描边</span></div></div>
           <div style="display:flex;gap:14px;align-items:center;">
-            <input id="rngChOpacity" type="range" min="0.25" max="1.0" step="0.03" style="width:120px" oninput="document.getElementById('lblChOpacity').textContent=Math.round(this.value*100);drawCrosshairPreview()" />
-            <input id="chkChOutline" type="checkbox" checked onchange="drawCrosshairPreview()" />
+            <input id="rngChOpacity" type="range" min="0.25" max="1.0" step="0.03" style="width:120px" oninput="document.getElementById('lblChOpacity').textContent=Math.round(this.value*100);drawCrosshairPreview();markDirty()" />
+            <input id="chkChOutline" type="checkbox" checked onchange="drawCrosshairPreview();markDirty()" />
           </div>
         </div>
         <div class="row">
@@ -807,21 +1432,173 @@
             <div class="sub" data-i18n="chOffsetSub">默认 0 / 0 精确居中；可按需做 ±15px 视差或偶像素对齐微调</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
-            <input id="inpChOffX" type="number" min="-15" max="15" style="width:68px" />
+            <input id="inpChOffX" type="number" min="-15" max="15" style="width:68px" oninput="markDirty()" onchange="markDirty()" />
             <span style="color:var(--muted)">/</span>
-            <input id="inpChOffY" type="number" min="-15" max="15" style="width:68px" />
+            <input id="inpChOffY" type="number" min="-15" max="15" style="width:68px" oninput="markDirty()" onchange="markDirty()" />
             <button class="btn" onclick="resetChOffset()" data-i18n="btnResetOffset">归零</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 5: LIBRARY & WIKI SYNC -->
+    <!-- TAB 5: GAMEPAD (XINPUT) -->
+    <section id="tab-gamepad" class="tab">
+      <h2>
+        <span data-i18n="gamepadTabTitle">手柄支持 (XInput · 默认关闭)</span>
+        <button class="btn primary js-save-btn" onclick="saveConfig()" data-i18n="saveNowBtn">保存并立即生效</button>
+      </h2>
+      <div id="gamepadConflictBanner" class="conflict-banner"></div>
+
+      <div class="card">
+        <h3><span data-i18n="gpCardTitle">XInput 手柄轮盘映射与实时连接状态</span></h3>
+        <div class="gp-status-bar">
+          <span id="gpStatusChip" class="info-chip">
+            <span id="gpStatusDot" class="dot"></span>
+            <span id="gpStatusText">未检测到 XInput 手柄（插入 Xbox / Steam Input / 支持 XInput 的手柄即自动识别）</span>
+          </span>
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpEnableName">启用手柄轮盘支持（默认关闭）</div>
+            <div class="sub" data-i18n="gpEnableSub">开启后可使用 XInput 手柄呼出战备轮盘并推摇杆选区呼叫，不影响现有键盘键位</div>
+          </div>
+          <input id="chkGpEnabled" type="checkbox" onchange="markDirty()" />
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpOpenBtnName">呼出轮盘按键</div>
+            <div class="sub" data-i18n="gpOpenBtnSub">建议与游戏内手柄战备列表键保持一致（默认 LB / L1）</div>
+          </div>
+          <select id="selGpOpenBtn" onchange="markDirty()">
+            <option value="1" data-i18n="gpBtn1Rec">LB (L1 · 游戏默认推荐)</option>
+            <option value="2" data-i18n="gpBtn2">RB (R1)</option>
+            <option value="3" data-i18n="gpBtn3">LT (L2)</option>
+            <option value="4" data-i18n="gpBtn4">RT (R2)</option>
+            <option value="5" data-i18n="gpBtn5">Back / View</option>
+            <option value="6" data-i18n="gpBtn6">Start / Menu</option>
+            <option value="7" data-i18n="gpBtn7">LS 按下 (L3)</option>
+            <option value="8" data-i18n="gpBtn8">RS 按下 (R3)</option>
+            <option value="9" data-i18n="gpBtn9">A (×)</option>
+            <option value="10" data-i18n="gpBtn10">B (○)</option>
+            <option value="11" data-i18n="gpBtn11">X (□)</option>
+            <option value="12" data-i18n="gpBtn12">Y (△)</option>
+            <option value="13" data-i18n="gpBtn13">十字键 ↑</option>
+            <option value="14" data-i18n="gpBtn14">十字键 ↓</option>
+            <option value="15" data-i18n="gpBtn15">十字键 ←</option>
+            <option value="16" data-i18n="gpBtn16">十字键 →</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpOpenBehaviorName">呼出模式</div>
+            <div class="sub" data-i18n="gpOpenBehaviorSub">与游戏内手柄战备列表的「按住 / 切换」设置对应</div>
+          </div>
+          <select id="selGpOpenBehavior" onchange="markDirty()">
+            <option value="hold" data-i18n="gpOptHold">长按呼出（松开呼叫/关闭 · 推荐）</option>
+            <option value="toggle" data-i18n="gpOptToggle">点按切换</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpStickName">选区摇杆</div>
+            <div class="sub" data-i18n="gpStickSub">推摇杆指向目标扇区选定战备；使用右摇杆时左摇杆可全程继续奔跑躲避</div>
+          </div>
+          <select id="selGpStick" onchange="markDirty()">
+            <option value="0" data-i18n="gpOptStickRight">右摇杆（推荐 · 左摇杆继续全速跑动！）</option>
+            <option value="1" data-i18n="gpOptStickLeft">左摇杆</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpConfirmBtnName">确认呼叫按键</div>
+            <div class="sub" data-i18n="gpConfirmBtnSub">默认松开呼出键确认（点按切换模式下为再次点按呼出键），避免误开枪或误切武器</div>
+          </div>
+          <select id="selGpConfirmBtn" onchange="markDirty()">
+            <option value="0" data-i18n="gpConfirmRelease">松开呼出键确认（推荐 · 无误触）</option>
+            <option value="1" data-i18n="gpBtn1">LB (L1)</option>
+            <option value="2" data-i18n="gpBtn2">RB (R1)</option>
+            <option value="3" data-i18n="gpBtn3">LT (L2)</option>
+            <option value="4" data-i18n="gpBtn4">RT (R2)</option>
+            <option value="5" data-i18n="gpBtn5">Back / View</option>
+            <option value="6" data-i18n="gpBtn6">Start / Menu</option>
+            <option value="7" data-i18n="gpBtn7">LS 按下 (L3)</option>
+            <option value="8" data-i18n="gpBtn8">RS 按下 (R3)</option>
+            <option value="9" data-i18n="gpBtn9">A (×)</option>
+            <option value="10" data-i18n="gpBtn10">B (○)</option>
+            <option value="11" data-i18n="gpBtn11">X (□)</option>
+            <option value="12" data-i18n="gpBtn12">Y (△)</option>
+            <option value="13" data-i18n="gpBtn13">十字键 ↑</option>
+            <option value="14" data-i18n="gpBtn14">十字键 ↓</option>
+            <option value="15" data-i18n="gpBtn15">十字键 ←</option>
+            <option value="16" data-i18n="gpBtn16">十字键 →</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpRepeatBtnName">一键重呼上一个战备按键（可选）</div>
+            <div class="sub" data-i18n="gpRepeatBtnSub">默认未绑定；绑定后可在轮盘未打开时一键重搓最近呼叫的战备</div>
+          </div>
+          <select id="selGpRepeatBtn" onchange="markDirty()">
+            <option value="0" data-i18n="gpRepeatUnbound">未绑定</option>
+            <option value="1" data-i18n="gpBtn1">LB (L1)</option>
+            <option value="2" data-i18n="gpBtn2">RB (R1)</option>
+            <option value="3" data-i18n="gpBtn3">LT (L2)</option>
+            <option value="4" data-i18n="gpBtn4">RT (R2)</option>
+            <option value="5" data-i18n="gpBtn5">Back / View</option>
+            <option value="6" data-i18n="gpBtn6">Start / Menu</option>
+            <option value="7" data-i18n="gpBtn7">LS 按下 (L3)</option>
+            <option value="8" data-i18n="gpBtn8">RS 按下 (R3)</option>
+            <option value="9" data-i18n="gpBtn9">A (×)</option>
+            <option value="10" data-i18n="gpBtn10">B (○)</option>
+            <option value="11" data-i18n="gpBtn11">X (□)</option>
+            <option value="12" data-i18n="gpBtn12">Y (△)</option>
+            <option value="13" data-i18n="gpBtn13">十字键 ↑</option>
+            <option value="14" data-i18n="gpBtn14">十字键 ↓</option>
+            <option value="15" data-i18n="gpBtn15">十字键 ←</option>
+            <option value="16" data-i18n="gpBtn16">十字键 →</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name"><span data-i18n="gpDeadzonePrefix">摇杆死区半径：</span><span id="lblGpDeadzone">28%</span></div>
+            <div class="sub" data-i18n="gpDeadzoneSub">摇杆推幅未超出死区即松手则取消呼叫；若摇杆存在轻微漂移可调高至 32% ~ 40%</div>
+          </div>
+          <input id="rngGpDeadzone" type="range" min="0.15" max="0.65" step="0.01" value="0.28" oninput="document.getElementById('lblGpDeadzone').textContent=Math.round(Number(this.value)*100)+'%';markDirty()" />
+        </div>
+
+        <div class="row">
+          <div class="row-label">
+            <div class="name" data-i18n="gpAimLtName">扣动 LT (L2) 瞄准时同步显示辅助准星</div>
+            <div class="sub" data-i18n="gpAimLtSub">与「辅助准星」的「仅按住瞄准时显示」模式无缝配合，扣动 LT (L2) 举枪时也会亮出辅助准星</div>
+          </div>
+          <input id="chkGpAimLt" type="checkbox" checked onchange="markDirty()" />
+        </div>
+      </div>
+
+      <div class="card tip-card">
+        <h3><span data-i18n="gpTipTitle">手柄混输小贴士与推荐设置</span></h3>
+        <ul class="tip-list">
+          <li data-i18n="gpTip1">《绝地潜兵 2》PC 版原生支持手柄 + 键盘同时输入：按住 LB (L1) 呼出轮盘、左摇杆继续全速跑动、轻推右摇杆选定战备、松开 LB 即可通过键盘扫描码瞬间完成搓球。</li>
+          <li data-i18n="gpTip2">建议在游戏内将键盘的战备方向键绑定为 ↑ ↓ ← →（与本助手「轮盘与按键习惯」默认方向键方案一致），保证自动搓球不与移动冲突。</li>
+          <li data-i18n="gpTip3">Xbox 手柄即插即用；PS5 DualSense / DualShock 4 / Switch Pro 等手柄只需通过 Steam Input 启用 Xbox / XInput 模拟，即可自动识别使用。</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- TAB 6: LIBRARY & WIKI SYNC -->
     <section id="tab-library" class="tab">
       <h2>
         <span data-i18n="libraryTabTitle">免维护战备库（直连 helldivers.wiki.gg）</span>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <button id="btnFetchWikiIcons" class="btn" onclick="triggerWikiIconsFetch()" data-i18n="fetchWikiIconsBtn">拉取缺失 Wiki 图标</button>
+          <button id="btnCancelWikiIcons" class="btn danger" style="display:none;" onclick="cancelWikiIconsFetch()" data-i18n="btnCancel">取消</button>
           <button id="btnSyncWiki" class="btn primary" onclick="triggerWikiSync()" data-i18n="syncWikiBtn">立即从 Wiki 同步</button>
         </div>
       </h2>
@@ -833,6 +1610,15 @@
             <div class="sub"><span data-i18n="lastSyncPrefix">上次同步时间：</span><span id="lblSyncTime">未知</span><span data-i18n="cachedIconsMid"> · 游戏原图：</span><span id="lblIconCount">0</span><span data-i18n="cachedIconsSuffix"> 张</span><span data-i18n="wikiIconsMid"> · Wiki 图标：</span><span id="lblWikiIconCount">0</span><span data-i18n="cachedIconsSuffix"> 张</span></div>
           </div>
           <input id="chkAutoWiki" type="checkbox" onchange="saveConfig()" />
+        </div>
+        <div id="wikiIconsProgressWrap" class="progress-wrap" style="display:none;">
+          <div class="progress-meta">
+            <span id="wikiIconsProgressText"></span>
+            <span id="wikiIconsProgressPct" style="font-family:Consolas,monospace;color:var(--gold);">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="wikiIconsProgressBar" class="progress-fill" style="width:0%;"></div>
+          </div>
         </div>
         <div style="display:flex;gap:10px;margin:12px 0;">
           <input id="inpSearchDb" type="text" data-i18n-placeholder="searchDbPlaceholder" placeholder="搜索战备中英文名或按键序列 (如 500、URDDD、补给)..." style="flex:1" oninput="renderDbTable()" />
@@ -897,7 +1683,9 @@ const I18N = {
     navOverview: "总览与实时状态",
     navWheel: "轮盘与按键习惯",
     navSlots: "4+6 槽位与热键",
+    navAutoEquip: "空投舱自动配装",
     navCrosshair: "辅助准星 (可选)",
+    navGamepad: "手柄支持 (XInput)",
     navLibrary: "战备库与 Wiki 同步",
     sidebarProfileLabel: "当前配置预设",
     elevAdmin: "管理员权限",
@@ -911,12 +1699,21 @@ const I18N = {
     dbCount: (n) => `${n} 条战备`,
 
     overviewTitle: "总览与实时识别状态",
+    warnCardTitleSevere: "检测到影响覆盖层显示的重要警告",
+    warnCardTitleAmber: "运行环境提示",
+    warnTagSevere: "严重",
+    warnTagPerm: "权限",
+    warnTagConfig: "配置",
+    warnExclusiveFullscreen: "检测到《绝地潜兵 2》当前为「独占全屏」模式，轮盘与辅助准星浮层可能无法叠加在游戏画面上方或引起切屏闪烁。请在游戏「显示设置」中改为「无边框窗口」后重启游戏。",
+    warnFgAccessDenied: "检测到前台进程权限受限（游戏可能以管理员权限运行，而本程序当前为标准权限），可能导致前台识别失效或按键无法发送。建议右键本程序选择「以管理员身份运行」。",
+    warnConfigLoad: (msg) => `配置文件加载异常（已回退默认或部分恢复）：${msg}`,
     profilesCardTitle: "配置预设管理（虫族 / 机器人 / 光能族等一键切换）",
     profilesCardSub: "独立保存：轮盘模式、固定扇区、4+6 槽位快捷键、辅助准星",
     profileNamePlaceholder: "输入预设名称（如：机器人反器材狙）",
     btnCreateProfile: "新建预设",
     btnRenameProfile: "重命名当前",
     btnDeleteProfile: "删除当前",
+    btnDeleteProfileConfirm: "确认删除？",
     hudCardTitle: "最近一次战局 HUD 实时识别结果",
     hudNotTriggered: "尚未在战局触发识别",
     hudTiming: (cap, hud, n, disruptor) => `${disruptor ? "⚡干扰模式 · " : ""}抓帧 ${cap.toFixed(1)}ms · 识别 ${hud.toFixed(1)}ms · 共 ${n} 项`,
@@ -1014,17 +1811,72 @@ const I18N = {
 
     slotsTabTitle: "4 自己携带 + 6 自定义孔位",
     saveSlotsBtn: "保存槽位配置",
+    slotSearchPlaceholder: "快速筛选下方 4+6 槽位下拉选项（名称或方向码，如 500、炮台、URDDD）...",
     loadoutCardTitle: "4 个自己携带战备槽位（4+6 模式下填入轮盘 1~4 号位）",
     syncLoadoutBtn: "从最近战局自动填入",
     resetCalibBtn: "重置选装标定",
     loadoutScanName: "备战界面一键扫描热键（在空投舱选装界面按下）",
     loadoutScanSub: "使用本地自动缓存的高清游戏原图进行 4 槽匹配，也可直接在下方手动挑选（可清空解绑）",
+    autoEquipTabTitle: "空投舱自动配装",
+    aeUniversalBadge: "全轮盘模式通用（含实时全识别模式）",
+    aePresetsCardTitle: "空投舱配装预设（多套方案一键切换）",
+    aePresetNamePlaceholder: "输入配装预设名（如：虫族火海 / 机器人反重甲）",
+    btnCreateLoadoutPreset: "新建预设",
+    btnRenameLoadoutPreset: "重命名当前",
+    btnDeleteLoadoutPreset: "删除当前",
+    btnDeleteLoadoutPresetConfirm: "确认删除？",
+    btnImportHudToPreset: "从最近战局导入 4 槽",
+    btnSyncPresetTo46: "同步到 4+6 携带槽",
+    aeIconReady: (cached, wiki) => `图标模板：游戏原图 ${cached} 张 · Wiki ${wiki} 张`,
+    aeIconMissing: "未缓存图标（请先拉取 Wiki 图标）",
+    aeSlotsCardTitlePrefix: "当前配装方案：",
+    aeSlotsCardHint: "点击任意槽位卡片打开战备搜索器，支持中英文名与方向码即时筛选，点选后自动跳至下一个空槽。",
+    aeSlotsFilled: (n) => `${n} / 4 已选`,
+    aeSlotNum: (n) => `槽位 #${n}`,
+    aeSlotEmptyTag: "未选",
+    aeSlotClickHint: "+ 点击选择战备",
+    aeClearSlotTitle: "清空该槽位",
+    aePickerTitle: (n) => `正在为 槽位 #${n} 选择战备`,
+    aeBtnClosePicker: "收起",
+    aePickerSearchPlaceholder: "搜索战备（支持中文、英文、ID 或方向码，如 500、炮台、URDDD、机炮、补给背包）...",
+    aeFilterAll: "全部",
+    aePickedCurrent: "当前已选",
+    aePickedOther: (n) => `已选 · #${n}`,
+    aePickerEmpty: "未找到匹配的携带战备，请尝试其他关键词或切换分类",
+    aePresetDefaultName: "默认配装",
+    aeSlotUnknown: "未知战备",
+    aeSettingsCardTitle: "自动配装热键与执行设置",
+    loadoutEquipName: "空投舱一键自动配装热键（默认 F9）",
+    loadoutEquipSub: "按上方当前配装预设的 4 个战备自动查找并点选空投舱槽位，支持键盘或鼠标中键/侧键（可清空解绑）",
+    loadoutEquipDelayName: "配装点击/滚轮间隔 (ms)",
+    loadoutEquipDelaySub: "每次点选槽位或滚轮翻页后的等待时间（80~500ms，默认 180ms；帧率较低或动画偏慢时可适当调大）",
+    loadoutEquipDebugName: "保存自动配装诊断截图（排查图标匹配与滚动）",
+    loadoutEquipDebugSub: "开启后每次执行自动配装会保存槽位识别与匹配诊断截图到 debug_captures/，方便定位匹配问题（切换即生效）",
+    openDebugCapturesDirBtn: "打开截图目录",
+    btnCancelAutoEquip: "中止配装",
+    autoEquipRunningDefault: "正在空投舱自动配装...",
+    loadoutEquipTipTitle: "空投舱自动配装使用指南",
+    loadoutEquipTip1: "全轮盘模式通用：无论是默认的「实时 HUD 全识别」还是「4+6 槽位模式」，均可直接按热键自动配装，并可在此自由切换多套配装预设；",
+    loadoutEquipTip2: "先在上方选好配装预设及 4 个战备，并点击「拉取缺失 Wiki 图标」（或进战局自动缓存游戏原图）确保视觉匹配模板就绪；",
+    loadoutEquipTip3: "进入空投舱选装界面（P2–P4 玩家也可先点开 1 号槽战备弹窗）后按 F9，助手会自动识别图标并自动上下滚轮翻页点选完整列表；",
+    loadoutEquipTip4: "运行期间随时按 Esc、再次按 F9、大幅移动鼠标或 Alt+Tab 切出游戏，都会立刻安全中止。",
     fetchWikiIconsShortBtn: "拉取 Wiki 图标",
     customCardTitle: "6 个自定义固定孔位（4+6 模式占轮盘 5~10 号位；任意模式下均可绑定独立快捷键一键直搓）",
     slotUnassigned: "-- 未指定 --",
     loadoutSlotLabel: (i) => `携带槽位 ${i}`,
     customSlotLabel: (i) => `自定义 ${i}`,
     slotEnable: "启用",
+
+    conflictBannerTitle: "热键冲突：",
+    conflictOpenKey: "战备呼出键",
+    conflictCustomTrigger: "自定义确认键",
+    conflictRepeatLast: "一键重呼热键",
+    conflictLoadoutScan: "备战扫描热键",
+    conflictLoadoutEquip: "一键自动配装热键",
+    conflictCrosshairToggle: "准星开关热键",
+    conflictCustomSlot: (i) => `自定义槽位 ${i}`,
+    conflictEntry: (key, labels) => `[${key}] 同时用于 ${labels.join("、")}`,
+    conflictJoiner: "；",
 
     crosshairTabTitle: "辅助准星（可选 · 默认关闭）",
     btnPreviewCrosshair: "屏幕预览 2.5s",
@@ -1057,9 +1909,68 @@ const I18N = {
     chOffsetSub: "默认 0 / 0 精确居中；可按需做 ±15px 视差或偶像素对齐微调",
     btnResetOffset: "归零",
 
+    gamepadTabTitle: "手柄支持 (XInput · 默认关闭)",
+    gpCardTitle: "XInput 手柄轮盘映射与实时连接状态",
+    gpStatusConnected: (slot) => `已连接 XInput 手柄 #${slot}`,
+    gpStatusDisconnected: "未检测到 XInput 手柄（插入 Xbox / Steam Input / 支持 XInput 的手柄即自动识别）",
+    gpStatusUnavailable: "当前系统 XInput 组件不可用（无法加载 XInput DLL）",
+    gpConflictBannerTitle: "手柄按键冲突：",
+    gpConflictOpen: "呼出轮盘按键",
+    gpConflictConfirm: "确认呼叫按键",
+    gpConflictRepeat: "一键重呼按键",
+    gpEnableName: "启用手柄轮盘支持（默认关闭）",
+    gpEnableSub: "开启后可使用 XInput 手柄呼出战备轮盘并推摇杆选区呼叫，不影响现有键盘键位",
+    gpOpenBtnName: "呼出轮盘按键",
+    gpOpenBtnSub: "建议与游戏内手柄战备列表键保持一致（默认 LB / L1）",
+    gpBtn1Rec: "LB (L1 · 游戏默认推荐)",
+    gpBtn1: "LB (L1)",
+    gpBtn2: "RB (R1)",
+    gpBtn3: "LT (L2)",
+    gpBtn4: "RT (R2)",
+    gpBtn5: "Back / View",
+    gpBtn6: "Start / Menu",
+    gpBtn7: "LS 按下 (L3)",
+    gpBtn8: "RS 按下 (R3)",
+    gpBtn9: "A (×)",
+    gpBtn10: "B (○)",
+    gpBtn11: "X (□)",
+    gpBtn12: "Y (△)",
+    gpBtn13: "十字键 ↑",
+    gpBtn14: "十字键 ↓",
+    gpBtn15: "十字键 ←",
+    gpBtn16: "十字键 →",
+    gpOpenBehaviorName: "呼出模式",
+    gpOpenBehaviorSub: "与游戏内手柄战备列表的「按住 / 切换」设置对应",
+    gpOptHold: "长按呼出（松开呼叫/关闭 · 推荐）",
+    gpOptToggle: "点按切换",
+    gpStickName: "选区摇杆",
+    gpStickSub: "推摇杆指向目标扇区选定战备；使用右摇杆时左摇杆可全程继续奔跑躲避",
+    gpOptStickRight: "右摇杆（推荐 · 左摇杆继续全速跑动！）",
+    gpOptStickLeft: "左摇杆",
+    gpConfirmBtnName: "确认呼叫按键",
+    gpConfirmBtnSub: "默认松开呼出键确认（点按切换模式下为再次点按呼出键），避免误开枪或误切武器",
+    gpConfirmRelease: "松开呼出键确认（推荐 · 无误触）",
+    gpRepeatBtnName: "一键重呼上一个战备按键（可选）",
+    gpRepeatBtnSub: "默认未绑定；绑定后可在轮盘未打开时一键重搓最近呼叫的战备",
+    gpRepeatUnbound: "未绑定",
+    gpDeadzonePrefix: "摇杆死区半径：",
+    gpDeadzoneSub: "摇杆推幅未超出死区即松手则取消呼叫；若摇杆存在轻微漂移可调高至 32% ~ 40%",
+    gpAimLtName: "扣动 LT (L2) 瞄准时同步显示辅助准星",
+    gpAimLtSub: "与「辅助准星」的「仅按住瞄准时显示」模式无缝配合，扣动 LT (L2) 举枪时也会亮出辅助准星",
+    gpTipTitle: "手柄混输小贴士与推荐设置",
+    gpTip1: "《绝地潜兵 2》PC 版原生支持手柄 + 键盘同时输入：按住 LB (L1) 呼出轮盘、左摇杆继续全速跑动、轻推右摇杆选定战备、松开 LB 即可通过键盘扫描码瞬间完成搓球。",
+    gpTip2: "建议在游戏内将键盘的战备方向键绑定为 ↑ ↓ ← →（与本助手「轮盘与按键习惯」默认方向键方案一致），保证自动搓球不与移动冲突。",
+    gpTip3: "Xbox 手柄即插即用；PS5 DualSense / DualShock 4 / Switch Pro 等手柄只需通过 Steam Input 启用 Xbox / XInput 模拟，即可自动识别使用。",
+
     libraryTabTitle: "免维护战备库（直连 helldivers.wiki.gg）",
     fetchWikiIconsBtn: "拉取缺失 Wiki 图标",
     fetchingWikiIconsBtn: "正在拉取图标...",
+    btnCancel: "取消",
+    cancellingBtn: "正在取消...",
+    wikiIconsProgressText: (done, total) => `正在从 helldivers.wiki.gg 拉取图标 (${done} / ${total})...`,
+    wikiIconsPreparingText: "正在连接 helldivers.wiki.gg 检查缺失图标...",
+    wikiIconsCancellingText: (done, total) => `正在取消图标拉取（已完成 ${done} / ${total}）...`,
+    wikiIconsCancellingPrep: "正在取消图标拉取...",
     syncWikiBtn: "立即从 Wiki 同步",
     syncingWikiBtn: "正在连接 Wiki...",
     autoWikiName: "启动时自动检查 helldivers.wiki.gg 更新",
@@ -1103,17 +2014,25 @@ const I18N = {
       4: "鼠标中键", 5: "鼠标侧键X1", 6: "鼠标侧键X2"
     },
     recordingKey: "请按键 (Esc取消)",
+    toastImeHint: "检测到中文输入法拦截按键，请切换英文输入法后再录制",
     toastRecorded: (k) => `已录入按键：${k}（记得点保存）`,
     toastKeyCleared: "已清空快捷键（记得点保存）",
     toastDiscoveredSaved: (name) => `已收录到本地战备库：${name}`,
     toastSaved: "设置已保存并立即生效",
+    toastSaveFail: (err) => `保存失败：${err || "无法写入配置文件"}`,
     toastCustomInvalid: "请填写名称并输入至少 2 个方向箭头",
     toastCustomAdded: "已新增自定义战备",
     toastSyncOk: (total, added, updated) => `同步完成：共 ${total} 条（新增 ${added}，更新 ${updated}）`,
     toastSyncFail: (err) => `同步失败：${err}`,
     toastWikiIconsOk: (dl, fail, req) => req === 0 ? "所有战备图标均已缓存" : `Wiki 图标拉取完成：新增 ${dl} 张${fail > 0 ? `（失败 ${fail}）` : ""}`,
     toastWikiIconsFail: (err) => `图标拉取失败：${err}`,
+    toastWikiIconsCancelled: (dl) => `已取消 Wiki 图标拉取${dl > 0 ? `（已保存 ${dl} 张）` : ""}`,
+    toastAutoEquipOk: "空投舱自动配装完成",
+    toastAutoEquipCancelled: "已中止空投舱自动配装",
+    toastAutoEquipFail: "空投舱自动配装未完成",
     toastProfileNameEmpty: "请先在输入框填写预设名称",
+    toastLoadoutPresetNameEmpty: "请先输入配装预设名称",
+    toastAeSwapped: (fromSlot, toSlot) => `已将槽位 #${fromSlot} 与槽位 #${toSlot} 互换`,
     toastLangSwitched: "已切换为简体中文"
   },
   "en": {
@@ -1123,7 +2042,9 @@ const I18N = {
     navOverview: "Overview & Status",
     navWheel: "Wheel & Controls",
     navSlots: "4+6 Slots & Hotkeys",
+    navAutoEquip: "Loadout Auto-Equip",
     navCrosshair: "Crosshair (Optional)",
+    navGamepad: "Gamepad (XInput)",
     navLibrary: "Library & Wiki Sync",
     sidebarProfileLabel: "Active Profile",
     elevAdmin: "Administrator",
@@ -1137,12 +2058,21 @@ const I18N = {
     dbCount: (n) => `${n} stratagems`,
 
     overviewTitle: "Overview & Live Status",
+    warnCardTitleSevere: "Important Compatibility Warning",
+    warnCardTitleAmber: "Environment Notice",
+    warnTagSevere: "CRITICAL",
+    warnTagPerm: "ADMIN",
+    warnTagConfig: "CONFIG",
+    warnExclusiveFullscreen: "Helldivers 2 is currently set to Exclusive Fullscreen, which prevents the wheel and crosshair overlays from displaying over the game or causes flicker. Please switch Display Mode to Borderless Window in-game and restart.",
+    warnFgAccessDenied: "Foreground process query was denied (the game may be running as Administrator while this app is Standard User). Focus detection or key input may fail—try running this app as Administrator.",
+    warnConfigLoad: (msg) => `Config load warning (recovered with defaults): ${msg}`,
     profilesCardTitle: "Profiles (Bugs / Bots / Illuminate quick-switch)",
     profilesCardSub: "Saves per-profile: wheel mode, pinned sectors, 4+6 slots & hotkeys, and crosshair",
     profileNamePlaceholder: "Profile name (e.g. Bots AMR Sniper)",
     btnCreateProfile: "New Profile",
     btnRenameProfile: "Rename Current",
     btnDeleteProfile: "Delete Current",
+    btnDeleteProfileConfirm: "Confirm delete?",
     hudCardTitle: "Latest Live HUD Recognition",
     hudNotTriggered: "No HUD scan triggered yet",
     hudTiming: (cap, hud, n, disruptor) => `${disruptor ? "⚡Disruptor · " : ""}Capture ${cap.toFixed(1)}ms · Scan ${hud.toFixed(1)}ms · ${n} items`,
@@ -1240,17 +2170,72 @@ const I18N = {
 
     slotsTabTitle: "4 Loadout + 6 Custom Slots",
     saveSlotsBtn: "Save Slot Config",
+    slotSearchPlaceholder: "Filter 4+6 slot dropdowns by name or arrow code (e.g. 500, turret, URDDD)...",
     loadoutCardTitle: "4 Loadout Slots (wheel positions 1–4 in 4+6 mode)",
     syncLoadoutBtn: "Fill from Last HUD Scan",
     resetCalibBtn: "Reset Calibration",
     loadoutScanName: "Loadout Screen Scan Hotkey (press on Hellpod screen)",
     loadoutScanSub: "Matches the 4 slots using locally cached in-game icons, or pick manually below (clearable)",
+    autoEquipTabTitle: "Hellpod Loadout Auto-Equip",
+    aeUniversalBadge: "Works in All Wheel Modes (incl. Live HUD)",
+    aePresetsCardTitle: "Loadout Presets (One-Click Switching)",
+    aePresetNamePlaceholder: "Preset name (e.g. Bugs Fire / Bots Anti-Armor)",
+    btnCreateLoadoutPreset: "New Preset",
+    btnRenameLoadoutPreset: "Rename Current",
+    btnDeleteLoadoutPreset: "Delete Current",
+    btnDeleteLoadoutPresetConfirm: "Confirm delete?",
+    btnImportHudToPreset: "Import 4 Slots from Last HUD",
+    btnSyncPresetTo46: "Sync to 4+6 Loadout Slots",
+    aeIconReady: (cached, wiki) => `Icons: ${cached} in-game · ${wiki} Wiki`,
+    aeIconMissing: "No icons cached (Fetch Wiki Icons first)",
+    aeSlotsCardTitlePrefix: "Active Preset: ",
+    aeSlotsCardHint: "Click any slot card to open the searchable stratagem picker (filter by name or arrow code). Selecting auto-advances to the next empty slot.",
+    aeSlotsFilled: (n) => `${n} / 4 Filled`,
+    aeSlotNum: (n) => `Slot #${n}`,
+    aeSlotEmptyTag: "Empty",
+    aeSlotClickHint: "+ Click to pick",
+    aeClearSlotTitle: "Clear slot",
+    aePickerTitle: (n) => `Picking Stratagem for Slot #${n}`,
+    aeBtnClosePicker: "Close",
+    aePickerSearchPlaceholder: "Search stratagem (name, ID, or code, e.g. 500, turret, URDDD, autocannon, supply)...",
+    aeFilterAll: "All",
+    aePickedCurrent: "Selected",
+    aePickedOther: (n) => `Selected · #${n}`,
+    aePickerEmpty: "No matching equippable stratagems found. Try another query or filter.",
+    aePresetDefaultName: "Default Loadout",
+    aeSlotUnknown: "Unknown Stratagem",
+    aeSettingsCardTitle: "Auto-Equip Hotkey & Execution Settings",
+    loadoutEquipName: "Hellpod Auto-Equip Hotkey (Default F9)",
+    loadoutEquipSub: "Automatically locates and clicks the active loadout preset's 4 stratagems on the Hellpod screen; supports keyboard or mouse middle/side buttons (clearable)",
+    loadoutEquipDelayName: "Auto-Equip Click / Scroll Delay (ms)",
+    loadoutEquipDelaySub: "Wait time after each click or scroll step (80–500ms, default 180ms; increase slightly if UI animations or FPS are slow)",
+    loadoutEquipDebugName: "Save Auto-Equip Diagnostic Captures",
+    loadoutEquipDebugSub: "Saves slot detection and icon-matching snapshots to debug_captures/ during auto-equip runs for troubleshooting (applies immediately)",
+    openDebugCapturesDirBtn: "Open Captures Folder",
+    btnCancelAutoEquip: "Cancel",
+    autoEquipRunningDefault: "Auto-equipping Hellpod loadout...",
+    loadoutEquipTipTitle: "Hellpod Auto-Equip Guide",
+    loadoutEquipTip1: "Works in all wheel modes — both default Live HUD Scan and 4+6 Loadout mode — with independent multi-preset switching;",
+    loadoutEquipTip2: "Select or configure a 4-slot preset above and make sure Wiki icons are fetched (or cached in-mission) for visual template matching;",
+    loadoutEquipTip3: "Open the Hellpod Loadout screen (or click into Slot 1's picker popup for P2–P4) and press F9 — auto-locates icons and auto-scrolls the stratagem list down/up;",
+    loadoutEquipTip4: "Press Esc, press F9 again, move the mouse, or Alt-Tab out at any time to abort safely.",
     fetchWikiIconsShortBtn: "Fetch Wiki Icons",
     customCardTitle: "6 Custom Slots (positions 5–10 in 4+6 mode; direct hotkeys work in any mode)",
     slotUnassigned: "-- Unassigned --",
     loadoutSlotLabel: (i) => `Loadout ${i}`,
     customSlotLabel: (i) => `Custom ${i}`,
     slotEnable: "Enable",
+
+    conflictBannerTitle: "Hotkey conflict: ",
+    conflictOpenKey: "Stratagem Open Key",
+    conflictCustomTrigger: "Custom Confirm Key",
+    conflictRepeatLast: "Repeat Last Hotkey",
+    conflictLoadoutScan: "Loadout Scan Hotkey",
+    conflictLoadoutEquip: "Auto-Equip Hotkey",
+    conflictCrosshairToggle: "Crosshair Toggle Hotkey",
+    conflictCustomSlot: (i) => `Custom Slot ${i}`,
+    conflictEntry: (key, labels) => `[${key}] is shared by ${labels.join(" & ")}`,
+    conflictJoiner: "; ",
 
     crosshairTabTitle: "Tactical Crosshair (Optional · Off by default)",
     btnPreviewCrosshair: "Screen Preview 2.5s",
@@ -1283,9 +2268,68 @@ const I18N = {
     chOffsetSub: "Default 0 / 0 centered; tweak up to ±15px for parallax or even-pixel center preference",
     btnResetOffset: "Reset",
 
+    gamepadTabTitle: "Gamepad Support (XInput · Off by default)",
+    gpCardTitle: "XInput Gamepad Wheel Mapping & Live Status",
+    gpStatusConnected: (slot) => `XInput Controller #${slot} Connected`,
+    gpStatusDisconnected: "No XInput controller detected (plug in an Xbox / Steam Input / XInput-compatible controller)",
+    gpStatusUnavailable: "XInput unavailable on this system (could not load XInput DLL)",
+    gpConflictBannerTitle: "Gamepad button conflict: ",
+    gpConflictOpen: "Open Wheel Button",
+    gpConflictConfirm: "Confirm Call Button",
+    gpConflictRepeat: "Repeat Last Button",
+    gpEnableName: "Enable Gamepad Wheel Support (Off by default)",
+    gpEnableSub: "Open the stratagem wheel and select sectors with an XInput controller without changing your keyboard binds",
+    gpOpenBtnName: "Wheel Open Button",
+    gpOpenBtnSub: "Match your in-game controller Stratagem List button (default: LB / L1)",
+    gpBtn1Rec: "LB (L1 · Game Default · Recommended)",
+    gpBtn1: "LB (L1)",
+    gpBtn2: "RB (R1)",
+    gpBtn3: "LT (L2)",
+    gpBtn4: "RT (R2)",
+    gpBtn5: "Back / View",
+    gpBtn6: "Start / Menu",
+    gpBtn7: "LS Click (L3)",
+    gpBtn8: "RS Click (R3)",
+    gpBtn9: "A (×)",
+    gpBtn10: "B (○)",
+    gpBtn11: "X (□)",
+    gpBtn12: "Y (△)",
+    gpBtn13: "D-Pad Up ↑",
+    gpBtn14: "D-Pad Down ↓",
+    gpBtn15: "D-Pad Left ←",
+    gpBtn16: "D-Pad Right →",
+    gpOpenBehaviorName: "Open Mode",
+    gpOpenBehaviorSub: "Match your in-game controller Hold / Toggle stratagem list setting",
+    gpOptHold: "Hold (Release to call / close · Recommended)",
+    gpOptToggle: "Toggle (Tap to open / close)",
+    gpStickName: "Selection Stick",
+    gpStickSub: "Flick the stick toward a sector; using Right Stick keeps Left Stick free to sprint nonstop",
+    gpOptStickRight: "Right Stick (Recommended · Keep sprinting with Left Stick!)",
+    gpOptStickLeft: "Left Stick",
+    gpConfirmBtnName: "Confirm Call Button",
+    gpConfirmBtnSub: "Release the open button by default (2nd tap in Toggle mode) to avoid accidental shots or weapon swaps",
+    gpConfirmRelease: "Release Open Button to Confirm (Recommended · No misfires)",
+    gpRepeatBtnName: "Repeat Last Stratagem Button (Optional)",
+    gpRepeatBtnSub: "Unbound by default; bind a button to re-call your last stratagem while the wheel is closed",
+    gpRepeatUnbound: "Unbound",
+    gpDeadzonePrefix: "Stick deadzone radius: ",
+    gpDeadzoneSub: "Releasing inside the deadzone cancels the call; raise to 32%–40% if your thumbstick has slight drift",
+    gpAimLtName: "Show Tactical Crosshair while holding LT (L2) to aim",
+    gpAimLtSub: "Pairs seamlessly with Crosshair \"Aim-Only\" mode so holding LT (L2) also reveals your tactical reticle",
+    gpTipTitle: "Pro Tips & Recommended Setup",
+    gpTip1: "Helldivers 2 PC natively accepts simultaneous Gamepad + Keyboard input: hold LB (L1) to open the wheel, keep sprinting with Left Stick, flick Right Stick to pick a stratagem, and release LB to auto-call via keyboard ScanCodes.",
+    gpTip2: "We recommend binding in-game keyboard stratagem arrows to ↑ ↓ ← → (matching this app's default direction preset) so auto-input never interrupts your movement.",
+    gpTip3: "Xbox controllers work out of the box. DualSense (PS5), DualShock 4, and Switch Pro controllers also work seamlessly via Steam Input with Xbox / XInput emulation enabled.",
+
     libraryTabTitle: "Stratagem Library (helldivers.wiki.gg)",
     fetchWikiIconsBtn: "Fetch Missing Wiki Icons",
     fetchingWikiIconsBtn: "Fetching Icons...",
+    btnCancel: "Cancel",
+    cancellingBtn: "Cancelling...",
+    wikiIconsProgressText: (done, total) => `Fetching icons from helldivers.wiki.gg (${done} / ${total})...`,
+    wikiIconsPreparingText: "Contacting helldivers.wiki.gg to check missing icons...",
+    wikiIconsCancellingText: (done, total) => `Cancelling icon download (${done} / ${total} completed)...`,
+    wikiIconsCancellingPrep: "Cancelling icon download...",
     syncWikiBtn: "Sync from Wiki",
     syncingWikiBtn: "Syncing Wiki...",
     autoWikiName: "Auto-check helldivers.wiki.gg updates on startup",
@@ -1329,17 +2373,25 @@ const I18N = {
       4: "Mouse Middle", 5: "Mouse X1", 6: "Mouse X2"
     },
     recordingKey: "Press key (Esc)",
+    toastImeHint: "IME intercepted this key; switch to English input mode and try again",
     toastRecorded: (k) => `Bound key: ${k} (remember to Save)`,
     toastKeyCleared: "Hotkey cleared (remember to Save)",
     toastDiscoveredSaved: (name) => `Saved to library: ${name}`,
     toastSaved: "Settings saved & applied",
+    toastSaveFail: (err) => `Save failed: ${err || "Could not write config file"}`,
     toastCustomInvalid: "Please enter a name and at least 2 arrows",
     toastCustomAdded: "Custom stratagem added",
     toastSyncOk: (total, added, updated) => `Sync complete: ${total} total (${added} added, ${updated} updated)`,
     toastSyncFail: (err) => `Sync failed: ${err}`,
     toastWikiIconsOk: (dl, fail, req) => req === 0 ? "All stratagem icons are already cached" : `Fetched ${dl} Wiki icon(s)${fail > 0 ? ` (${fail} failed)` : ""}`,
     toastWikiIconsFail: (err) => `Icon download failed: ${err}`,
+    toastWikiIconsCancelled: (dl) => `Wiki icon fetch cancelled${dl > 0 ? ` (${dl} saved)` : ""}`,
+    toastAutoEquipOk: "Hellpod auto-equip complete",
+    toastAutoEquipCancelled: "Hellpod auto-equip cancelled",
+    toastAutoEquipFail: "Hellpod auto-equip failed",
     toastProfileNameEmpty: "Please enter a profile name first",
+    toastLoadoutPresetNameEmpty: "Please enter a loadout preset name first",
+    toastAeSwapped: (fromSlot, toSlot) => `Swapped Slot #${fromSlot} and Slot #${toSlot}`,
     toastLangSwitched: "Switched to English"
   }
 };
@@ -1347,6 +2399,20 @@ const I18N = {
 let currentLang = "zh-CN";
 let wikiSyncing = false;
 let wikiIconsFetching = false;
+let wikiIconsCancelling = false;
+let isDirty = false;
+let pendingForceSync = false;
+let pendingPresetSync = false;
+let pendingSync46 = false;
+let deleteProfileArmed = false;
+let deleteProfileTimer = null;
+let lastActiveProfileId = null;
+let deleteLoadoutPresetArmed = false;
+let deleteLoadoutPresetTimer = null;
+let lastActiveLoadoutPresetId = null;
+let aePickerSlot = -1;
+let aePickerColor = "";
+const unknownDrafts = new Map();
 let state = {
   config: null,
   stratagems: [],
@@ -1362,13 +2428,41 @@ const VK_NAMES = {
   8: "Backspace", 9: "Tab", 13: "Enter", 16: "Shift", 17: "Ctrl", 18: "Alt",
   20: "CapsLock", 27: "Esc", 32: "Space", 33: "PgUp", 34: "PgDn", 35: "End", 36: "Home",
   37: "Left ←", 38: "Up ↑", 39: "Right →", 40: "Down ↓", 45: "Ins", 46: "Del",
+  106: "Num *", 107: "Num +", 109: "Num -", 110: "Num .", 111: "Num /",
   160: "LShift", 161: "RShift", 162: "LCtrl", 163: "RCtrl", 164: "LAlt", 165: "RAlt",
-  192: "` ~"
+  186: "; :", 187: "= +", 188: ", <", 189: "- _", 190: ". >", 191: "/ ?", 192: "` ~",
+  219: "[ {", 220: "\\ |", 221: "] }", 222: "' \""
 };
 for (let i = 48; i <= 57; i++) VK_NAMES[i] = String.fromCharCode(i);
 for (let i = 65; i <= 90; i++) VK_NAMES[i] = String.fromCharCode(i);
 for (let i = 96; i <= 105; i++) VK_NAMES[i] = "Num" + (i - 96);
 for (let i = 112; i <= 123; i++) VK_NAMES[i] = "F" + (i - 111);
+
+const CODE_TO_VK = {
+  Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, CapsLock: 20, Escape: 27, Space: 32,
+  PageUp: 33, PageDown: 34, End: 35, Home: 36,
+  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+  Insert: 45, Delete: 46,
+  NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111,
+  ShiftLeft: 160, ShiftRight: 161, ControlLeft: 162, ControlRight: 163, AltLeft: 164, AltRight: 165,
+  Semicolon: 186, Equal: 187, Comma: 188, Minus: 189, Period: 190, Slash: 191, Backquote: 192,
+  BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222
+};
+for (let i = 0; i < 26; i++) CODE_TO_VK["Key" + String.fromCharCode(65 + i)] = 65 + i;
+for (let i = 0; i <= 9; i++) {
+  CODE_TO_VK["Digit" + i] = 48 + i;
+  CODE_TO_VK["Numpad" + i] = 96 + i;
+}
+for (let i = 1; i <= 12; i++) CODE_TO_VK["F" + i] = 111 + i;
+
+function numVal(id, fallback) {
+  const el = document.getElementById(id);
+  if (!el) return fallback;
+  const raw = String(el.value ?? "").trim();
+  if (raw === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 function normalizeLang(lang) {
   return /^en($|[-_])/i.test(String(lang || "")) ? "en" : "zh-CN";
@@ -1416,6 +2510,9 @@ function showToast(msg) {
   window._toastTid = setTimeout(() => el.classList.remove("show"), 2200);
 }
 function postNative(obj) {
+  if (obj && obj.type === "clear_loadout_calibration") {
+    pendingForceSync = true;
+  }
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.postMessage(obj);
   }
@@ -1426,7 +2523,252 @@ function switchTab(id, btn) {
   document.getElementById("tab-" + id).classList.add("active");
   if (btn) btn.classList.add("active");
 }
-function markDirty() {}
+
+function setDirty(flag) {
+  isDirty = !!flag;
+  document.querySelectorAll(".js-save-btn").forEach(btn => {
+    btn.classList.toggle("dirty", isDirty);
+  });
+}
+
+function markDirty() {
+  setDirty(true);
+  refreshHotkeyConflicts();
+  refreshGamepadConflicts();
+}
+
+function gpButtonLabel(btnId) {
+  const d = dict();
+  const key = "gpBtn" + btnId;
+  return (typeof d[key] === "string") ? d[key] : ("Button " + btnId);
+}
+
+function refreshGamepadConflicts() {
+  const banner = document.getElementById("gamepadConflictBanner");
+  if (!banner) return;
+  const d = dict();
+  const gp = (state.config && state.config.gamepad) ? state.config.gamepad : {};
+  const openBtn = numVal("selGpOpenBtn", gp.open_button ?? 1);
+  const confirmBtn = numVal("selGpConfirmBtn", gp.confirm_button ?? 0);
+  const repeatBtn = numVal("selGpRepeatBtn", gp.repeat_last_button ?? 0);
+
+  const bindings = [];
+  if (openBtn > 0) bindings.push([openBtn, d.gpConflictOpen]);
+  if (confirmBtn > 0) bindings.push([confirmBtn, d.gpConflictConfirm]);
+  if (repeatBtn > 0) bindings.push([repeatBtn, d.gpConflictRepeat]);
+
+  const byBtn = new Map();
+  for (const [btn, label] of bindings) {
+    if (!byBtn.has(btn)) byBtn.set(btn, []);
+    byBtn.get(btn).push(label);
+  }
+
+  const conflicts = [];
+  for (const [btn, labels] of byBtn.entries()) {
+    if (labels.length > 1) {
+      conflicts.push(d.conflictEntry(gpButtonLabel(btn), labels));
+    }
+  }
+
+  if (conflicts.length === 0) {
+    banner.style.display = "none";
+    banner.innerHTML = "";
+    return;
+  }
+
+  banner.innerHTML = `<span>⚠</span><span><strong>${escapeHtml(d.gpConflictBannerTitle)}</strong>${escapeHtml(conflicts.join(d.conflictJoiner))}</span>`;
+  banner.style.display = "flex";
+}
+
+function collectGamepadForm() {
+  return {
+    enabled: document.getElementById("chkGpEnabled").checked,
+    open_button: numVal("selGpOpenBtn", 1),
+    open_behavior: document.getElementById("selGpOpenBehavior").value === "toggle" ? "toggle" : "hold",
+    select_stick: numVal("selGpStick", 0),
+    confirm_button: numVal("selGpConfirmBtn", 0),
+    repeat_last_button: numVal("selGpRepeatBtn", 0),
+    stick_deadzone: numVal("rngGpDeadzone", 0.28),
+    aim_crosshair_on_lt: document.getElementById("chkGpAimLt").checked
+  };
+}
+
+function renderGamepadStatus() {
+  const chip = document.getElementById("gpStatusChip");
+  const dot = document.getElementById("gpStatusDot");
+  const textEl = document.getElementById("gpStatusText");
+  if (!chip || !textEl) return;
+  const d = dict();
+  const st = state.status || {};
+  if (st.gamepad_available === false) {
+    chip.classList.remove("ok");
+    chip.classList.add("warn");
+    if (dot) { dot.classList.remove("ok"); dot.classList.add("warn"); }
+    textEl.textContent = d.gpStatusUnavailable;
+  } else if (st.gamepad_connected) {
+    const idx = Number(st.gamepad_index);
+    const slotNum = (Number.isInteger(idx) && idx >= 0) ? (idx + 1) : 1;
+    chip.classList.remove("warn");
+    chip.classList.add("ok");
+    if (dot) { dot.classList.remove("warn"); dot.classList.add("ok"); }
+    textEl.textContent = d.gpStatusConnected(slotNum);
+  } else {
+    chip.classList.remove("ok", "warn");
+    if (dot) dot.classList.remove("ok", "warn");
+    textEl.textContent = d.gpStatusDisconnected;
+  }
+}
+
+function refreshHotkeyConflicts() {
+  const banners = document.querySelectorAll(".js-hotkey-conflict-banner");
+  const c = state.config;
+  if (!c || !banners.length) {
+    banners.forEach(b => { b.style.display = "none"; b.innerHTML = ""; });
+    return;
+  }
+  const d = dict();
+  const triggerMode = numVal("selTriggerMode", c.trigger_mode ?? 0);
+  const bindings = [];
+  const addBinding = (vk, label) => {
+    const n = Number(vk || 0);
+    if (n > 0) bindings.push([n, label]);
+  };
+
+  addBinding(c.open_key_vk, d.conflictOpenKey);
+  if (triggerMode === 6) {
+    addBinding(c.trigger_custom_vk || 32, d.conflictCustomTrigger);
+  }
+  addBinding(c.repeat_last_hotkey_vk, d.conflictRepeatLast);
+  addBinding(c.loadout_scan_hotkey_vk, d.conflictLoadoutScan);
+  addBinding(c.loadout_equip_hotkey_vk, d.conflictLoadoutEquip);
+  if (c.crosshair) {
+    addBinding(c.crosshair.toggle_hotkey_vk, d.conflictCrosshairToggle);
+  }
+  if (Array.isArray(c.custom_slots)) {
+    for (let i = 0; i < c.custom_slots.length; i++) {
+      const sl = c.custom_slots[i];
+      if (sl && sl.hotkey_enabled && sl.hotkey_vk) {
+        addBinding(sl.hotkey_vk, d.conflictCustomSlot(i + 1));
+      }
+    }
+  }
+
+  const byVk = new Map();
+  for (const [vk, label] of bindings) {
+    if (!byVk.has(vk)) byVk.set(vk, []);
+    byVk.get(vk).push(label);
+  }
+
+  const conflicts = [];
+  for (const [vk, labels] of byVk.entries()) {
+    if (labels.length > 1) {
+      conflicts.push(d.conflictEntry(vkLabel(vk), labels));
+    }
+  }
+
+  if (conflicts.length === 0) {
+    banners.forEach(b => {
+      b.style.display = "none";
+      b.innerHTML = "";
+    });
+    return;
+  }
+
+  const html = `<span>⚠</span><span><strong>${escapeHtml(d.conflictBannerTitle)}</strong>${escapeHtml(conflicts.join(d.conflictJoiner))}</span>`;
+  banners.forEach(b => {
+    b.innerHTML = html;
+    b.style.display = "flex";
+  });
+}
+
+function updateWikiIconsProgressUi() {
+  const d = dict();
+  const st = state.status || {};
+  const busy = !!(wikiIconsFetching || st.wiki_icons_busy);
+  const done = Number(st.wiki_icons_done || 0);
+  const total = Number(st.wiki_icons_total || 0);
+
+  const iconBtn = document.getElementById("btnFetchWikiIcons");
+  if (iconBtn) {
+    iconBtn.disabled = busy;
+    iconBtn.textContent = busy ? d.fetchingWikiIconsBtn : d.fetchWikiIconsBtn;
+  }
+  const shortBtn = document.getElementById("btnFetchWikiIconsShort");
+  if (shortBtn) {
+    shortBtn.disabled = busy;
+    shortBtn.textContent = busy ? d.fetchingWikiIconsBtn : d.fetchWikiIconsShortBtn;
+  }
+  const aeIconBtn = document.getElementById("btnFetchWikiIconsAutoEquip");
+  if (aeIconBtn) {
+    aeIconBtn.disabled = busy;
+    aeIconBtn.textContent = busy ? d.fetchingWikiIconsBtn : d.fetchWikiIconsBtn;
+  }
+  const cancelBtns = [
+    document.getElementById("btnCancelWikiIcons"),
+    document.getElementById("btnCancelWikiIconsAutoEquip")
+  ];
+  for (const cancelBtn of cancelBtns) {
+    if (!cancelBtn) continue;
+    cancelBtn.style.display = busy ? "inline-block" : "none";
+    cancelBtn.disabled = !busy || wikiIconsCancelling;
+    cancelBtn.textContent = wikiIconsCancelling ? d.cancellingBtn : d.btnCancel;
+  }
+
+  const progressGroups = [
+    [
+      document.getElementById("wikiIconsProgressWrap"),
+      document.getElementById("wikiIconsProgressText"),
+      document.getElementById("wikiIconsProgressPct"),
+      document.getElementById("wikiIconsProgressBar")
+    ],
+    [
+      document.getElementById("aeWikiIconsProgressWrap"),
+      document.getElementById("aeWikiIconsProgressText"),
+      document.getElementById("aeWikiIconsProgressPct"),
+      document.getElementById("aeWikiIconsProgressBar")
+    ]
+  ];
+
+  if (!busy) {
+    wikiIconsCancelling = false;
+    for (const [wrap, , , barEl] of progressGroups) {
+      if (wrap) wrap.style.display = "none";
+      if (barEl) {
+        barEl.classList.remove("indeterminate");
+        barEl.style.width = "0%";
+      }
+    }
+    return;
+  }
+
+  let statusText = "";
+  let pctText = "...";
+  let widthPct = "100%";
+  let indeterminate = true;
+  if (total > 0) {
+    const clampedDone = Math.max(0, Math.min(done, total));
+    const pct = Math.round((clampedDone / total) * 100);
+    statusText = wikiIconsCancelling
+      ? d.wikiIconsCancellingText(clampedDone, total)
+      : d.wikiIconsProgressText(clampedDone, total);
+    pctText = `${pct}%`;
+    widthPct = `${pct}%`;
+    indeterminate = false;
+  } else {
+    statusText = wikiIconsCancelling ? d.wikiIconsCancellingPrep : d.wikiIconsPreparingText;
+  }
+
+  for (const [wrap, textEl, pctEl, barEl] of progressGroups) {
+    if (!wrap) continue;
+    wrap.style.display = "block";
+    if (textEl) textEl.textContent = statusText;
+    if (pctEl) pctEl.textContent = pctText;
+    if (barEl) {
+      barEl.classList.toggle("indeterminate", indeterminate);
+      barEl.style.width = widthPct;
+    }
+  }
+}
 
 function applyLanguageUi() {
   const d = dict();
@@ -1453,11 +2795,17 @@ function applyLanguageUi() {
   syncBtn.disabled = wikiSyncing;
   syncBtn.textContent = wikiSyncing ? d.syncingWikiBtn : d.syncWikiBtn;
 
-  const iconBtn = document.getElementById("btnFetchWikiIcons");
-  if (iconBtn) {
-    iconBtn.disabled = wikiIconsFetching;
-    iconBtn.textContent = wikiIconsFetching ? d.fetchingWikiIconsBtn : d.fetchWikiIconsBtn;
+  if (deleteProfileArmed) {
+    const delBtn = document.getElementById("btnDeleteProfile");
+    if (delBtn) delBtn.textContent = d.btnDeleteProfileConfirm;
   }
+  if (deleteLoadoutPresetArmed) {
+    const delLpBtn = document.getElementById("btnDeleteLoadoutPreset");
+    if (delLpBtn) delLpBtn.textContent = d.btnDeleteLoadoutPresetConfirm;
+  }
+
+  updateWikiIconsProgressUi();
+  renderAutoEquipIconBadge();
 
   document.getElementById("lblNewCode").textContent = newCodeStr ? codeToArrows(newCodeStr) : d.codeEmpty;
   if (recordingTarget && recordingTarget.btn) {
@@ -1475,6 +2823,9 @@ function applyLanguageUi() {
       parent.insertBefore(inpZh, inpEn);
     }
   }
+
+  refreshHotkeyConflicts();
+  refreshGamepadConflicts();
 }
 
 function setLanguage(lang) {
@@ -1485,31 +2836,69 @@ function setLanguage(lang) {
   }
   currentLang = next;
   if (state.config) state.config.language = currentLang;
+  pendingForceSync = true;
   applyLanguageUi();
   renderConfigForm();
   renderSlots();
+  renderAutoEquip();
   renderDbTable();
   renderOverview();
   postNative({ type: "set_language", language: currentLang });
   showToast(dict().toastLangSwitched);
 }
 
-function startRecordKey(field, btnEl, slotIdx = -1, allowMouse = false) {
-  if (recordingTarget && recordingTarget.btn) {
-    recordingTarget.btn.classList.remove("recording");
+function getTargetCurrentVk(t) {
+  const c = state.config;
+  if (!c || !t) return null;
+  if (t.slotIdx >= 0) {
+    return (c.custom_slots && c.custom_slots[t.slotIdx]) ? (c.custom_slots[t.slotIdx].hotkey_vk || 0) : 0;
   }
-  recordingTarget = { field, btn: btnEl, slotIdx, allowMouse: allowMouse || slotIdx >= 0 };
+  if (t.field === "crosshair_toggle_vk") {
+    return (c.crosshair && c.crosshair.toggle_hotkey_vk) ? c.crosshair.toggle_hotkey_vk : 0;
+  }
+  if (t.field === "trigger_custom_vk") {
+    return c.trigger_custom_vk || 32;
+  }
+  if (t.field === "loadout_equip_hotkey_vk") {
+    return (c.loadout_equip_hotkey_vk !== undefined) ? c.loadout_equip_hotkey_vk : 120;
+  }
+  return c[t.field] || 0;
+}
+
+function restoreRecordingBtn(t) {
+  if (!t || !t.btn) return;
+  t.btn.classList.remove("recording");
+  const vk = getTargetCurrentVk(t);
+  t.btn.textContent = (vk !== null) ? vkLabel(vk) : (t.prevText || "");
+}
+
+function startRecordKey(field, btnEl, slotIdx = -1, allowMouse = false) {
+  if (recordingTarget) {
+    restoreRecordingBtn(recordingTarget);
+    recordingTarget = null;
+  }
+  recordingTarget = {
+    field,
+    btn: btnEl,
+    slotIdx,
+    allowMouse: allowMouse || slotIdx >= 0,
+    prevText: btnEl.textContent
+  };
   btnEl.classList.add("recording");
   btnEl.textContent = dict().recordingKey;
 }
 
 function clearOptionalKey(field, slotIdx = -1) {
   if (!state.config) return;
-  if (recordingTarget && recordingTarget.btn) {
-    recordingTarget.btn.classList.remove("recording");
+  if (recordingTarget) {
+    restoreRecordingBtn(recordingTarget);
     recordingTarget = null;
   }
   if (slotIdx >= 0) {
+    if (!Array.isArray(state.config.custom_slots)) state.config.custom_slots = [];
+    if (!state.config.custom_slots[slotIdx]) {
+      state.config.custom_slots[slotIdx] = { stratagem_id: "", hotkey_vk: 0, hotkey_enabled: false };
+    }
     state.config.custom_slots[slotIdx].hotkey_vk = 0;
     state.config.custom_slots[slotIdx].hotkey_enabled = false;
     renderSlots();
@@ -1522,11 +2911,13 @@ function clearOptionalKey(field, slotIdx = -1) {
     state.config[field] = 0;
     const map = {
       repeat_last_hotkey_vk: "btnRepeatLastKey",
-      loadout_scan_hotkey_vk: "btnLoadoutScanKey"
+      loadout_scan_hotkey_vk: "btnLoadoutScanKey",
+      loadout_equip_hotkey_vk: "btnLoadoutEquipKey"
     };
     const btn = map[field] ? document.getElementById(map[field]) : null;
     if (btn) btn.textContent = vkLabel(0);
   }
+  markDirty();
   showToast(dict().toastKeyCleared);
 }
 
@@ -1534,12 +2925,25 @@ window.addEventListener("keydown", (e) => {
   if (!recordingTarget) return;
   e.preventDefault();
   e.stopPropagation();
-  let vk = e.keyCode;
-  if (vk === 17) vk = (e.location === 2) ? 163 : 162;
-  if (vk === 16) vk = (e.location === 2) ? 161 : 160;
-  if (vk === 18) vk = (e.location === 2) ? 165 : 164;
+  let vk = Object.prototype.hasOwnProperty.call(CODE_TO_VK, e.code)
+    ? CODE_TO_VK[e.code]
+    : 0;
+  if (!vk) {
+    if (e.isComposing || e.keyCode === 229 || e.keyCode === 0) {
+      showToast(dict().toastImeHint);
+      return;
+    }
+    vk = e.keyCode;
+    if (vk === 17) vk = (e.location === 2) ? 163 : 162;
+    if (vk === 16) vk = (e.location === 2) ? 161 : 160;
+    if (vk === 18) vk = (e.location === 2) ? 165 : 164;
+  }
   if (vk === 27) {
     finishRecord(null);
+    return;
+  }
+  if (!vk || vk === 229) {
+    showToast(dict().toastImeHint);
     return;
   }
   finishRecord(vk);
@@ -1558,9 +2962,13 @@ function finishRecord(vk) {
   const t = recordingTarget;
   recordingTarget = null;
   if (!t) return;
-  t.btn.classList.remove("recording");
   if (vk !== null && state.config) {
+    t.btn.classList.remove("recording");
     if (t.slotIdx >= 0) {
+      if (!Array.isArray(state.config.custom_slots)) state.config.custom_slots = [];
+      if (!state.config.custom_slots[t.slotIdx]) {
+        state.config.custom_slots[t.slotIdx] = { stratagem_id: "", hotkey_vk: 0, hotkey_enabled: false };
+      }
       state.config.custom_slots[t.slotIdx].hotkey_vk = vk;
       state.config.custom_slots[t.slotIdx].hotkey_enabled = true;
       renderSlots();
@@ -1572,16 +2980,33 @@ function finishRecord(vk) {
       state.config[t.field] = vk;
       t.btn.textContent = vkLabel(vk);
     }
+    markDirty();
     showToast(dict().toastRecorded(vkLabel(vk)));
   } else {
-    renderConfigForm();
-    renderSlots();
+    restoreRecordingBtn(t);
+  }
+}
+
+function resetDeleteProfileArm() {
+  deleteProfileArmed = false;
+  if (deleteProfileTimer) {
+    clearTimeout(deleteProfileTimer);
+    deleteProfileTimer = null;
+  }
+  const btn = document.getElementById("btnDeleteProfile");
+  if (btn) {
+    btn.classList.remove("confirm-armed");
+    btn.textContent = dict().btnDeleteProfile;
   }
 }
 
 function renderProfiles() {
   const c = state.config;
   if (!c || !Array.isArray(c.profiles)) return;
+  if (lastActiveProfileId !== null && lastActiveProfileId !== c.active_profile_id) {
+    resetDeleteProfileArm();
+  }
+  lastActiveProfileId = c.active_profile_id;
   const html = c.profiles.map(p =>
     `<option value="${escapeHtml(p.id)}" ${p.id === c.active_profile_id ? "selected" : ""}>${escapeHtml(p.name)}</option>`
   ).join("");
@@ -1590,11 +3015,16 @@ function renderProfiles() {
   if (selSide) selSide.innerHTML = html;
   if (selOv) selOv.innerHTML = html;
   const delBtn = document.getElementById("btnDeleteProfile");
-  if (delBtn) delBtn.disabled = c.profiles.length <= 1;
+  if (delBtn) {
+    if (c.profiles.length <= 1) resetDeleteProfileArm();
+    delBtn.disabled = c.profiles.length <= 1;
+  }
 }
 
 function onSwitchProfile(id) {
   if (!id || !state.config || id === state.config.active_profile_id) return;
+  resetDeleteProfileArm();
+  pendingForceSync = true;
   postNative({ type: "switch_profile", id });
 }
 
@@ -1606,6 +3036,8 @@ function createProfile() {
     inp.focus();
     return;
   }
+  resetDeleteProfileArm();
+  pendingForceSync = true;
   postNative({ type: "create_profile", name });
   inp.value = "";
 }
@@ -1619,32 +3051,71 @@ function renameActiveProfile() {
     inp.focus();
     return;
   }
+  resetDeleteProfileArm();
+  pendingForceSync = true;
   postNative({ type: "rename_profile", id: state.config.active_profile_id, name });
   inp.value = "";
 }
 
 function deleteActiveProfile() {
   if (!state.config || !state.config.profiles || state.config.profiles.length <= 1) return;
+  const btn = document.getElementById("btnDeleteProfile");
+  if (!deleteProfileArmed) {
+    deleteProfileArmed = true;
+    if (btn) {
+      btn.classList.add("confirm-armed");
+      btn.textContent = dict().btnDeleteProfileConfirm;
+    }
+    if (deleteProfileTimer) clearTimeout(deleteProfileTimer);
+    deleteProfileTimer = setTimeout(() => {
+      resetDeleteProfileArm();
+    }, 3500);
+    return;
+  }
+  resetDeleteProfileArm();
+  pendingForceSync = true;
   postNative({ type: "delete_profile", id: state.config.active_profile_id });
 }
 
 function onChModeChange() {
-  const v = Number(document.getElementById("selChMode").value);
+  const v = numVal("selChMode", 0);
   document.getElementById("rowChHideMmb").style.display = (v === 0) ? "flex" : "none";
 }
 
-function pickChColor(hex) {
+function updateCrosshairSliderVisibility() {
+  const style = numVal("selChStyle", 2);
+  const useSize = (style !== 0);
+  const useThick = (style !== 0);
+  const useGap = (style === 1 || style === 3);
+  const useDot = (style !== 1);
+  const pairs = [
+    ["rngChSize", "wrapLblChSize", useSize],
+    ["rngChThick", "wrapLblChThick", useThick],
+    ["rngChGap", "wrapLblChGap", useGap],
+    ["rngChDot", "wrapLblChDot", useDot]
+  ];
+  for (const [inpId, lblId, enabled] of pairs) {
+    const inp = document.getElementById(inpId);
+    const lbl = document.getElementById(lblId);
+    if (inp) inp.disabled = !enabled;
+    if (lbl) lbl.classList.toggle("dimmed", !enabled);
+  }
+}
+
+function pickChColor(hex, fromUser = false) {
   const norm = String(hex || "#38f2ff").toLowerCase();
   document.getElementById("inpChColor").value = norm;
   document.querySelectorAll(".swatch").forEach(el => {
     el.classList.toggle("active", el.getAttribute("data-color") === norm);
   });
   drawCrosshairPreview();
+  if (fromUser) markDirty();
 }
 
 function resetChOffset() {
   document.getElementById("inpChOffX").value = 0;
   document.getElementById("inpChOffY").value = 0;
+  markDirty();
 }
 
 function collectCrosshairForm() {
@@ -1652,18 +3123,18 @@ function collectCrosshairForm() {
   return {
     enabled: document.getElementById("chkChEnabled").checked,
     toggle_hotkey_vk: existing.toggle_hotkey_vk || 0,
-    display_mode: Number(document.getElementById("selChMode").value) || 0,
+    display_mode: numVal("selChMode", 0),
     hide_on_mmb_ads: document.getElementById("chkChHideMmb").checked,
-    style: Number(document.getElementById("selChStyle").value) || 0,
+    style: numVal("selChStyle", 2),
     color_hex: document.getElementById("inpChColor").value || "#38f2ff",
-    opacity: Number(document.getElementById("rngChOpacity").value) || 0.92,
-    size_px: Number(document.getElementById("rngChSize").value) || 14,
-    thickness_px: Number(document.getElementById("rngChThick").value) || 2,
-    gap_px: Number(document.getElementById("rngChGap").value) || 4,
-    dot_radius_px: Number(document.getElementById("rngChDot").value) || 2.2,
+    opacity: numVal("rngChOpacity", 0.92),
+    size_px: numVal("rngChSize", 14),
+    thickness_px: numVal("rngChThick", 2),
+    gap_px: numVal("rngChGap", 4),
+    dot_radius_px: numVal("rngChDot", 2.2),
     outline: document.getElementById("chkChOutline").checked,
-    offset_x: Number(document.getElementById("inpChOffX").value) || 0,
-    offset_y: Number(document.getElementById("inpChOffY").value) || 0
+    offset_x: numVal("inpChOffX", 0),
+    offset_y: numVal("inpChOffY", 0)
   };
 }
 
@@ -1723,25 +3194,56 @@ function previewCrosshair() {
   postNative({ type: "preview_crosshair", crosshair: collectCrosshairForm() });
 }
 
+function previewWheel() {
+  const c = state.config || {};
+  postNative({
+    type: "preview_wheel",
+    scale: numVal("rngScale", c.wheel_scale ?? 1.0),
+    opacity: numVal("rngOpacity", c.wheel_opacity ?? 0.88),
+    deadzone_px: numVal("rngDeadzone", c.wheel_deadzone_px ?? 30),
+    wheel_source_mode: c.wheel_source_mode || "dynamic_hud"
+  });
+}
+
+function syncLoadoutFromHud() {
+  pendingForceSync = true;
+  postNative({ type: "sync_loadout_from_hud" });
+}
+
+function cancelLoadoutEquip() {
+  postNative({ type: "cancel_loadout_equip" });
+}
+
 function triggerWikiIconsFetch() {
   if (wikiIconsFetching) return;
   wikiIconsFetching = true;
-  applyLanguageUi();
+  wikiIconsCancelling = false;
+  updateWikiIconsProgressUi();
   postNative({ type: "fetch_wiki_icons" });
+}
+
+function cancelWikiIconsFetch() {
+  if (!wikiIconsFetching || wikiIconsCancelling) return;
+  wikiIconsCancelling = true;
+  updateWikiIconsProgressUi();
+  postNative({ type: "cancel_wiki_icons" });
 }
 
 function setWheelMode(mode) {
   if (!state.config) return;
   state.config.wheel_source_mode = mode;
+  document.getElementById("ovModeHud").classList.toggle("selected", mode !== "loadout_4_plus_6");
+  document.getElementById("ovMode46").classList.toggle("selected", mode === "loadout_4_plus_6");
+  pendingForceSync = true;
   saveConfig();
 }
 
 function onTriggerModeChange() {
-  const v = Number(document.getElementById("selTriggerMode").value);
+  const v = numVal("selTriggerMode", 0);
   document.getElementById("rowCustomTriggerKey").style.display = (v === 6) ? "flex" : "none";
 }
 function onDirPresetChange() {
-  const v = Number(document.getElementById("selDirPreset").value);
+  const v = numVal("selDirPreset", 0);
   document.getElementById("customDirGrid").style.display = (v === 2) ? "grid" : "none";
 }
 
@@ -1786,6 +3288,11 @@ function renderConfigForm() {
   document.getElementById("rngOpacity").value = c.wheel_opacity;
   document.getElementById("lblOpacity").textContent = Math.round(c.wheel_opacity * 100);
   document.getElementById("btnLoadoutScanKey").textContent = vkLabel(c.loadout_scan_hotkey_vk || 0);
+  document.getElementById("btnLoadoutEquipKey").textContent = vkLabel(
+    c.loadout_equip_hotkey_vk !== undefined ? c.loadout_equip_hotkey_vk : 120
+  );
+  document.getElementById("inpLoadoutEquipDelay").value = c.loadout_equip_step_delay_ms ?? 180;
+  document.getElementById("chkLoadoutEquipDebug").checked = !!c.loadout_equip_debug_captures;
   document.getElementById("btnRepeatLastKey").textContent = vkLabel(c.repeat_last_hotkey_vk || 0);
 
   const ch = c.crosshair || {};
@@ -1808,28 +3315,603 @@ function renderConfigForm() {
   document.getElementById("chkChOutline").checked = ch.outline !== false;
   document.getElementById("inpChOffX").value = ch.offset_x ?? 0;
   document.getElementById("inpChOffY").value = ch.offset_y ?? 0;
-  pickChColor(ch.color_hex || "#38f2ff");
+  updateCrosshairSliderVisibility();
+  pickChColor(ch.color_hex || "#38f2ff", false);
+
+  const gp = c.gamepad || {};
+  document.getElementById("chkGpEnabled").checked = !!gp.enabled;
+  const gpOpen = Number(gp.open_button ?? 1);
+  document.getElementById("selGpOpenBtn").value = String((gpOpen >= 1 && gpOpen <= 16) ? gpOpen : 1);
+  document.getElementById("selGpOpenBehavior").value = (gp.open_behavior === "toggle") ? "toggle" : "hold";
+  document.getElementById("selGpStick").value = String(gp.select_stick === 1 ? 1 : 0);
+  const gpConfirm = Number(gp.confirm_button ?? 0);
+  document.getElementById("selGpConfirmBtn").value = String((gpConfirm >= 0 && gpConfirm <= 16) ? gpConfirm : 0);
+  const gpRepeat = Number(gp.repeat_last_button ?? 0);
+  document.getElementById("selGpRepeatBtn").value = String((gpRepeat >= 0 && gpRepeat <= 16) ? gpRepeat : 0);
+  const gpDzRaw = Number(gp.stick_deadzone ?? 0.28);
+  const gpDz = Number.isFinite(gpDzRaw) ? Math.max(0.15, Math.min(0.65, gpDzRaw)) : 0.28;
+  document.getElementById("rngGpDeadzone").value = gpDz.toFixed(2);
+  document.getElementById("lblGpDeadzone").textContent = Math.round(gpDz * 100) + "%";
+  document.getElementById("chkGpAimLt").checked = gp.aim_crosshair_on_lt !== false;
+
   renderProfiles();
+  renderAutoEquip();
+  refreshHotkeyConflicts();
+  refreshGamepadConflicts();
 }
 
-function buildStratagemOptionsHtml(selectedId, excludeMission) {
+function findStratagemById(id) {
+  if (!id || !Array.isArray(state.stratagems)) return null;
+  for (const s of state.stratagems) {
+    if (s && s.id === id) return s;
+  }
+  return null;
+}
+
+function normalizeFourSlots(arr) {
+  const out = ["", "", "", ""];
+  if (Array.isArray(arr)) {
+    for (let i = 0; i < 4 && i < arr.length; i++) {
+      out[i] = typeof arr[i] === "string" ? arr[i] : "";
+    }
+  }
+  return out;
+}
+
+function getLoadoutPresets() {
+  const c = state.config;
+  if (c) {
+    if (!Array.isArray(c.loadout_presets) || c.loadout_presets.length === 0) {
+      const defId = c.active_loadout_preset_id || "default_loadout";
+      c.loadout_presets = [{
+        id: defId,
+        name: dict().aePresetDefaultName,
+        slots: normalizeFourSlots(c.loadout_slots)
+      }];
+      c.active_loadout_preset_id = defId;
+    }
+    return c.loadout_presets;
+  }
+  return [{
+    id: "default_loadout",
+    name: dict().aePresetDefaultName,
+    slots: ["", "", "", ""]
+  }];
+}
+
+function getActiveLoadoutPreset() {
+  const presets = getLoadoutPresets();
+  const activeId = (state.config && state.config.active_loadout_preset_id) || "";
+  for (const p of presets) {
+    if (p && p.id === activeId) {
+      p.slots = normalizeFourSlots(p.slots);
+      return p;
+    }
+  }
+  const first = presets[0];
+  if (first) first.slots = normalizeFourSlots(first.slots);
+  return first;
+}
+
+function resetDeleteLoadoutPresetArm() {
+  deleteLoadoutPresetArmed = false;
+  if (deleteLoadoutPresetTimer) {
+    clearTimeout(deleteLoadoutPresetTimer);
+    deleteLoadoutPresetTimer = null;
+  }
+  const btn = document.getElementById("btnDeleteLoadoutPreset");
+  if (btn) {
+    btn.classList.remove("confirm-armed");
+    btn.textContent = dict().btnDeleteLoadoutPreset;
+  }
+}
+
+function renderAutoEquipIconBadge() {
+  const chip = document.getElementById("aeIconReadyChip");
+  const dot = document.getElementById("aeIconReadyDot");
+  const textEl = document.getElementById("aeIconReadyText");
+  if (!chip || !textEl) return;
+  const d = dict();
+  const st = state.status || {};
+  const cached = Number(st.cached_icon_count || 0);
+  const wiki = Number(st.wiki_icon_count || 0);
+  const ready = (cached + wiki) > 0;
+  chip.classList.toggle("ok", ready);
+  chip.classList.toggle("warn", !ready);
+  if (dot) {
+    dot.classList.toggle("ok", ready);
+    dot.classList.toggle("warn", !ready);
+  }
+  textEl.textContent = ready ? d.aeIconReady(cached, wiki) : d.aeIconMissing;
+}
+
+function renderAutoEquip() {
+  const d = dict();
+  const presets = getLoadoutPresets();
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+
+  if (lastActiveLoadoutPresetId !== null && lastActiveLoadoutPresetId !== active.id) {
+    resetDeleteLoadoutPresetArm();
+  }
+  lastActiveLoadoutPresetId = active.id;
+
+  const listEl = document.getElementById("aePresetList");
+  if (listEl) {
+    listEl.innerHTML = presets.map(p => {
+      const slots = normalizeFourSlots(p.slots);
+      const isAct = p.id === active.id;
+      const dotsHtml = slots.map(sid => {
+        const s = findStratagemById(sid);
+        const cls = s && s.color ? ` ${escapeHtml(s.color)}` : "";
+        const tip = s ? stratagemName(s) : d.aeSlotEmptyTag;
+        return `<span class="ae-mini-dot${cls}" title="${escapeHtml(tip)}"></span>`;
+      }).join("");
+      return `<button type="button" class="ae-preset-pill${isAct ? " active" : ""}" data-ae-preset-id="${escapeHtml(p.id)}">
+        <span>${escapeHtml(p.name || d.aePresetDefaultName)}</span>
+        <span class="ae-preset-dots">${dotsHtml}</span>
+      </button>`;
+    }).join("");
+  }
+
+  const delBtn = document.getElementById("btnDeleteLoadoutPreset");
+  if (delBtn) {
+    if (presets.length <= 1) resetDeleteLoadoutPresetArm();
+    delBtn.disabled = presets.length <= 1;
+  }
+
+  const activeSlots = normalizeFourSlots(active.slots);
+  const filledCount = activeSlots.filter(id => !!id).length;
+
+  const titleEl = document.getElementById("aeActivePresetTitle");
+  if (titleEl) titleEl.textContent = active.name || d.aePresetDefaultName;
+
+  const filledEl = document.getElementById("aeSlotsFilledBadge");
+  if (filledEl) {
+    filledEl.textContent = d.aeSlotsFilled(filledCount);
+    filledEl.classList.toggle("ok", filledCount === 4);
+  }
+
+  const gridEl = document.getElementById("aeSlotsGrid");
+  if (gridEl) {
+    gridEl.innerHTML = activeSlots.map((sid, idx) => {
+      const s = findStratagemById(sid);
+      const isPicking = aePickerSlot === idx;
+      const isEmpty = !sid;
+      const colorCls = s && s.color ? ` color-${escapeHtml(s.color)}` : "";
+      const cardCls = `ae-slot-card${isEmpty ? " empty" : colorCls}${isPicking ? " picking" : ""}`;
+      const catBadge = s
+        ? `<span class="badge c-${escapeHtml(s.color)}">${escapeHtml(colorName(s.color))}</span>`
+        : `<span class="badge" style="background:rgba(139,151,171,0.14);color:var(--muted);">${escapeHtml(d.aeSlotEmptyTag)}</span>`;
+      const clearBtn = !isEmpty
+        ? `<button type="button" class="ae-slot-clear" data-ae-clear-slot="${idx}" title="${escapeHtml(d.aeClearSlotTitle)}">×</button>`
+        : "";
+      let bodyHtml = "";
+      if (s) {
+        const primary = stratagemName(s);
+        const subHtml = (!isEn() && s.name_zh && s.name_en && s.name_zh !== s.name_en)
+          ? `<div class="ae-slot-sub">${escapeHtml(s.name_en)}</div>`
+          : "";
+        bodyHtml = `
+          <div class="ae-slot-name">${escapeHtml(primary)}</div>
+          ${subHtml}
+          <div class="arrows ae-slot-arrows">${escapeHtml(codeToArrows(s.code))}</div>`;
+      } else if (sid) {
+        bodyHtml = `
+          <div class="ae-slot-name" style="color:var(--muted);">${escapeHtml(d.aeSlotUnknown)}</div>
+          <div class="ae-slot-sub">${escapeHtml(sid)}</div>`;
+      } else {
+        bodyHtml = `<div class="ae-slot-empty-hint">${escapeHtml(d.aeSlotClickHint)}</div>`;
+      }
+      return `<div class="${cardCls}" data-ae-slot="${idx}">
+        <div class="ae-slot-top">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <span class="ae-slot-num">${escapeHtml(d.aeSlotNum(idx + 1))}</span>
+            ${catBadge}
+          </div>
+          ${clearBtn}
+        </div>
+        ${bodyHtml}
+      </div>`;
+    }).join("");
+  }
+
+  const drawer = document.getElementById("aePickerDrawer");
+  if (drawer) {
+    if (aePickerSlot >= 0 && aePickerSlot < 4) {
+      drawer.classList.add("open");
+      const pickerTitle = document.getElementById("aePickerTitle");
+      if (pickerTitle) pickerTitle.textContent = d.aePickerTitle(aePickerSlot + 1);
+      syncAeColorPillState();
+      renderAePickerGrid();
+    } else {
+      drawer.classList.remove("open");
+    }
+  }
+
+  renderAutoEquipIconBadge();
+}
+
+function syncAeColorPillState() {
+  const pillsWrap = document.getElementById("aePickerColorPills");
+  if (!pillsWrap) return;
+  pillsWrap.querySelectorAll("[data-ae-color]").forEach(btn => {
+    btn.classList.toggle("active", (btn.getAttribute("data-ae-color") || "") === aePickerColor);
+  });
+}
+
+function renderAePickerGrid() {
+  const grid = document.getElementById("aePickerGrid");
+  if (!grid) return;
+  const d = dict();
+  const active = getActiveLoadoutPreset();
+  const activeSlots = active ? normalizeFourSlots(active.slots) : ["", "", "", ""];
+
+  const searchInp = document.getElementById("inpAePickerSearch");
+  const rawQ = searchInp ? searchInp.value.trim() : "";
+  const q = rawQ.toLowerCase();
+  const qCompact = q.replace(/\s+/g, "");
+  const clearBtn = document.getElementById("btnClearAeSearch");
+  if (clearBtn) clearBtn.style.display = rawQ ? "inline-block" : "none";
+
+  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const colorRank = { red: 0, blue: 1, green: 2 };
+  const locale = isEn() ? "en" : "zh";
+
+  const filtered = (Array.isArray(state.stratagems) ? state.stratagems : [])
+    .filter(s => {
+      if (!s || s.color === "yellow") return false;
+      if (aePickerColor && s.color !== aePickerColor) return false;
+      if (tokens.length > 0) {
+        const arrowsSpaced = codeToArrows(s.code);
+        const arrowsCompact = arrowsSpaced.replace(/\s+/g, "");
+        const hay = `${s.name_zh || ""} ${s.name_en || ""} ${s.id || ""} ${s.code || ""} ${arrowsSpaced} ${arrowsCompact}`.toLowerCase();
+        const matchTokens = tokens.every(tok => hay.includes(tok));
+        const matchCompact = qCompact.length > 0 && (arrowsCompact.includes(qCompact) || String(s.code || "").toLowerCase().includes(qCompact));
+        if (!matchTokens && !matchCompact) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (!aePickerColor) {
+        const ra = Object.prototype.hasOwnProperty.call(colorRank, a.color) ? colorRank[a.color] : 3;
+        const rb = Object.prototype.hasOwnProperty.call(colorRank, b.color) ? colorRank[b.color] : 3;
+        if (ra !== rb) return ra - rb;
+      }
+      return stratagemName(a).localeCompare(stratagemName(b), locale);
+    });
+
+  if (filtered.length === 0) {
+    grid.innerHTML = `<div class="ae-picker-empty">${escapeHtml(d.aePickerEmpty)}</div>`;
+    return;
+  }
+
+  grid.innerHTML = filtered.map(s => {
+    const existingIdx = activeSlots.indexOf(s.id);
+    const isCurrent = existingIdx >= 0 && existingIdx === aePickerSlot;
+    const isOther = existingIdx >= 0 && existingIdx !== aePickerSlot;
+    const colorCls = s.color ? ` color-${escapeHtml(s.color)}` : "";
+    const stateCls = isCurrent ? " in-current" : (isOther ? " in-other" : "");
+    const tagHtml = isCurrent
+      ? `<span class="ae-picked-tag">${escapeHtml(d.aePickedCurrent)}</span>`
+      : (isOther ? `<span class="ae-picked-tag other">${escapeHtml(d.aePickedOther(existingIdx + 1))}</span>` : "");
+    const primary = stratagemName(s);
+    const subHtml = (!isEn() && s.name_zh && s.name_en && s.name_zh !== s.name_en)
+      ? `<div class="ae-pick-sub">${escapeHtml(s.name_en)}</div>`
+      : "";
+    return `<button type="button" class="ae-pick-item${colorCls}${stateCls}" data-ae-pick-id="${escapeHtml(s.id)}">
+      <div class="ae-pick-top">
+        <span class="ae-pick-name">${escapeHtml(primary)}</span>
+        ${tagHtml}
+      </div>
+      ${subHtml}
+      <div class="arrows ae-pick-arrows">${escapeHtml(codeToArrows(s.code))}</div>
+    </button>`;
+  }).join("");
+}
+
+function selectLoadoutPreset(id) {
+  if (!id || !state.config) return;
+  const active = getActiveLoadoutPreset();
+  if (active && active.id === id) return;
+  resetDeleteLoadoutPresetArm();
+  state.config.active_loadout_preset_id = id;
+  pendingPresetSync = true;
+  renderAutoEquip();
+  postNative({ type: "select_loadout_preset", id });
+}
+
+function createLoadoutPreset() {
+  if (!state.config) return;
+  const inp = document.getElementById("inpLoadoutPresetName");
+  const name = inp ? inp.value.trim() : "";
+  const active = getActiveLoadoutPreset();
+  const slots = active ? normalizeFourSlots(active.slots) : ["", "", "", ""];
+  resetDeleteLoadoutPresetArm();
+  pendingPresetSync = true;
+  postNative({ type: "create_loadout_preset", name, slots });
+  if (inp) inp.value = "";
+}
+
+function renameActiveLoadoutPreset() {
+  if (!state.config) return;
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+  const inp = document.getElementById("inpLoadoutPresetName");
+  const name = inp ? inp.value.trim() : "";
+  if (!name) {
+    showToast(dict().toastLoadoutPresetNameEmpty);
+    if (inp) inp.focus();
+    return;
+  }
+  resetDeleteLoadoutPresetArm();
+  active.name = name;
+  pendingPresetSync = true;
+  renderAutoEquip();
+  postNative({ type: "rename_loadout_preset", id: active.id, name });
+  if (inp) inp.value = "";
+}
+
+function deleteActiveLoadoutPreset() {
+  const presets = getLoadoutPresets();
+  if (!state.config || presets.length <= 1) return;
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+  const btn = document.getElementById("btnDeleteLoadoutPreset");
+  if (!deleteLoadoutPresetArmed) {
+    deleteLoadoutPresetArmed = true;
+    if (btn) {
+      btn.classList.add("confirm-armed");
+      btn.textContent = dict().btnDeleteLoadoutPresetConfirm;
+    }
+    if (deleteLoadoutPresetTimer) clearTimeout(deleteLoadoutPresetTimer);
+    deleteLoadoutPresetTimer = setTimeout(() => {
+      resetDeleteLoadoutPresetArm();
+    }, 3500);
+    return;
+  }
+  resetDeleteLoadoutPresetArm();
+  aePickerSlot = -1;
+  pendingPresetSync = true;
+  postNative({ type: "delete_loadout_preset", id: active.id });
+}
+
+function importHudToLoadoutPreset() {
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+  pendingPresetSync = true;
+  postNative({ type: "import_hud_to_loadout_preset", id: active.id });
+}
+
+function syncLoadoutPresetTo46() {
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+  pendingPresetSync = true;
+  pendingSync46 = true;
+  postNative({ type: "sync_loadout_preset_to_46", id: active.id });
+}
+
+function openAePicker(slotIdx) {
+  if (slotIdx < 0 || slotIdx > 3) return;
+  if (aePickerSlot === slotIdx) {
+    closeAePicker();
+    return;
+  }
+  aePickerSlot = slotIdx;
+  const searchInp = document.getElementById("inpAePickerSearch");
+  if (searchInp) searchInp.value = "";
+  renderAutoEquip();
+  if (searchInp) {
+    searchInp.focus();
+  }
+}
+
+function closeAePicker() {
+  aePickerSlot = -1;
+  renderAutoEquip();
+}
+
+function setAePickerColor(color) {
+  aePickerColor = color || "";
+  syncAeColorPillState();
+  renderAePickerGrid();
+}
+
+function clearAePickerSearch() {
+  const inp = document.getElementById("inpAePickerSearch");
+  if (inp) {
+    inp.value = "";
+    inp.focus();
+  }
+  renderAePickerGrid();
+}
+
+function clearAeSlot(slotIdx) {
+  if (slotIdx < 0 || slotIdx > 3 || !state.config) return;
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+  const slots = normalizeFourSlots(active.slots);
+  if (!slots[slotIdx]) return;
+  slots[slotIdx] = "";
+  active.slots = slots;
+  pendingPresetSync = true;
+  renderAutoEquip();
+  postNative({ type: "update_loadout_preset_slots", id: active.id, slots });
+}
+
+function pickAeStratagem(stratagemId) {
+  if (!stratagemId || aePickerSlot < 0 || aePickerSlot > 3 || !state.config) return;
+  const active = getActiveLoadoutPreset();
+  if (!active) return;
+  const slots = normalizeFourSlots(active.slots);
+  const existingIdx = slots.indexOf(stratagemId);
+  if (existingIdx >= 0 && existingIdx !== aePickerSlot) {
+    const prev = slots[aePickerSlot] || "";
+    slots[aePickerSlot] = stratagemId;
+    slots[existingIdx] = prev;
+    showToast(dict().toastAeSwapped(aePickerSlot + 1, existingIdx + 1));
+  } else {
+    slots[aePickerSlot] = stratagemId;
+  }
+  active.slots = slots;
+  pendingPresetSync = true;
+  postNative({ type: "update_loadout_preset_slots", id: active.id, slots });
+
+  let nextEmpty = -1;
+  for (let offset = 1; offset <= 3; offset++) {
+    const cand = (aePickerSlot + offset) % 4;
+    if (!slots[cand]) {
+      nextEmpty = cand;
+      break;
+    }
+  }
+  const searchInp = document.getElementById("inpAePickerSearch");
+  if (nextEmpty >= 0) {
+    aePickerSlot = nextEmpty;
+    if (searchInp) searchInp.value = "";
+    renderAutoEquip();
+    if (searchInp) searchInp.focus();
+  } else {
+    aePickerSlot = -1;
+    renderAutoEquip();
+  }
+}
+
+document.getElementById("aePresetList").addEventListener("click", (e) => {
+  const pill = e.target.closest("[data-ae-preset-id]");
+  if (!pill) return;
+  selectLoadoutPreset(pill.getAttribute("data-ae-preset-id"));
+});
+
+document.getElementById("aeSlotsGrid").addEventListener("click", (e) => {
+  const clearBtn = e.target.closest("[data-ae-clear-slot]");
+  if (clearBtn) {
+    e.stopPropagation();
+    clearAeSlot(Number(clearBtn.getAttribute("data-ae-clear-slot")));
+    return;
+  }
+  const card = e.target.closest("[data-ae-slot]");
+  if (!card) return;
+  openAePicker(Number(card.getAttribute("data-ae-slot")));
+});
+
+document.getElementById("aePickerGrid").addEventListener("click", (e) => {
+  const item = e.target.closest("[data-ae-pick-id]");
+  if (!item) return;
+  pickAeStratagem(item.getAttribute("data-ae-pick-id"));
+});
+
+document.addEventListener("keydown", (e) => {
+  if (recordingTarget) return;
+  if (e.key === "Escape" && aePickerSlot >= 0) {
+    const tab = document.getElementById("tab-autoequip");
+    if (tab && tab.classList.contains("active")) {
+      e.preventDefault();
+      closeAePicker();
+    }
+  }
+});
+
+function buildStratagemOptionsHtml(selectedId, excludeMission, sortedStratagems, filterQuery = "") {
   const d = dict();
   const locale = isEn() ? "en" : "zh";
+  const list = Array.isArray(sortedStratagems)
+    ? sortedStratagems
+    : [...state.stratagems].sort((a, b) => stratagemName(a).localeCompare(stratagemName(b), locale));
+  const q = String(filterQuery || "").trim().toLowerCase();
+
+  const groups = { red: [], blue: [], green: [], yellow: [], other: [] };
+  for (const s of list) {
+    const isSelected = (s.id === selectedId);
+    if (!isSelected) {
+      if (excludeMission && s.color === "yellow") continue;
+      if (q) {
+        const hay = `${s.name_zh || ""} ${s.name_en || ""} ${s.code || ""} ${s.id || ""}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+    }
+    const bucket = Object.prototype.hasOwnProperty.call(groups, s.color) ? s.color : "other";
+    groups[bucket].push(s);
+  }
+
+  const groupMeta = [
+    ["red", d.filterRed],
+    ["blue", d.filterBlue],
+    ["green", d.filterGreen],
+    ["yellow", d.filterYellow],
+    ["other", d.colorNames.other]
+  ];
+
   let html = `<option value="">${escapeHtml(d.slotUnassigned)}</option>`;
-  const sorted = [...state.stratagems].sort((a, b) => stratagemName(a).localeCompare(stratagemName(b), locale));
-  for (const s of sorted) {
-    if (excludeMission && s.color === "yellow") continue;
-    const sel = (s.id === selectedId) ? "selected" : "";
-    const label = `${stratagemName(s)} [${codeToArrows(s.code)}]`;
-    html += `<option value="${escapeHtml(s.id)}" ${sel}>${escapeHtml(label)}</option>`;
+  for (const [key, groupLabel] of groupMeta) {
+    const items = groups[key];
+    if (!items || items.length === 0) continue;
+    html += `<optgroup label="${escapeHtml(groupLabel)}">`;
+    for (const s of items) {
+      const sel = (s.id === selectedId) ? "selected" : "";
+      const label = `${stratagemName(s)} [${codeToArrows(s.code)}]`;
+      html += `<option value="${escapeHtml(s.id)}" ${sel}>${escapeHtml(label)}</option>`;
+    }
+    html += `</optgroup>`;
   }
   return html;
+}
+
+function onLoadoutSlotChange(idx, val) {
+  if (!state.config) return;
+  if (!Array.isArray(state.config.loadout_slots)) state.config.loadout_slots = ["", "", "", ""];
+  state.config.loadout_slots[idx] = val;
+  markDirty();
+}
+
+function onCustomSlotChange(idx, val) {
+  if (!state.config) return;
+  if (!Array.isArray(state.config.custom_slots)) state.config.custom_slots = [];
+  if (!state.config.custom_slots[idx]) {
+    state.config.custom_slots[idx] = { stratagem_id: "", hotkey_vk: 0, hotkey_enabled: false };
+  }
+  state.config.custom_slots[idx].stratagem_id = val;
+  markDirty();
+}
+
+function onCustomSlotHotkeyToggle(idx, checked) {
+  if (!state.config) return;
+  if (!Array.isArray(state.config.custom_slots)) state.config.custom_slots = [];
+  if (!state.config.custom_slots[idx]) {
+    state.config.custom_slots[idx] = { stratagem_id: "", hotkey_vk: 0, hotkey_enabled: false };
+  }
+  state.config.custom_slots[idx].hotkey_enabled = !!checked;
+  markDirty();
+}
+
+function clearSlotSearch() {
+  const inp = document.getElementById("inpSlotSearch");
+  if (inp) {
+    inp.value = "";
+    inp.focus();
+  }
+  renderSlots();
 }
 
 function renderSlots() {
   const c = state.config;
   if (!c) return;
   const d = dict();
+
+  if (recordingTarget && recordingTarget.slotIdx >= 0) {
+    recordingTarget = null;
+  }
+
+  const searchInp = document.getElementById("inpSlotSearch");
+  const filterQuery = searchInp ? searchInp.value.trim().toLowerCase() : "";
+  const clearBtn = document.getElementById("btnClearSlotSearch");
+  if (clearBtn) clearBtn.style.display = filterQuery ? "inline-block" : "none";
+
+  const locale = isEn() ? "en" : "zh";
+  const sortedStratagems = [...state.stratagems].sort((a, b) =>
+    stratagemName(a).localeCompare(stratagemName(b), locale)
+  );
+
   const lBox = document.getElementById("loadoutSlotsBox");
   lBox.innerHTML = "";
   for (let i = 0; i < 4; i++) {
@@ -1837,8 +3919,8 @@ function renderSlots() {
     row.className = "slot-row";
     row.style.gridTemplateColumns = "98px 1fr";
     row.innerHTML = `<div style="color:var(--gold);font-weight:600">${escapeHtml(d.loadoutSlotLabel(i + 1))}</div>
-      <select onchange="state.config.loadout_slots[${i}]=this.value">
-        ${buildStratagemOptionsHtml(c.loadout_slots[i] || "", false)}
+      <select onchange="onLoadoutSlotChange(${i}, this.value)">
+        ${buildStratagemOptionsHtml(c.loadout_slots[i] || "", true, sortedStratagems, filterQuery)}
       </select>`;
     lBox.appendChild(row);
   }
@@ -1850,15 +3932,15 @@ function renderSlots() {
     const row = document.createElement("div");
     row.className = "slot-row";
     row.innerHTML = `<div style="color:var(--blue);font-weight:600">${escapeHtml(d.customSlotLabel(i + 1))}</div>
-      <select onchange="state.config.custom_slots[${i}].stratagem_id=this.value">
-        ${buildStratagemOptionsHtml(sl.stratagem_id || "", false)}
+      <select onchange="onCustomSlotChange(${i}, this.value)">
+        ${buildStratagemOptionsHtml(sl.stratagem_id || "", false, sortedStratagems, filterQuery)}
       </select>
       <div class="key-group">
         <button class="key-btn" style="min-width:108px" onclick="startRecordKey('custom', this, ${i}, true)">${escapeHtml(vkLabel(sl.hotkey_vk || 0))}</button>
         <button class="btn-clear-key" onclick="clearOptionalKey('custom', ${i})" title="${escapeHtml(d.btnClearKey)}">×</button>
       </div>
       <label style="display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;">
-        <input type="checkbox" ${sl.hotkey_enabled ? "checked" : ""} onchange="state.config.custom_slots[${i}].hotkey_enabled=this.checked" />${escapeHtml(d.slotEnable)}
+        <input type="checkbox" ${sl.hotkey_enabled ? "checked" : ""} onchange="onCustomSlotHotkeyToggle(${i}, this.checked)" />${escapeHtml(d.slotEnable)}
       </label>`;
     cBox.appendChild(row);
   }
@@ -1899,6 +3981,11 @@ document.getElementById("dbTableBody").addEventListener("click", (e) => {
   postNative({ type: "delete_custom_stratagem", id: btn.getAttribute("data-delete-id") });
 });
 
+function onUnkDraftInput(el) {
+  const code = el.getAttribute("data-unk-code");
+  if (code) unknownDrafts.set(code, el.value);
+}
+
 function renderOverview() {
   const d = dict();
   const st = state.status || {};
@@ -1926,6 +4013,52 @@ function renderOverview() {
     const bytes = Number(st.log_file_bytes || 0);
     lblAppLog.textContent = bytes > 0 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : "0 KB";
   }
+
+  // Overview compatibility & config warning card
+  const warnCard = document.getElementById("hd2WarningCard");
+  const warnTitle = document.getElementById("hd2WarningTitle");
+  const warnBody = document.getElementById("hd2WarningBody");
+  if (warnCard && warnTitle && warnBody) {
+    const warnings = [];
+    if (st.hd2_exclusive_fullscreen) {
+      warnings.push({ level: "severe", tag: d.warnTagSevere, text: d.warnExclusiveFullscreen });
+    }
+    if (st.fg_access_denied && !st.is_elevated) {
+      warnings.push({ level: "amber", tag: d.warnTagPerm, text: d.warnFgAccessDenied });
+    }
+    const cfgWarn = String(st.config_load_warning || "").trim();
+    if (cfgWarn) {
+      warnings.push({ level: "amber", tag: d.warnTagConfig, text: d.warnConfigLoad(cfgWarn) });
+    }
+    if (warnings.length > 0) {
+      const hasSevere = warnings.some(w => w.level === "severe");
+      warnCard.style.display = "block";
+      warnCard.classList.toggle("severe", hasSevere);
+      warnTitle.textContent = hasSevere ? d.warnCardTitleSevere : d.warnCardTitleAmber;
+      warnBody.innerHTML = warnings.map(w => `
+        <div class="warning-item">
+          <span class="warn-tag ${w.level}">${escapeHtml(w.tag)}</span>
+          <span>${escapeHtml(w.text)}</span>
+        </div>`).join("");
+    } else {
+      warnCard.style.display = "none";
+      warnCard.classList.remove("severe");
+    }
+  }
+
+  // HD2 user_settings.config info badge
+  const hd2Badge = document.getElementById("hd2SettingsBadge");
+  if (hd2Badge) {
+    if (st.hd2_settings_found && st.hd2_settings_summary) {
+      hd2Badge.style.display = "inline-flex";
+      hd2Badge.textContent = st.hd2_settings_summary;
+      hd2Badge.classList.toggle("warn", !!st.hd2_exclusive_fullscreen);
+      hd2Badge.classList.toggle("ok", !st.hd2_exclusive_fullscreen);
+    } else {
+      hd2Badge.style.display = "none";
+    }
+  }
+
   document.getElementById("hudTimingText").textContent = (st.last_hud_ms > 0)
     ? d.hudTiming(st.last_capture_ms || 0, st.last_hud_ms, state.last_hud_items.length, !!st.disruptor_active)
     : d.hudNotTriggered;
@@ -1949,32 +4082,82 @@ function renderOverview() {
   const unkList = document.getElementById("unknownList");
   if (state.unknown_discovered && state.unknown_discovered.length > 0) {
     unkCard.style.display = "block";
-    unkList.innerHTML = state.unknown_discovered.map((u, idx) => `
-      <div class="row">
-        <div>
-          <span class="badge c-${escapeHtml(u.color)}">${escapeHtml(d.unknownBadge)}</span>
-          <span class="arrows" style="margin-left:8px;">${escapeHtml(codeToArrows(u.code))}</span>
-        </div>
-        <div style="display:flex;gap:8px;">
-          <input id="unkName_${idx}" type="text" placeholder="${escapeHtml(d.unknownNamePlaceholder)}" style="width:180px" />
-          <button class="btn primary" onclick="saveDiscovered(${idx},'${escapeHtml(u.code)}','${escapeHtml(u.color)}')">${escapeHtml(d.unknownSaveBtn)}</button>
-        </div>
-      </div>`).join("");
+    // Preserve typed text keyed by u.code across re-renders.
+    unkList.querySelectorAll("input[data-unk-code]").forEach(inp => {
+      const code = inp.getAttribute("data-unk-code");
+      if (code) unknownDrafts.set(code, inp.value);
+    });
+    const sig = currentLang + "|" + state.unknown_discovered.map(u => `${u.code}:${u.color}`).join(",");
+    if (unkList.dataset.renderSig !== sig) {
+      let focusedCode = null;
+      let selStart = null;
+      let selEnd = null;
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl.id && activeEl.id.startsWith("unkName_")) {
+        focusedCode = activeEl.getAttribute("data-unk-code");
+        selStart = activeEl.selectionStart;
+        selEnd = activeEl.selectionEnd;
+      }
+      unkList.dataset.renderSig = sig;
+      unkList.innerHTML = state.unknown_discovered.map((u, idx) => {
+        const draftVal = unknownDrafts.get(u.code) || "";
+        return `
+        <div class="row">
+          <div>
+            <span class="badge c-${escapeHtml(u.color)}">${escapeHtml(d.unknownBadge)}</span>
+            <span class="arrows" style="margin-left:8px;">${escapeHtml(codeToArrows(u.code))}</span>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <input id="unkName_${idx}" data-unk-code="${escapeHtml(u.code)}" type="text" value="${escapeHtml(draftVal)}" placeholder="${escapeHtml(d.unknownNamePlaceholder)}" style="width:180px" oninput="onUnkDraftInput(this)" />
+            <button class="btn primary" onclick="saveDiscovered(${idx},'${escapeHtml(u.code)}','${escapeHtml(u.color)}')">${escapeHtml(d.unknownSaveBtn)}</button>
+          </div>
+        </div>`;
+      }).join("");
+      if (focusedCode) {
+        const nextInp = Array.from(unkList.querySelectorAll("input[data-unk-code]"))
+          .find(inp => inp.getAttribute("data-unk-code") === focusedCode);
+        if (nextInp) {
+          nextInp.focus();
+          if (selStart !== null && selEnd !== null) {
+            try { nextInp.setSelectionRange(selStart, selEnd); } catch (_) {}
+          }
+        }
+      }
+    }
   } else {
     unkCard.style.display = "none";
+    unkList.dataset.renderSig = "";
+    unkList.innerHTML = "";
   }
 
   const logEl = document.getElementById("logBox");
   if (state.logs && state.logs.length) {
-    logEl.textContent = state.logs.join("\n");
-    logEl.scrollTop = logEl.scrollHeight;
-  } else {
+    const nextText = state.logs.join("\n");
+    if (logEl.textContent !== nextText) {
+      const wasNearBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 28;
+      logEl.textContent = nextText;
+      if (wasNearBottom) logEl.scrollTop = logEl.scrollHeight;
+    }
+  } else if (logEl.textContent !== d.logConnecting) {
     logEl.textContent = d.logConnecting;
   }
+
+  const equipBanner = document.getElementById("autoEquipBanner");
+  const equipStatusEl = document.getElementById("autoEquipStatusText");
+  if (equipBanner && equipStatusEl) {
+    const busy = !!st.auto_equip_busy;
+    equipBanner.style.display = busy ? "flex" : "none";
+    equipStatusEl.textContent = busy ? String(st.auto_equip_status || d.autoEquipRunningDefault) : "";
+  }
+
+  renderAutoEquipIconBadge();
+  renderGamepadStatus();
 }
 
 function saveDiscovered(idx, code, color) {
-  const name = document.getElementById("unkName_" + idx).value.trim() || dict().unknownDefaultName(code);
+  const inp = document.getElementById("unkName_" + idx);
+  const name = (inp ? inp.value.trim() : "") || dict().unknownDefaultName(code);
+  unknownDrafts.delete(code);
   postNative({
     type: "add_custom_stratagem",
     entry: isEn()
@@ -1989,11 +4172,11 @@ function saveConfig() {
   if (!c) return;
   c.language = currentLang;
   c.open_key_behavior = document.getElementById("selOpenBehavior").value;
-  c.trigger_mode = Number(document.getElementById("selTriggerMode").value);
-  c.direction_preset = Number(document.getElementById("selDirPreset").value);
-  c.key_hold_ms = Number(document.getElementById("inpHoldMs").value) || 30;
-  c.key_gap_ms = Number(document.getElementById("inpGapMs").value) || 30;
-  c.hud_settle_delay_ms = Number(document.getElementById("inpHudDelay").value) || 160;
+  c.trigger_mode = numVal("selTriggerMode", 0);
+  c.direction_preset = numVal("selDirPreset", 0);
+  c.key_hold_ms = numVal("inpHoldMs", 30);
+  c.key_gap_ms = numVal("inpGapMs", 30);
+  c.hud_settle_delay_ms = numVal("inpHudDelay", 160);
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;
@@ -2001,14 +4184,18 @@ function saveConfig() {
   c.debug_save_hud_captures = document.getElementById("chkDebugHudCapture").checked;
   c.enable_file_logging = document.getElementById("chkEnableFileLog").checked;
   c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
-  c.wheel_deadzone_px = Number(document.getElementById("rngDeadzone").value);
-  c.wheel_mouse_sensitivity = Number(document.getElementById("rngWheelSens").value) || 1.0;
-  c.wheel_scale = Number(document.getElementById("rngScale").value);
-  c.wheel_opacity = Number(document.getElementById("rngOpacity").value);
+  c.wheel_deadzone_px = numVal("rngDeadzone", 30);
+  c.wheel_mouse_sensitivity = numVal("rngWheelSens", 1.0);
+  c.wheel_scale = numVal("rngScale", 1.0);
+  c.wheel_opacity = numVal("rngOpacity", 0.88);
+  c.loadout_equip_step_delay_ms = numVal("inpLoadoutEquipDelay", 180);
+  c.loadout_equip_debug_captures = document.getElementById("chkLoadoutEquipDebug").checked;
+  if (c.loadout_equip_hotkey_vk === undefined) c.loadout_equip_hotkey_vk = 120;
   c.crosshair = collectCrosshairForm();
+  c.gamepad = collectGamepadForm();
 
+  pendingForceSync = true;
   postNative({ type: "save_config", config: c });
-  showToast(dict().toastSaved);
 }
 
 function triggerWikiSync() {
@@ -2047,6 +4234,9 @@ function submitCustomStratagem() {
 }
 
 applyLanguageUi();
+updateCrosshairSliderVisibility();
+updateWikiIconsProgressUi();
+renderAutoEquip();
 renderOverview();
 drawCrosshairPreview();
 
@@ -2055,9 +4245,32 @@ if (window.chrome && window.chrome.webview) {
     const msg = ev.data;
     if (!msg) return;
     if (msg.type === "state") {
-      state.config = msg.config || state.config;
-      if (state.config) {
-        currentLang = normalizeLang(state.config.language);
+      const preserveUnsaved = isDirty && !pendingForceSync;
+      let synced46 = false;
+      if (!preserveUnsaved) {
+        state.config = msg.config || state.config;
+        if (state.config) {
+          currentLang = normalizeLang(state.config.language);
+        }
+        if (pendingForceSync) {
+          pendingForceSync = false;
+          setDirty(false);
+        }
+        pendingPresetSync = false;
+        pendingSync46 = false;
+      } else if (pendingPresetSync && msg.config && state.config) {
+        if (Array.isArray(msg.config.loadout_presets)) {
+          state.config.loadout_presets = msg.config.loadout_presets;
+        }
+        if (typeof msg.config.active_loadout_preset_id === "string") {
+          state.config.active_loadout_preset_id = msg.config.active_loadout_preset_id;
+        }
+        if (pendingSync46 && Array.isArray(msg.config.loadout_slots)) {
+          state.config.loadout_slots = msg.config.loadout_slots;
+          synced46 = true;
+        }
+        pendingPresetSync = false;
+        pendingSync46 = false;
       }
       state.stratagems = msg.stratagems || state.stratagems;
       state.status = msg.status || state.status;
@@ -2065,11 +4278,37 @@ if (window.chrome && window.chrome.webview) {
       state.last_hud_items = msg.last_hud_items || [];
       state.unknown_discovered = msg.unknown_discovered || [];
       state.logs = msg.logs || [];
+
       applyLanguageUi();
-      renderConfigForm();
-      renderSlots();
+      if (!preserveUnsaved) {
+        renderConfigForm();
+        renderSlots();
+      } else {
+        if (synced46) renderSlots();
+        renderAutoEquip();
+        refreshHotkeyConflicts();
+        refreshGamepadConflicts();
+      }
       renderDbTable();
       renderOverview();
+      updateWikiIconsProgressUi();
+    } else if (msg.type === "status_update") {
+      if (msg.status) state.status = msg.status;
+      wikiIconsFetching = !!(state.status && state.status.wiki_icons_busy);
+      if (Array.isArray(msg.last_hud_items)) state.last_hud_items = msg.last_hud_items;
+      if (Array.isArray(msg.unknown_discovered)) state.unknown_discovered = msg.unknown_discovered;
+      if (Array.isArray(msg.logs)) state.logs = msg.logs;
+      renderOverview();
+      updateWikiIconsProgressUi();
+    } else if (msg.type === "config_saved") {
+      if (msg.ok) {
+        setDirty(false);
+        showToast(dict().toastSaved);
+      } else {
+        pendingForceSync = false;
+        setDirty(true);
+        showToast(dict().toastSaveFail(msg.error || ""));
+      }
     } else if (msg.type === "wiki_sync_done") {
       wikiSyncing = false;
       const btn = document.getElementById("btnSyncWiki");
@@ -2080,10 +4319,34 @@ if (window.chrome && window.chrome.webview) {
         : dict().toastSyncFail(msg.error));
     } else if (msg.type === "wiki_icons_done") {
       wikiIconsFetching = false;
+      wikiIconsCancelling = false;
+      if (state.status) {
+        state.status.wiki_icons_busy = false;
+        state.status.wiki_icons_done = 0;
+        state.status.wiki_icons_total = 0;
+      }
       applyLanguageUi();
-      showToast(msg.ok
-        ? dict().toastWikiIconsOk(msg.downloaded, msg.failed, msg.requested)
-        : dict().toastWikiIconsFail(msg.error));
+      updateWikiIconsProgressUi();
+      renderOverview();
+      if (msg.cancelled) {
+        showToast(dict().toastWikiIconsCancelled(msg.downloaded || 0));
+      } else {
+        showToast(msg.ok
+          ? dict().toastWikiIconsOk(msg.downloaded, msg.failed, msg.requested)
+          : dict().toastWikiIconsFail(msg.error));
+      }
+    } else if (msg.type === "loadout_equip_done") {
+      if (state.status) {
+        state.status.auto_equip_busy = false;
+        state.status.auto_equip_status = "";
+      }
+      renderOverview();
+      if (msg.message) {
+        showToast(msg.message);
+      } else {
+        const d = dict();
+        showToast(msg.cancelled ? d.toastAutoEquipCancelled : (msg.ok ? d.toastAutoEquipOk : d.toastAutoEquipFail));
+      }
     } else if (msg.type === "toast") {
       showToast(msg.message || "");
     }
