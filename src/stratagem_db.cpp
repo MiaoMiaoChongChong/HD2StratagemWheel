@@ -369,7 +369,8 @@ BidirectionalMatch StratagemDatabase::MatchHudSequence(const std::vector<Directi
 }
 
 BidirectionalMatch StratagemDatabase::MatchHudSlots(const std::vector<HudSlotObservation>& slots,
-                                                    StratagemColor observed_color) const {
+                                                    StratagemColor observed_color,
+                                                    bool allow_fuzzy) const {
     BidirectionalMatch out{};
     const size_t len = slots.size();
     if (len < 3) return out;
@@ -411,9 +412,12 @@ BidirectionalMatch StratagemDatabase::MatchHudSlots(const std::vector<HudSlotObs
         }
     }
 
+    if (!allow_fuzzy) return out;
+
     // 2. Soft-score recovery using continuous 4-direction NCC scores across all slots.
     //    Allows up to 1 strong-slot mismatch and up to 2 total slot mismatches (e.g. '就位' cross-fade
     //    overlapping slots 0-1), deduplicating identical codes and preferring observed border color.
+    //    NEVER overwrites unmistakably crisp slots (prevents Cognitive Disruptor / Day-0 mis-repair!).
     struct Cand {
         const StratagemEntry* entry = nullptr;
         float total_score = -1e9f;
@@ -426,12 +430,17 @@ BidirectionalMatch StratagemDatabase::MatchHudSlots(const std::vector<HudSlotObs
         int strong_diffs = 0;
         int total_diffs = 0;
         int first_diff = -1;
+        bool violates_crisp = false;
         float total_score = 0.0f;
         for (size_t i = 0; i < len; ++i) {
             const size_t d_i = static_cast<size_t>(e.code[i]);
             if (slots[i].valid) {
                 total_score += slots[i].dir_scores[d_i];
                 if (slots[i].best_dir != e.code[i]) {
+                    if (slots[i].crisp) {
+                        violates_crisp = true;
+                        break;
+                    }
                     ++total_diffs;
                     if (first_diff < 0) first_diff = static_cast<int>(i);
                     if (slots[i].strong) ++strong_diffs;
@@ -441,6 +450,7 @@ BidirectionalMatch StratagemDatabase::MatchHudSlots(const std::vector<HudSlotObs
                 if (first_diff < 0) first_diff = static_cast<int>(i);
             }
         }
+        if (violates_crisp) continue;
         if (strong_diffs <= 1 && total_diffs <= 2) {
             // Merge duplicate code entries (preferring matching observed color) so duplicate wiki rows
             // don't artificially collapse the runner-up margin to 0.

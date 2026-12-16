@@ -92,6 +92,37 @@ inline CaptureBackend StringToCaptureBackend(std::string_view s) {
     return CaptureBackend::GdiSafe;
 }
 
+enum class CrosshairStyle : uint8_t {
+    Dot = 0,
+    Cross = 1,
+    CircleDot = 2,
+    TPost = 3,
+};
+
+enum class CrosshairDisplayMode : uint8_t {
+    AimOnly = 0,       // Show only while holding RMB (preserves VRR/DirectFlip while running)
+    AlwaysInGame = 1,  // Always visible while helldivers2.exe is foreground
+};
+
+struct CrosshairConfig {
+    bool enabled = false;           // Default OFF; opt-in
+    UINT toggle_hotkey_vk = 0;      // Default 0 (unbound); clearable anytime
+    CrosshairDisplayMode display_mode = CrosshairDisplayMode::AimOnly;
+    bool hide_on_mmb_ads = false;   // Optional: hide when pressing MMB during RMB aim
+    CrosshairStyle style = CrosshairStyle::CircleDot;
+    std::string color_hex = "#38f2ff";
+    float opacity = 0.92f;
+    float size_px = 14.0f;
+    float thickness_px = 2.0f;
+    float gap_px = 4.0f;
+    float dot_radius_px = 2.2f;
+    bool outline = true;            // 1px dark outline for HDR snow/sky readability
+    int offset_x = 0;
+    int offset_y = 0;
+
+    bool operator==(const CrosshairConfig&) const = default;
+};
+
 struct BgraImage {
     int width = 0;
     int height = 0;
@@ -128,6 +159,16 @@ struct CustomSlotConfig {
     bool hotkey_enabled = false;
 };
 
+struct ConfigProfile {
+    std::string id;
+    std::string name;
+    WheelSourceMode wheel_source_mode = WheelSourceMode::DynamicHud;
+    bool pin_mission_sectors = false;
+    std::array<std::string, 4> loadout_slots{};
+    std::array<CustomSlotConfig, 6> custom_slots{};
+    CrosshairConfig crosshair{};
+};
+
 struct RectI {
     int x = 0;
     int y = 0;
@@ -158,6 +199,7 @@ struct AppConfig {
 
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
+    bool pin_mission_sectors = false;
     bool auto_sync_wiki_on_start = true;
     bool debug_save_hud_captures = false;
     bool enable_file_logging = false;
@@ -165,13 +207,20 @@ struct AppConfig {
 
     float wheel_deadzone_px = 30.0f;
     float wheel_max_radius_px = 128.0f;
+    float wheel_mouse_sensitivity = 1.0f;
     float wheel_scale = 1.0f;
     float wheel_opacity = 0.88f;
+
+    UINT repeat_last_hotkey_vk = 0;  // Default 0 (unbound); optional repeat-last stratagem hotkey
+    CrosshairConfig crosshair{};
 
     std::array<std::string, 4> loadout_slots{};
     std::array<CustomSlotConfig, 6> custom_slots{};
     UINT loadout_scan_hotkey_vk = VK_F8;
     RectI loadout_anchor_rect{};
+
+    std::string active_profile_id = "default";
+    std::vector<ConfigProfile> profiles;
 };
 
 struct WheelItem {
@@ -181,10 +230,11 @@ struct WheelItem {
     std::string name_en;
     std::vector<Direction> code;
     StratagemColor color = StratagemColor::Yellow;
-    BgraImage icon;         // Optional live cropped icon from HUD (or cached icon)
+    BgraImage icon;         // Optional live cropped icon from HUD (or cached/wiki icon)
     bool db_verified = false;
     bool fuzzy_repaired = false;
     bool unknown_new = false;
+    bool on_cooldown = false;  // Dimmed non-selectable placeholder in pinned-sector mode
     float min_arrow_score = 0.0f;
 
     std::string LocalizedName(UiLanguage lang) const;
@@ -344,15 +394,15 @@ inline std::string CodeToArrowsUtf8(const std::vector<Direction>& code) {
 }
 
 inline std::string WheelItem::LocalizedName(UiLanguage lang) const {
-    if (unknown_new) {
-        return std::string(IsEnglish(lang) ? "Unknown " : "未知新战备 ") + CodeToArrowsUtf8(code);
-    }
     if (IsEnglish(lang)) {
         if (!name_en.empty()) return name_en;
         if (!name_zh.empty()) return name_zh;
     } else {
         if (!name_zh.empty()) return name_zh;
         if (!name_en.empty()) return name_en;
+    }
+    if (unknown_new) {
+        return std::string(IsEnglish(lang) ? "Unknown " : "未知新战备 ") + CodeToArrowsUtf8(code);
     }
     return display_name;
 }

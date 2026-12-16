@@ -20,6 +20,7 @@ struct HudDebugBlob {
 
 struct HudRecognitionResult {
     bool ok = false;
+    bool disruptor_detected = false;  // True when >=2 crisp rows have scrambled codes (Illuminate Cognitive Disruptor)
     double elapsed_ms = 0.0;
     int detected_arrow_blobs = 0;
     int scan_pixels = 0;

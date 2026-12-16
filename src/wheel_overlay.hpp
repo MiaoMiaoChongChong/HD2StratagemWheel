@@ -8,13 +8,14 @@
 #include <wrl/client.h>
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hd2 {
 
 struct WheelRenderState {
     bool visible = false;
-    std::vector<WheelItem> items;
+    const std::vector<WheelItem>* items = nullptr;
     WheelMathResult math{};
     float max_radius_px = 128.0f;
     float scale = 1.0f;
@@ -41,6 +42,7 @@ public:
     bool Render(const WheelRenderState& state);
     bool ClearToTransparent();
     void Hide();
+    void ClearBitmapCache();
 
     bool IsWindowShown() const { return hwnd_shown_; }
     bool IsWheelPainted() const { return wheel_painted_; }
@@ -51,12 +53,19 @@ public:
     DWORD LastUpdateError() const { return last_ulw_error_; }
 
 private:
+    struct CachedIconBitmap {
+        uint64_t sig = 0;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bmp;
+    };
+
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     bool EnsureBackbuffer(int width, int height);
     void ReleaseBackbuffer();
     bool CommitLayeredSurface(bool ensure_shown, BYTE const_alpha);
     bool CommitTransparentStandby(bool ensure_shown);
     D2D1_COLOR_F CategoryAccent(StratagemColor c, float alpha) const;
+    ID2D1Bitmap* GetOrCreateIconBitmap(const std::string& key, const BgraImage& img);
+    static uint64_t ComputeIconSignature(const BgraImage& img);
 
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -86,6 +95,21 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_sector_en_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_en_;
+
+    // Reusable D2D brushes & icon bitmap cache (avoids per-frame COM allocations during 40Hz mouse sweep).
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_disc_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_center_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_line_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_gold_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_text_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_sub_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_pill_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_hi_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_hi_edge_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_cat_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_fill_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_cd_veil_;
+    std::unordered_map<std::string, CachedIconBitmap> bitmap_cache_;
 };
 
 }  // namespace hd2

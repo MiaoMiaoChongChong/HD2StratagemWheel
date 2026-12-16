@@ -13,6 +13,8 @@ add_executable(HD2StratagemWheel WIN32
     src/hud_recognizer.cpp
     src/loadout_recognizer.cpp
     src/wheel_overlay.cpp
+    src/crosshair_overlay.cpp
+    src/wiki_icon_fetcher.cpp
     src/input_engine.cpp
     src/tray_icon.cpp
     src/settings_window.cpp

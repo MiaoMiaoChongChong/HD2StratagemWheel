@@ -77,8 +77,25 @@ int LoadoutRecognizer::LoadIconCache(FastScreenCapturer& capturer, const std::fi
     return count;
 }
 
-bool LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
-                                  const std::string& stratagem_id, const BgraImage& icon) {
+int LoadoutRecognizer::LoadWikiIconCache(FastScreenCapturer& capturer, const std::filesystem::path& wiki_icons_dir) {
+    std::error_code ec;
+    if (!std::filesystem::exists(wiki_icons_dir, ec)) return 0;
+
+    int count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(wiki_icons_dir, ec)) {
+        if (!entry.is_regular_file(ec) || entry.path().extension() != L".png") continue;
+        const std::string id = entry.path().stem().string();
+        BgraImage img;
+        std::string err;
+        if (capturer.LoadPng(entry.path(), img, err) && !img.Empty()) {
+            wiki_icon_cache_[id] = std::move(img);
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool LoadoutRecognizer::RegisterInGameIcon(const std::string& stratagem_id, const BgraImage& icon) {
     if (stratagem_id.empty() || icon.Empty()) return false;
     if (icon_cache_.find(stratagem_id) != icon_cache_.end()) return false;
 
@@ -86,7 +103,17 @@ bool LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::files
     feat.img = icon;
     feat.feat = BuildFeature(icon);
     icon_cache_[stratagem_id] = std::move(feat);
+    return true;
+}
 
+void LoadoutRecognizer::RegisterWikiIcon(const std::string& stratagem_id, BgraImage icon) {
+    if (stratagem_id.empty() || icon.Empty()) return;
+    wiki_icon_cache_[stratagem_id] = std::move(icon);
+}
+
+bool LoadoutRecognizer::CacheIcon(FastScreenCapturer& capturer, const std::filesystem::path& icon_cache_dir,
+                                  const std::string& stratagem_id, const BgraImage& icon) {
+    if (!RegisterInGameIcon(stratagem_id, icon)) return false;
     std::string err;
     capturer.SavePng(icon, icon_cache_dir / (stratagem_id + ".png"), err);
     return true;
@@ -110,7 +137,10 @@ int LoadoutRecognizer::ClearIconCache(const std::filesystem::path& icon_cache_di
 
 const BgraImage* LoadoutRecognizer::GetCachedIcon(const std::string& stratagem_id) const {
     auto it = icon_cache_.find(stratagem_id);
-    return (it != icon_cache_.end()) ? &it->second.img : nullptr;
+    if (it != icon_cache_.end()) return &it->second.img;
+    auto wit = wiki_icon_cache_.find(stratagem_id);
+    if (wit != wiki_icon_cache_.end()) return &wit->second;
+    return nullptr;
 }
 
 LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_frame,

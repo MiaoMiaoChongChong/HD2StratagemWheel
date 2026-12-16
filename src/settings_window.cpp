@@ -16,41 +16,6 @@ namespace {
 
 constexpr wchar_t kSettingsWndClass[] = L"HD2StratagemWheelSettingsHostWnd";
 
-// Lightweight standard-C++ COM callback wrapper (zero ATL/WIL dependencies).
-template <typename Interface, typename Fn>
-class ComCallback final : public Interface {
-public:
-    explicit ComCallback(Fn fn) : fn_(std::move(fn)) {}
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return static_cast<ULONG>(ref_.fetch_add(1, std::memory_order_relaxed) + 1);
-    }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG n = static_cast<ULONG>(ref_.fetch_sub(1, std::memory_order_acq_rel) - 1);
-        if (n == 0) delete this;
-        return n;
-    }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == __uuidof(Interface)) {
-            *ppv = static_cast<Interface*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    template <typename... Args>
-    HRESULT InvokeImpl(Args&&... args) {
-        return fn_(std::forward<Args>(args)...);
-    }
-
-private:
-    std::atomic<long> ref_{1};
-    Fn fn_;
-};
-
 template <typename Fn>
 class EnvCompletedHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
 public:
@@ -166,6 +131,8 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             case (WM_APP + 60):
             case (WM_APP + 61):
             case (WM_APP + 62):
+            case (WM_APP + 63):
+            case (WM_APP + 64):
                 if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
                 return 0;
             default:
@@ -261,13 +228,16 @@ void SettingsWindow::InitWebView2() {
         SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args.c_str());
     }
 
-    auto* env_handler = new EnvCompletedHandler([this](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
-        if (FAILED(hr) || !env || !hwnd_) return hr;
+    auto alive = alive_;
+    alive->store(true, std::memory_order_release);
+
+    auto* env_handler = new EnvCompletedHandler([this, alive](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+        if (!alive->load(std::memory_order_acquire) || FAILED(hr) || !env || !hwnd_) return hr;
         env_ = env;
 
         auto* ctrl_handler = new ControllerCompletedHandler(
-            [this](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
-                if (FAILED(chr) || !ctrl || !hwnd_) return chr;
+            [this, alive](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
+                if (!alive->load(std::memory_order_acquire) || FAILED(chr) || !ctrl || !hwnd_) return chr;
                 controller_ = ctrl;
                 controller_->get_CoreWebView2(&webview_);
                 if (!webview_) return E_FAIL;
@@ -287,7 +257,8 @@ void SettingsWindow::InitWebView2() {
                 }
 
                 auto* msg_handler = new WebMsgHandler(
-                    [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                    [this, alive](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                        if (!alive->load(std::memory_order_acquire)) return S_OK;
                         LPWSTR raw_json = nullptr;
                         if (SUCCEEDED(args->get_WebMessageAsJson(&raw_json)) && raw_json) {
                             std::string utf8 = WideToUtf8(raw_json);
@@ -379,6 +350,7 @@ void SettingsWindow::PostJsonToUi(const std::string& json_utf8) {
 }
 
 void SettingsWindow::Shutdown() {
+    if (alive_) alive_->store(false, std::memory_order_release);
     if (webview_ && web_msg_token_.value != 0) {
         webview_->remove_WebMessageReceived(web_msg_token_);
         web_msg_token_.value = 0;

@@ -10,6 +10,7 @@ release/
 # Local runtime state & personal captures
 config.json
 data/icon_cache/
+data/wiki_icons/
 debug_captures/
 *.log
 *.log.old

@@ -1,5 +1,6 @@
 #include "capture.hpp"
 #include "config.hpp"
+#include "crosshair_overlay.hpp"
 #include "hud_recognizer.hpp"
 #include "input_engine.hpp"
 #include "loadout_recognizer.hpp"
@@ -8,6 +9,7 @@
 #include "tray_icon.hpp"
 #include "types.hpp"
 #include "wheel_overlay.hpp"
+#include "wiki_icon_fetcher.hpp"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -33,6 +35,8 @@ namespace {
 constexpr UINT kWmWikiSyncDone = WM_APP + 60;
 constexpr UINT kWmHudScanDone = WM_APP + 61;
 constexpr UINT kWmDebugSaveDone = WM_APP + 62;
+constexpr UINT kWmLoadoutScanDone = WM_APP + 63;
+constexpr UINT kWmWikiIconsDone = WM_APP + 64;
 constexpr UINT_PTR kTimerMainTick = 1;
 constexpr UINT_PTR kTimerHudPoll = 2;
 
@@ -127,6 +131,44 @@ struct WikiSyncSharedState {
     hd2::StratagemDatabase db_snapshot;
 };
 
+struct WikiIconFetchSharedState {
+    std::atomic<bool> alive{true};
+    std::atomic<bool> cancel{false};
+    std::atomic<int> progress_done{0};
+    std::atomic<int> progress_total{0};
+    std::mutex mtx;
+    hd2::WikiIconFetchResult res;
+};
+
+struct LoadoutScanRequest {
+    HWND fg_wnd = nullptr;
+    hd2::CaptureBackend backend = hd2::CaptureBackend::GdiSafe;
+    hd2::RectI anchor_rect{};
+    hd2::UiLanguage language = hd2::UiLanguage::ZhCn;
+    std::shared_ptr<const hd2::StratagemDatabase> db;
+    std::shared_ptr<const hd2::LoadoutRecognizer> loadout_rec;
+};
+
+struct LoadoutScanResponse {
+    bool cap_ok = false;
+    std::string cap_error;
+    hd2::LoadoutScanResult res;
+};
+
+struct IconSaveJob {
+    std::filesystem::path path;
+    hd2::BgraImage image;
+};
+
+bool IsPinnableMissionStratagem(const hd2::WheelItem& it) {
+    if (!it.db_verified || it.unknown_new || it.stratagem_id.empty()) return false;
+    // Pin all carried/free Red, Blue, Green stratagems + core permanent mission Yellows (Reinforce & Resupply).
+    // One-shot / area-contextual Yellow mission stratagems (Hellbomb, Drills, SEAF, Eagle Rearm, SOS, SSSD, etc.)
+    // remain purely dynamic so they never linger as greyed-out ghosts occupying wheel space!
+    if (it.color != hd2::StratagemColor::Yellow) return true;
+    return it.stratagem_id == "reinforce" || it.stratagem_id == "resupply";
+}
+
 struct DiscoveredUnknown {
     std::string code;
     hd2::StratagemColor color = hd2::StratagemColor::Yellow;
@@ -205,6 +247,7 @@ public:
     std::filesystem::path log_path;
     std::filesystem::path db_path;
     std::filesystem::path icon_cache_dir;
+    std::filesystem::path wiki_icons_dir;
     std::filesystem::path debug_capture_dir;
     std::filesystem::path html_path;
 
@@ -213,23 +256,33 @@ public:
     std::shared_ptr<const hd2::StratagemDatabase> db_snapshot;
     hd2::FastScreenCapturer capturer;
     hd2::LoadoutRecognizer loadout_rec;
+    std::shared_ptr<const hd2::LoadoutRecognizer> loadout_snapshot;
     hd2::WheelOverlay overlay;
+    hd2::CrosshairOverlay crosshair;
     hd2::InputEngine input;
     hd2::SettingsWindow settings_wnd;
     hd2::TrayIcon tray;
     hd2::RadialWheelTracker tracker;
 
+    bool is_elevated = false;
     bool wheel_active = false;
     bool wheel_preview_mode = false;
+    bool crosshair_preview_mode = false;
+    hd2::CrosshairConfig preview_crosshair_cfg{};
     uint64_t wheel_session_id = 0;
     uint64_t wheel_opened_tick = 0;
     uint64_t preview_end_tick = 0;
+    uint64_t crosshair_preview_end_tick = 0;
+    bool aim_rmb_held = false;
+    bool aim_mmb_suppressed = false;
     bool pending_hud_refresh = false;
     bool hud_scan_in_flight = false;
+    bool loadout_scan_in_flight = false;
     bool wheel_hidden_for_scan = false;
     int hud_scan_attempts = 0;
     uint64_t next_hud_scan_tick = 0;
     uint64_t last_hud_dispatch_tick = 0;
+    uint64_t disruptor_active_until_tick = 0;
     bool dirty_render = false;
     bool force_render = false;
     int last_rendered_sector = -2;
@@ -238,12 +291,23 @@ public:
     float last_rendered_vy = 0.0f;
     uint64_t last_render_tick = 0;
 
+    UINT current_main_timer_ms = 0;
+    bool hud_poll_timer_armed = false;
+
     std::vector<hd2::WheelItem> active_items;
     std::vector<hd2::WheelItem> cached_hud_items;
+    std::vector<hd2::WheelItem> mission_pinned_items;
     uint64_t cached_hud_tick = 0;
+    uint64_t mission_pinned_tick = 0;
+
+    std::vector<hd2::Direction> last_called_code;
+    std::string last_called_name_zh;
+    std::string last_called_name_en;
+
     double last_capture_ms = 0.0;
     double last_hud_ms = 0.0;
     int cached_icon_count = 0;
+    int wiki_icon_count = 0;
     int debug_capture_count = 0;
     uint64_t last_poll_debug_save_tick = 0;
     int last_poll_debug_item_count = -1;
@@ -257,28 +321,48 @@ public:
 
     std::atomic<bool> wiki_sync_busy{false};
     std::shared_ptr<WikiSyncSharedState> wiki_state = std::make_shared<WikiSyncSharedState>();
+    std::atomic<bool> wiki_icons_busy{false};
+    std::shared_ptr<WikiIconFetchSharedState> wiki_icons_state = std::make_shared<WikiIconFetchSharedState>();
 
-    // Dedicated background HUD capture + recognition worker (keeps main UI & hook thread 0-block!)
+    // Dedicated background HUD + Loadout capture & recognition worker (keeps main UI & hook thread 0-block!)
     std::mutex hud_worker_mtx;
     std::condition_variable hud_worker_cv;
     bool hud_worker_stop = false;
     bool hud_req_pending = false;
+    bool loadout_req_pending = false;
     bool hud_release_dxgi_req = false;
     HudScanRequest pending_hud_req;
+    LoadoutScanRequest pending_loadout_req;
     std::deque<HudScanResponse> completed_hud_resps;
+    std::deque<LoadoutScanResponse> completed_loadout_resps;
     std::thread hud_worker_thread;
 
-    // Dedicated low-priority background debug PNG/JSON archiver
+    // Dedicated low-priority background PNG & debug archiver (keeps hook thread free of WIC disk I/O!)
     std::mutex debug_worker_mtx;
     std::condition_variable debug_worker_cv;
     std::mutex debug_fs_mtx;
     bool debug_worker_stop = false;
+    std::deque<IconSaveJob> icon_save_queue;
     std::deque<DebugCaptureJob> debug_save_queue;
     std::deque<DebugSaveDoneEvent> debug_done_events;
     std::thread debug_worker_thread;
 
     void RefreshDbSnapshot() {
         db_snapshot = std::make_shared<hd2::StratagemDatabase>(db);
+    }
+
+    void RefreshLoadoutSnapshot() {
+        loadout_snapshot = std::make_shared<hd2::LoadoutRecognizer>(loadout_rec);
+    }
+
+    void EnqueueIconSaveJob(std::filesystem::path path, hd2::BgraImage image) {
+        if (path.empty() || image.Empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(debug_worker_mtx);
+            if (debug_worker_stop) return;
+            icon_save_queue.push_back({std::move(path), std::move(image)});
+        }
+        debug_worker_cv.notify_one();
     }
 
     void StartBackgroundWorkers() {
@@ -300,6 +384,7 @@ public:
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
             hud_worker_stop = true;
             hud_req_pending = false;
+            loadout_req_pending = false;
         }
         hud_worker_cv.notify_all();
         if (hud_worker_thread.joinable()) hud_worker_thread.join();
@@ -307,6 +392,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(debug_worker_mtx);
             debug_worker_stop = true;
+            icon_save_queue.clear();
             debug_save_queue.clear();
         }
         debug_worker_cv.notify_all();
@@ -495,12 +581,14 @@ public:
 
         while (true) {
             HudScanRequest req{};
+            LoadoutScanRequest lreq{};
             bool do_scan = false;
+            bool do_loadout = false;
             bool do_release_dxgi = false;
             {
                 std::unique_lock<std::mutex> lk(hud_worker_mtx);
                 hud_worker_cv.wait(lk, [&]() {
-                    return hud_worker_stop || hud_req_pending || hud_release_dxgi_req;
+                    return hud_worker_stop || hud_req_pending || loadout_req_pending || hud_release_dxgi_req;
                 });
                 if (hud_worker_stop) break;
                 if (hud_release_dxgi_req) {
@@ -511,12 +599,37 @@ public:
                     req = std::move(pending_hud_req);
                     hud_req_pending = false;
                     do_scan = true;
+                } else if (loadout_req_pending) {
+                    lreq = std::move(pending_loadout_req);
+                    loadout_req_pending = false;
+                    do_loadout = true;
                 }
             }
 
             if (do_release_dxgi) {
                 worker_cap.ReleaseDuplication();
             }
+
+            if (do_loadout) {
+                if (lreq.backend == hd2::CaptureBackend::GdiSafe) {
+                    worker_cap.ReleaseDuplication();
+                }
+                const auto cap = worker_cap.CaptureFullFrame(lreq.fg_wnd, lreq.backend);
+                LoadoutScanResponse lresp{};
+                lresp.cap_ok = cap.ok && !cap.image.Empty();
+                lresp.cap_error = cap.error;
+                if (lresp.cap_ok && lreq.db && lreq.loadout_rec) {
+                    lresp.res = lreq.loadout_rec->RecognizeLoadout(
+                        cap.image, lreq.anchor_rect, *lreq.db, lreq.language);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(hud_worker_mtx);
+                    completed_loadout_resps.push_back(std::move(lresp));
+                }
+                if (notify_hwnd) PostMessageW(notify_hwnd, kWmLoadoutScanDone, 0, 0);
+                continue;
+            }
+
             if (!do_scan) continue;
 
             if (req.backend == hd2::CaptureBackend::GdiSafe) {
@@ -611,16 +724,33 @@ public:
         hd2::FastScreenCapturer png_saver;
 
         while (true) {
+            IconSaveJob icon_job{};
             DebugCaptureJob job{};
+            bool has_icon_job = false;
+            bool has_debug_job = false;
             {
                 std::unique_lock<std::mutex> lk(debug_worker_mtx);
                 debug_worker_cv.wait(lk, [&]() {
-                    return debug_worker_stop || !debug_save_queue.empty();
+                    return debug_worker_stop || !icon_save_queue.empty() || !debug_save_queue.empty();
                 });
                 if (debug_worker_stop) break;
-                job = std::move(debug_save_queue.front());
-                debug_save_queue.pop_front();
+                if (!icon_save_queue.empty()) {
+                    icon_job = std::move(icon_save_queue.front());
+                    icon_save_queue.pop_front();
+                    has_icon_job = true;
+                } else if (!debug_save_queue.empty()) {
+                    job = std::move(debug_save_queue.front());
+                    debug_save_queue.pop_front();
+                    has_debug_job = true;
+                }
             }
+
+            if (has_icon_job) {
+                std::string save_err;
+                png_saver.SavePng(icon_job.image, icon_job.path, save_err);
+                continue;
+            }
+            if (!has_debug_job) continue;
 
             const std::string ts = TimeStampFileCompact();
             const std::string backend_tag = job.used_dxgi ? "dxgi" : "gdi";
@@ -786,12 +916,21 @@ public:
                 continue;
             }
 
+            if (resp.rec.disruptor_detected) {
+                if (now >= disruptor_active_until_tick) {
+                    AddLog(Tr("检测到光能族认知干扰塔：已自动切换为实时直出模式（跳过旧缓存与模糊纠偏）",
+                              "Cognitive Disruptor detected: live passthrough active (bypassing stale cache & fuzzy repair)"));
+                }
+                disruptor_active_until_tick = now + 20000;
+            }
+            const bool in_disruptor = resp.rec.disruptor_detected || (now < disruptor_active_until_tick);
+
             const size_t prev_cached_count = cached_hud_items.size();
             const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
 
             // If item count suddenly plunges >50% on attempt 1 within 15s (e.g. brief explosion/flash over HUD),
             // preserve the valid recent cache and schedule 1 calm confirmation rescan before overwriting wheel sectors!
-            const bool suspicious_drop = resp.from_wheel_open &&
+            const bool suspicious_drop = !in_disruptor && resp.from_wheel_open &&
                                          (hud_scan_attempts == 1) && prev_cache_recent &&
                                          (prev_cached_count >= 4) &&
                                          (resp.rec.items.size() * 2 < prev_cached_count);
@@ -802,13 +941,17 @@ public:
                 continue;
             }
 
+            bool added_any_icon = false;
             for (const auto& it : resp.rec.items) {
-                if (it.db_verified && !it.icon.Empty()) {
-                    if (loadout_rec.CacheIcon(capturer, icon_cache_dir, it.stratagem_id, it.icon)) {
+                // Never cache HUD icons during Cognitive Disruptor mode (scrambled codes can collide with other DB IDs!).
+                if (!in_disruptor && it.db_verified && !it.icon.Empty()) {
+                    if (loadout_rec.RegisterInGameIcon(it.stratagem_id, it.icon)) {
                         ++cached_icon_count;
+                        added_any_icon = true;
+                        EnqueueIconSaveJob(icon_cache_dir / (it.stratagem_id + ".png"), it.icon);
                     }
                 }
-                if (it.unknown_new) {
+                if (it.unknown_new && !in_disruptor) {
                     const std::string code_str = hd2::CodeToString(it.code);
                     bool seen = false;
                     for (const auto& u : unknown_discovered) {
@@ -819,8 +962,15 @@ public:
                     }
                 }
             }
+            if (added_any_icon) {
+                RefreshLoadoutSnapshot();
+            }
 
-            cached_hud_items = std::move(resp.rec.items);
+            if (cfg.pin_mission_sectors && !in_disruptor) {
+                cached_hud_items = MergePinnedMissionItems(resp.rec.items, now);
+            } else {
+                cached_hud_items = std::move(resp.rec.items);
+            }
             cached_hud_tick = now;
 
             if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
@@ -838,6 +988,240 @@ public:
         if (settings_wnd.IsVisible()) {
             PushStateToUi();
         }
+    }
+
+    void ResetMissionPins() {
+        mission_pinned_items.clear();
+        mission_pinned_tick = 0;
+    }
+
+    std::vector<hd2::WheelItem> MergePinnedMissionItems(const std::vector<hd2::WheelItem>& live_items, uint64_t now) {
+        // Auto-reset mission pins if idle > 8 minutes or if a new mission's carried loadout (non-Yellow) changed.
+        if (!mission_pinned_items.empty()) {
+            if (mission_pinned_tick > 0 && (now - mission_pinned_tick) > 480000) {
+                ResetMissionPins();
+            } else {
+                int existing_non_yellow = 0;
+                for (const auto& p : mission_pinned_items) {
+                    if (p.color != hd2::StratagemColor::Yellow) ++existing_non_yellow;
+                }
+                int live_non_yellow = 0;
+                int overlap = 0;
+                int brand_new = 0;
+                for (const auto& it : live_items) {
+                    if (!IsPinnableMissionStratagem(it) || it.color == hd2::StratagemColor::Yellow) continue;
+                    ++live_non_yellow;
+                    const bool found = std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
+                                                   [&](const hd2::WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
+                    if (found) ++overlap;
+                    else ++brand_new;
+                }
+                if (existing_non_yellow >= 2 && brand_new >= 2 && overlap * 2 < live_non_yellow) {
+                    ResetMissionPins();
+                }
+            }
+        }
+
+        // Update existing pinned slots in-place (preserving exact clock angles!)
+        for (auto& pinned : mission_pinned_items) {
+            const auto lit = std::find_if(live_items.begin(), live_items.end(),
+                                          [&](const hd2::WheelItem& x) { return x.stratagem_id == pinned.stratagem_id; });
+            if (lit != live_items.end()) {
+                pinned = *lit;
+                pinned.on_cooldown = false;
+            } else {
+                pinned.on_cooldown = true;
+                if (pinned.icon.Empty()) {
+                    if (const auto* cached = loadout_rec.GetCachedIcon(pinned.stratagem_id)) {
+                        pinned.icon = *cached;
+                    }
+                }
+            }
+        }
+
+        // Append newly seen pinnable stratagems (e.g., an item that was on cooldown during our first scan).
+        for (const auto& it : live_items) {
+            if (!IsPinnableMissionStratagem(it)) continue;
+            const bool exists = std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
+                                            [&](const hd2::WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
+            if (!exists && mission_pinned_items.size() < 12) {
+                hd2::WheelItem copy = it;
+                copy.on_cooldown = false;
+                mission_pinned_items.push_back(std::move(copy));
+            }
+        }
+        mission_pinned_tick = now;
+
+        // Output fixed pinned sectors first, then dynamically append currently-ready contextual/one-shot
+        // yellow mission stratagems (Hellbomb, Eagle Rearm, Drills, SEAF, etc.) — they vanish once used!
+        std::vector<hd2::WheelItem> merged = mission_pinned_items;
+        for (const auto& it : live_items) {
+            if (IsPinnableMissionStratagem(it)) continue;
+            merged.push_back(it);
+        }
+        return merged;
+    }
+
+    void FinishLoadoutScanOnMainThread() {
+        std::deque<LoadoutScanResponse> resps;
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            resps.swap(completed_loadout_resps);
+        }
+        for (auto& lresp : resps) {
+            loadout_scan_in_flight = false;
+            if (!lresp.cap_ok) {
+                AddLog(std::string(Tr("备战界面截屏失败: ", "Loadout capture failed: ")) + lresp.cap_error);
+                PushStateToUi();
+                continue;
+            }
+            if (lresp.res.calibrated_now && lresp.res.anchor_rect.Valid()) {
+                cfg.loadout_anchor_rect = lresp.res.anchor_rect;
+            }
+            if (lresp.res.ok) {
+                for (int i = 0; i < 4; ++i) {
+                    if (!lresp.res.matched_ids[i].empty()) cfg.loadout_slots[i] = lresp.res.matched_ids[i];
+                }
+                hd2::SyncActiveFieldsToProfile(cfg);
+                std::string err;
+                hd2::SaveConfigFile(config_path, cfg, err);
+            }
+            AddLog(lresp.res.message);
+            PushStateToUi();
+        }
+    }
+
+    void SyncCrosshairOverlay(HWND fg_wnd, bool game_fg) {
+        if (crosshair_preview_mode) {
+            crosshair.ShowCrosshair(settings_wnd.Handle(), preview_crosshair_cfg);
+            return;
+        }
+        if (!cfg.crosshair.enabled) {
+            crosshair.Hide();
+            return;
+        }
+        if (wheel_active) {
+            crosshair.ClearToTransparent();
+            return;
+        }
+        if (cfg.only_in_game && !game_fg) {
+            crosshair.ClearToTransparent();
+            return;
+        }
+
+        const bool should_show =
+            (cfg.crosshair.display_mode == hd2::CrosshairDisplayMode::AlwaysInGame) ||
+            (aim_rmb_held && !aim_mmb_suppressed);
+
+        if (should_show) {
+            if (!crosshair.ShowCrosshair(fg_wnd, cfg.crosshair)) {
+                AppendDiskLog("Crosshair ShowCrosshair failed gle=" + std::to_string(crosshair.LastUpdateError()));
+            }
+        } else if (game_fg) {
+            crosshair.ClearToTransparent();
+        } else {
+            crosshair.Hide();
+        }
+    }
+
+    void UpdateTimerCadence() {
+        HWND main_hwnd = settings_wnd.Handle();
+        if (!main_hwnd) return;
+
+        const UINT desired_ms = (wheel_active || wheel_preview_mode || crosshair_preview_mode)
+                                    ? 16u
+                                    : (last_game_fg ? 200u : 1000u);
+        if (desired_ms != current_main_timer_ms) {
+            SetTimer(main_hwnd, kTimerMainTick, desired_ms, nullptr);
+            current_main_timer_ms = desired_ms;
+        }
+
+        const bool want_poll = cfg.hud_always_visible_poll && last_game_fg &&
+                               (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) &&
+                               !wheel_active;
+        if (want_poll != hud_poll_timer_armed) {
+            if (want_poll) {
+                SetTimer(main_hwnd, kTimerHudPoll, 550, nullptr);
+            } else {
+                KillTimer(main_hwnd, kTimerHudPoll);
+            }
+            hud_poll_timer_armed = want_poll;
+        }
+    }
+
+    void ToggleCrosshairByHotkey(bool from_tray = false) {
+        HWND fg = nullptr;
+        if (!from_tray && !IsGameAllowed(&fg)) return;
+        cfg.crosshair.enabled = !cfg.crosshair.enabled;
+        aim_rmb_held = false;
+        aim_mmb_suppressed = false;
+        hd2::SyncActiveFieldsToProfile(cfg);
+        std::string err;
+        hd2::SaveConfigFile(config_path, cfg, err);
+        input.ApplyConfig(cfg);
+
+        HWND game_fg_hwnd = nullptr;
+        const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&game_fg_hwnd);
+        SyncCrosshairOverlay(game_fg_hwnd ? game_fg_hwnd : fg, game_fg);
+
+        AddLog(cfg.crosshair.enabled
+                   ? Tr("辅助准星已开启", "Tactical crosshair enabled")
+                   : Tr("辅助准星已关闭", "Tactical crosshair disabled"));
+        if (settings_wnd.IsVisible()) PushStateToUi();
+    }
+
+    void SwitchProfileAndApply(const std::string& profile_id) {
+        if (!hd2::SwitchActiveProfile(cfg, profile_id)) return;
+        ResetMissionPins();
+        aim_rmb_held = false;
+        aim_mmb_suppressed = false;
+        std::string err;
+        hd2::SaveConfigFile(config_path, cfg, err);
+        input.ApplyConfig(cfg);
+        HWND game_fg_hwnd = nullptr;
+        const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&game_fg_hwnd);
+        SyncCrosshairOverlay(game_fg_hwnd, game_fg);
+        UpdateTimerCadence();
+
+        std::string pname = profile_id;
+        for (const auto& p : cfg.profiles) {
+            if (p.id == cfg.active_profile_id) {
+                pname = p.name;
+                break;
+            }
+        }
+        AddLog(std::string(Tr("已切换配置预设: ", "Switched profile: ")) + pname);
+        PushStateToUi();
+    }
+
+    void OnAimMouseEvent(hd2::AimMouseEvent ev) {
+        if (!cfg.crosshair.enabled || cfg.crosshair.display_mode != hd2::CrosshairDisplayMode::AimOnly) return;
+        HWND fg = nullptr;
+        const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&fg);
+        if (cfg.only_in_game && !game_fg) {
+            if (aim_rmb_held) {
+                aim_rmb_held = false;
+                aim_mmb_suppressed = false;
+                crosshair.ClearToTransparent();
+            }
+            return;
+        }
+        if (ev == hd2::AimMouseEvent::RmbDown) {
+            aim_rmb_held = true;
+            aim_mmb_suppressed = false;
+        } else if (ev == hd2::AimMouseEvent::RmbUp) {
+            aim_rmb_held = false;
+            aim_mmb_suppressed = false;
+        } else if (ev == hd2::AimMouseEvent::MmbDown && aim_rmb_held && cfg.crosshair.hide_on_mmb_ads) {
+            aim_mmb_suppressed = !aim_mmb_suppressed;
+        }
+        SyncCrosshairOverlay(fg, game_fg);
+        char aim_log[128];
+        std::snprintf(aim_log, sizeof(aim_log),
+                      "Crosshair aim ev=%d rmb=%d mmb_hide=%d vis=%d @ %d,%d",
+                      static_cast<int>(ev), aim_rmb_held ? 1 : 0, aim_mmb_suppressed ? 1 : 0,
+                      crosshair.IsAlphaVisible() ? 1 : 0, crosshair.WindowX(), crosshair.WindowY());
+        AppendDiskLog(aim_log);
     }
 
     void FinishDebugSaveOnMainThread() {
@@ -937,8 +1321,10 @@ public:
         tracker.Reset();
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
-            // Instant 0ms display if we already have a recent HUD cache (< 120s old), plus silent async live refresh after HUD animation settles!
-            const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < 120000);
+            // Instant 0ms display if we already have a recent HUD cache (< 120s old; < 2s under Cognitive Disruptor),
+            // plus silent async live refresh after HUD animation settles!
+            const uint64_t max_age_ms = (wheel_opened_tick < disruptor_active_until_tick) ? 2000u : 120000u;
+            const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < max_age_ms);
             active_items = cache_fresh ? cached_hud_items : std::vector<hd2::WheelItem>{};
             pending_hud_refresh = true;
             hud_scan_attempts = 0;
@@ -949,6 +1335,9 @@ public:
             hud_scan_attempts = 0;
         }
 
+        // Hide crosshair while wheel is open so it never overlaps the center hub.
+        crosshair.ClearToTransparent();
+
         const bool was_shown = overlay.IsWindowShown();
         tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
         overlay.CenterOnMonitorOf(fg, cfg.wheel_scale);
@@ -958,6 +1347,7 @@ public:
         input.SetWheelConfirmGate(need_click_gate, cfg.trigger_mode, cfg.trigger_custom_vk, 12000);
         force_render = true;
         dirty_render = true;
+        UpdateTimerCadence();
         RenderWheel();
 
         char open_log[160];
@@ -977,7 +1367,8 @@ public:
         const uint64_t held_ms = (wheel_opened_tick > 0) ? (GetTickCount64() - wheel_opened_tick) : 0;
         const hd2::WheelMathResult math = tracker.Evaluate();
         const bool valid_sel = commit && !was_preview &&
-                               math.sector >= 0 && math.sector < static_cast<int>(active_items.size());
+                               math.sector >= 0 && math.sector < static_cast<int>(active_items.size()) &&
+                               !active_items[math.sector].on_cooldown;
         hd2::WheelItem chosen{};
         if (valid_sel) chosen = active_items[math.sector];
 
@@ -992,12 +1383,16 @@ public:
 
         // Keep WS_VISIBLE transparent standby while helldivers2.exe stays foreground so
         // releasing/re-pressing Ctrl never triggers SW_HIDE<->SW_SHOW DWM/MPO plane switches.
-        const bool keep_standby = !was_preview && hd2::InputEngine::IsForegroundHelldivers2();
+        HWND game_fg_hwnd = nullptr;
+        const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&game_fg_hwnd);
+        const bool keep_standby = !was_preview && game_fg;
         if (keep_standby) {
             overlay.ClearToTransparent();
         } else {
             overlay.Hide();
         }
+        SyncCrosshairOverlay(game_fg_hwnd, game_fg);
+        UpdateTimerCadence();
 
         if (!was_preview) {
             char close_log[160];
@@ -1011,6 +1406,10 @@ public:
         }
 
         if (valid_sel && !chosen.code.empty()) {
+            last_called_code = chosen.code;
+            last_called_name_zh = !chosen.name_zh.empty() ? chosen.name_zh : chosen.display_name;
+            last_called_name_en = !chosen.name_en.empty() ? chosen.name_en : chosen.display_name;
+
             hd2::MacroJob job{};
             job.code = chosen.code;
             job.open_key_vk = cfg.open_key_vk;
@@ -1026,13 +1425,18 @@ public:
 
             if (!triggered_by_release_or_2nd_tap) {
                 // Player confirmed via LMB/RMB/CustomKey while game stratagem list is ALREADY open!
+                // Guard against early physical Ctrl release during Hold mode so the macro never gets cut off.
                 job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+                job.pre_open_delay_ms = 0;
+                job.guard_open_key_release = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold);
             } else if (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle) {
-                // 2nd tap just closed game menu -> tap open_key once to reopen, then send directions.
+                // 2nd tap just closed game menu -> settle briefly, tap open_key once to reopen, then send directions.
                 job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
+                job.pre_open_delay_ms = cfg.post_open_delay_ms;
             } else {
-                // Hold release just closed game menu -> hold open_key briefly, send directions, release.
+                // Hold release just closed game menu -> settle briefly, hold open_key, send directions, release.
                 job.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
+                job.pre_open_delay_ms = cfg.post_open_delay_ms;
             }
             input.EnqueueMacro(std::move(job));
             AddLog(std::string(Tr("轮盘呼叫: ", "Wheel call: ")) + chosen_name + " [" + hd2::CodeToString(chosen.code) + "]");
@@ -1050,6 +1454,10 @@ public:
         const auto* e = db.FindById(cs.stratagem_id);
         if (!e || e->code.empty()) return;
 
+        last_called_code = e->code;
+        last_called_name_zh = !e->name_zh.empty() ? e->name_zh : e->name_en;
+        last_called_name_en = !e->name_en.empty() ? e->name_en : e->name_zh;
+
         hd2::MacroJob job{};
         job.code = e->code;
         job.open_key_vk = cfg.open_key_vk;
@@ -1059,6 +1467,7 @@ public:
         job.dir_right_vk = cfg.dir_right_vk;
         job.key_hold_ms = cfg.key_hold_ms;
         job.key_gap_ms = cfg.key_gap_ms;
+        job.pre_open_delay_ms = 0;  // Direct hotkey: menu wasn't just closed, open immediately!
         job.post_open_delay_ms = cfg.post_open_delay_ms;
         job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
                               ? hd2::MacroOpenAction::TapToggleOpenKey
@@ -1070,43 +1479,80 @@ public:
         if (settings_wnd.IsVisible()) PushStateToUi();
     }
 
+    void FireRepeatLastStratagem() {
+        if (cfg.repeat_last_hotkey_vk == 0) return;
+        if (wheel_active) return;
+        if (!IsGameAllowed()) return;
+        if (last_called_code.empty()) return;
+
+        hd2::MacroJob job{};
+        job.code = last_called_code;
+        job.open_key_vk = cfg.open_key_vk;
+        job.dir_up_vk = cfg.dir_up_vk;
+        job.dir_down_vk = cfg.dir_down_vk;
+        job.dir_left_vk = cfg.dir_left_vk;
+        job.dir_right_vk = cfg.dir_right_vk;
+        job.key_hold_ms = cfg.key_hold_ms;
+        job.key_gap_ms = cfg.key_gap_ms;
+        job.pre_open_delay_ms = 0;
+        job.post_open_delay_ms = cfg.post_open_delay_ms;
+        job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
+                              ? hd2::MacroOpenAction::TapToggleOpenKey
+                              : hd2::MacroOpenAction::HoldOpenKeyDuring;
+        const std::string name = IsEn() ? last_called_name_en : last_called_name_zh;
+        job.label = std::string(Tr("重呼:", "Repeat:")) + name;
+        input.EnqueueMacro(std::move(job));
+        AddLog(std::string(Tr("一键重呼上一个战备: ", "Repeat last stratagem: ")) + name +
+               " [" + hd2::CodeToString(last_called_code) + "]");
+        if (settings_wnd.IsVisible()) PushStateToUi();
+    }
+
     void RunLoadoutScanHotkey() {
+        if (loadout_scan_in_flight) return;
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
-        const auto cap = capturer.CaptureFullFrame(fg, cfg.capture_backend);
-        if (!cap.ok || cap.image.Empty()) {
-            AddLog(std::string(Tr("备战界面截屏失败: ", "Loadout capture failed: ")) + cap.error);
-            PushStateToUi();
-            return;
+        if (!db_snapshot) RefreshDbSnapshot();
+        if (!loadout_snapshot) RefreshLoadoutSnapshot();
+
+        LoadoutScanRequest lreq{};
+        lreq.fg_wnd = fg;
+        lreq.backend = cfg.capture_backend;
+        lreq.anchor_rect = cfg.loadout_anchor_rect;
+        lreq.language = cfg.language;
+        lreq.db = db_snapshot;
+        lreq.loadout_rec = loadout_snapshot;
+
+        loadout_scan_in_flight = true;
+        {
+            std::lock_guard<std::mutex> lk(hud_worker_mtx);
+            pending_loadout_req = std::move(lreq);
+            loadout_req_pending = true;
         }
-        const auto res = loadout_rec.RecognizeLoadout(cap.image, cfg.loadout_anchor_rect, db, cfg.language);
-        if (res.calibrated_now && res.anchor_rect.Valid()) {
-            cfg.loadout_anchor_rect = res.anchor_rect;
-        }
-        if (res.ok) {
-            for (int i = 0; i < 4; ++i) {
-                if (!res.matched_ids[i].empty()) cfg.loadout_slots[i] = res.matched_ids[i];
-            }
-            std::string err;
-            hd2::SaveConfigFile(config_path, cfg, err);
-        }
-        AddLog(res.message);
-        PushStateToUi();
+        hud_worker_cv.notify_one();
     }
 
     void RenderWheel() {
         if (!wheel_active) return;
         hd2::WheelRenderState st{};
         st.visible = true;
-        st.items = active_items;
+        st.items = &active_items;
         st.math = tracker.Evaluate();
         st.max_radius_px = cfg.wheel_max_radius_px;
         st.scale = cfg.wheel_scale;
         st.opacity = cfg.wheel_opacity;
         st.language = cfg.language;
-        st.mode_badge = (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud)
-                            ? TrW(L"战局实时识别 · 双向校验", L"Live HUD Scan · Verified")
-                            : TrW(L"备战 4自带 + 6自定义", L"Loadout 4 + 6 Custom");
+        const uint64_t now = GetTickCount64();
+        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
+            if (now < disruptor_active_until_tick) {
+                st.mode_badge = TrW(L"⚡ 认知干扰模式 · 实时直出", L"⚡ Disruptor Mode · Live");
+            } else if (cfg.pin_mission_sectors) {
+                st.mode_badge = TrW(L"战局实时识别 · 固定扇区", L"Live HUD · Pinned Sectors");
+            } else {
+                st.mode_badge = TrW(L"战局实时识别 · 双向校验", L"Live HUD Scan · Verified");
+            }
+        } else {
+            st.mode_badge = TrW(L"备战 4自带 + 6自定义", L"Loadout 4 + 6 Custom");
+        }
         if (wheel_preview_mode) {
             st.hint_text = TrW(L"预览模式（2.5秒后自动隐藏）", L"Preview mode (auto-hides in 2.5s)");
         } else {
@@ -1125,12 +1571,92 @@ public:
                           std::to_string(overlay.LastUpdateError()));
         }
         last_rendered_sector = st.math.sector;
-        last_rendered_item_count = st.items.size();
+        last_rendered_item_count = active_items.size();
         last_rendered_vx = st.math.vec_x;
         last_rendered_vy = st.math.vec_y;
         last_render_tick = GetTickCount64();
         dirty_render = false;
         force_render = false;
+    }
+
+    void StartWikiIconsFetchAsync() {
+        if (wiki_icons_busy.exchange(true)) return;
+        AddLog(Tr("开始从 helldivers.wiki.gg 拉取缺失的战备图标...",
+                  "Downloading missing stratagem icons from helldivers.wiki.gg..."));
+        PushStateToUi();
+
+        std::vector<hd2::StratagemEntry> entries = db.Entries();
+        const auto game_dir = icon_cache_dir;
+        const auto wiki_dir = wiki_icons_dir;
+        HWND notify_hwnd = settings_wnd.Handle();
+        auto shared = wiki_icons_state;
+        shared->cancel.store(false, std::memory_order_release);
+        shared->progress_done.store(0, std::memory_order_release);
+        shared->progress_total.store(0, std::memory_order_release);
+
+        std::thread([shared = std::move(shared), entries = std::move(entries),
+                     game_dir, wiki_dir, notify_hwnd]() mutable {
+            ComScope com;
+            auto res = hd2::WikiIconFetcher::FetchMissingIcons(
+                entries, game_dir, wiki_dir, shared->cancel,
+                [&](int done, int total) {
+                    shared->progress_done.store(done, std::memory_order_release);
+                    shared->progress_total.store(total, std::memory_order_release);
+                });
+            if (!shared->alive.load(std::memory_order_acquire)) return;
+            {
+                std::lock_guard<std::mutex> lk(shared->mtx);
+                shared->res = std::move(res);
+            }
+            if (notify_hwnd && shared->alive.load(std::memory_order_acquire)) {
+                PostMessageW(notify_hwnd, kWmWikiIconsDone, 0, 0);
+            }
+        }).detach();
+    }
+
+    void FinishWikiIconsFetchOnMainThread() {
+        hd2::WikiIconFetchResult res;
+        {
+            std::lock_guard<std::mutex> lk(wiki_icons_state->mtx);
+            res = std::move(wiki_icons_state->res);
+        }
+        wiki_icons_busy.store(false);
+
+        for (auto& [id, img] : res.fetched_icons) {
+            loadout_rec.RegisterWikiIcon(id, std::move(img));
+        }
+        wiki_icon_count = loadout_rec.WikiIconCount();
+        if (!res.fetched_icons.empty()) {
+            overlay.ClearBitmapCache();
+            RefreshLoadoutSnapshot();
+        }
+
+        if (res.ok) {
+            if (res.requested_count == 0) {
+                AddLog(Tr("所有战备图标已完整缓存，无需重复下载",
+                          "All stratagem icons are already cached; nothing to download"));
+            } else if (IsEn()) {
+                AddLog("Wiki icon download complete: " + std::to_string(res.downloaded_count) +
+                       " fetched, " + std::to_string(res.failed_count) + " failed");
+            } else {
+                AddLog("Wiki 图标拉取完成: 新增 " + std::to_string(res.downloaded_count) +
+                       " 张" + (res.failed_count > 0 ? ("，失败 " + std::to_string(res.failed_count) + " 张") : ""));
+            }
+        } else {
+            AddLog(std::string(Tr("Wiki 图标拉取失败: ", "Wiki icon download failed: ")) + res.error);
+        }
+
+        nlohmann::json msg = {
+            {"type", "wiki_icons_done"},
+            {"ok", res.ok},
+            {"requested", res.requested_count},
+            {"downloaded", res.downloaded_count},
+            {"failed", res.failed_count},
+            {"skipped", res.skipped_count},
+            {"error", res.error},
+        };
+        settings_wnd.PostJsonToUi(msg.dump());
+        PushStateToUi();
     }
 
     void StartWikiSyncAsync() {
@@ -1223,6 +1749,7 @@ public:
                 {"color", hd2::ColorToString(it.color)},
                 {"db_verified", it.db_verified},
                 {"unknown_new", it.unknown_new},
+                {"on_cooldown", it.on_cooldown},
                 {"min_score", it.min_arrow_score},
             });
         }
@@ -1250,12 +1777,20 @@ public:
             {"logs", std::move(log_arr)},
             {"status", {
                 {"game_foreground", last_game_fg},
+                {"is_elevated", is_elevated},
                 {"synced_at_utc", db.SyncedAtUtc()},
                 {"cached_icon_count", cached_icon_count},
+                {"wiki_icon_count", wiki_icon_count},
+                {"wiki_icons_busy", wiki_icons_busy.load(std::memory_order_acquire)},
                 {"debug_capture_count", debug_capture_count},
                 {"log_file_bytes", GetDiskLogBytes()},
                 {"last_capture_ms", last_capture_ms},
                 {"last_hud_ms", last_hud_ms},
+                {"pinned_count", static_cast<int>(mission_pinned_items.size())},
+                {"disruptor_active", GetTickCount64() < disruptor_active_until_tick},
+                {"last_called_name", last_called_code.empty()
+                                         ? std::string()
+                                         : (IsEn() ? last_called_name_en : last_called_name_zh)},
             }},
         };
         settings_wnd.PostJsonToUi(root.dump());
@@ -1279,10 +1814,14 @@ public:
                 PushStateToUi();
             } else if (type == "save_config" && msg.contains("config")) {
                 const bool was_file_log = cfg.enable_file_logging;
+                const bool was_pin = cfg.pin_mission_sectors;
                 hd2::ConfigFromJson(msg["config"], cfg);
                 SyncFileLoggingFlag();
                 if (!was_file_log && cfg.enable_file_logging) {
                     AppendDiskLog("=== File logging enabled (pid=" + std::to_string(GetCurrentProcessId()) + ") ===");
+                }
+                if (was_pin && !cfg.pin_mission_sectors) {
+                    ResetMissionPins();
                 }
                 if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
                     capturer.ReleaseDuplication();
@@ -1292,8 +1831,88 @@ public:
                 hd2::SaveConfigFile(config_path, cfg, err);
                 input.ApplyConfig(cfg);
                 ApplyLanguageToNativeUi();
+                HWND fg_now = nullptr;
+                const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&fg_now);
+                SyncCrosshairOverlay(fg_now, game_fg);
+                UpdateTimerCadence();
                 AddLog(Tr("设置已保存", "Settings saved"));
                 PushStateToUi();
+            } else if (type == "switch_profile") {
+                const std::string pid = msg.value("id", "");
+                if (!pid.empty()) {
+                    SwitchProfileAndApply(pid);
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", Tr("已切换配置预设", "Profile switched")},
+                    }.dump());
+                }
+            } else if (type == "create_profile") {
+                const std::string pname = msg.value("name", "");
+                const std::string new_id = hd2::CreateProfileFromActive(cfg, pname);
+                std::string err;
+                hd2::SaveConfigFile(config_path, cfg, err);
+                AddLog(std::string(Tr("已新建配置预设: ", "Created profile: ")) + pname);
+                settings_wnd.PostJsonToUi(nlohmann::json{
+                    {"type", "toast"},
+                    {"message", Tr("已新建并切换到该预设", "Created & switched to new profile")},
+                    {"profile_id", new_id},
+                }.dump());
+                PushStateToUi();
+            } else if (type == "rename_profile") {
+                const std::string pid = msg.value("id", "");
+                const std::string pname = msg.value("name", "");
+                if (hd2::RenameProfile(cfg, pid, pname)) {
+                    std::string err;
+                    hd2::SaveConfigFile(config_path, cfg, err);
+                    AddLog(std::string(Tr("已重命名配置预设: ", "Renamed profile: ")) + pname);
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", Tr("预设已重命名", "Profile renamed")},
+                    }.dump());
+                    PushStateToUi();
+                }
+            } else if (type == "delete_profile") {
+                const std::string pid = msg.value("id", "");
+                if (hd2::DeleteProfile(cfg, pid)) {
+                    ResetMissionPins();
+                    std::string err;
+                    hd2::SaveConfigFile(config_path, cfg, err);
+                    input.ApplyConfig(cfg);
+                    HWND fg_now = nullptr;
+                    const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&fg_now);
+                    SyncCrosshairOverlay(fg_now, game_fg);
+                    UpdateTimerCadence();
+                    AddLog(Tr("已删除配置预设", "Deleted profile"));
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", Tr("已删除预设", "Profile deleted")},
+                    }.dump());
+                    PushStateToUi();
+                }
+            } else if (type == "reset_mission_pins") {
+                ResetMissionPins();
+                cached_hud_items.clear();
+                cached_hud_tick = 0;
+                AddLog(Tr("已重置本局固定扇区记忆", "Reset mission pinned sectors"));
+                settings_wnd.PostJsonToUi(nlohmann::json{
+                    {"type", "toast"},
+                    {"message", Tr("已重置本局固定扇区", "Mission sector pins reset")},
+                }.dump());
+                PushStateToUi();
+            } else if (type == "fetch_wiki_icons") {
+                StartWikiIconsFetchAsync();
+            } else if (type == "preview_crosshair") {
+                preview_crosshair_cfg = cfg.crosshair;
+                if (msg.contains("crosshair") && msg["crosshair"].is_object()) {
+                    hd2::AppConfig tmp = cfg;
+                    nlohmann::json wrap = {{"crosshair", msg["crosshair"]}};
+                    hd2::ConfigFromJson(wrap, tmp);
+                    preview_crosshair_cfg = tmp.crosshair;
+                }
+                crosshair_preview_mode = true;
+                crosshair_preview_end_tick = GetTickCount64() + 2600;
+                crosshair.ShowCrosshair(settings_wnd.Handle(), preview_crosshair_cfg);
+                UpdateTimerCadence();
             } else if (type == "sync_wiki") {
                 StartWikiSyncAsync();
             } else if (type == "add_custom_stratagem" && msg.contains("entry")) {
@@ -1335,6 +1954,7 @@ public:
                     }
                 }
                 if (filled > 0) {
+                    hd2::SyncActiveFieldsToProfile(cfg);
                     std::string err;
                     hd2::SaveConfigFile(config_path, cfg, err);
                     const std::string n_str = std::to_string(filled);
@@ -1362,9 +1982,12 @@ public:
                 PushStateToUi();
             } else if (type == "clear_icon_cache") {
                 const int removed = loadout_rec.ClearIconCache(icon_cache_dir);
+                RefreshLoadoutSnapshot();
+                overlay.ClearBitmapCache();
                 cached_icon_count = CountIconCacheFiles();
                 cached_hud_items.clear();
                 cached_hud_tick = 0;
+                ResetMissionPins();
                 const std::string n_str = std::to_string(removed);
                 AddLog(IsEn()
                            ? ("Cleared " + n_str + " cached icon(s). Icons will re-cache automatically during your next HUD scan.")
@@ -1417,6 +2040,8 @@ public:
                 tracker.Reset();
                 tracker.AddDelta(65.0f, -65.0f);
                 overlay.CenterOnMonitorOf(settings_wnd.Handle(), cfg.wheel_scale);
+                crosshair.ClearToTransparent();
+                UpdateTimerCadence();
                 RenderWheel();
             } else if (type == "quit") {
                 PostQuitMessage(0);
@@ -1427,6 +2052,14 @@ public:
 
     void OnMainTimer() {
         const uint64_t now = GetTickCount64();
+
+        if (crosshair_preview_mode && now >= crosshair_preview_end_tick) {
+            crosshair_preview_mode = false;
+            HWND fg_now = nullptr;
+            const bool game_fg = hd2::InputEngine::IsForegroundHelldivers2(&fg_now);
+            SyncCrosshairOverlay(fg_now, game_fg);
+            UpdateTimerCadence();
+        }
 
         if (wheel_preview_mode) {
             if (now >= preview_end_tick) {
@@ -1445,12 +2078,17 @@ public:
             } else {
                 game_bg_since_tick = now;
                 game_fg_since_tick = 0;
+                aim_rmb_held = false;
+                aim_mmb_suppressed = false;
+                input.ResetTransientKeyStates();
             }
+            SyncCrosshairOverlay(game_fg_hwnd, game_fg);
+            UpdateTimerCadence();
             if (settings_wnd.IsVisible()) PushStateToUi();
         }
 
         // Keep the layered overlay persistently WS_VISIBLE (transparent standby) while HD2 is
-        // foreground so in-combat Ctrl presses perform pure pixel updates (0 ShowWindow/SetWindowPos).
+        // foreground so in-combat Ctrl/RMB presses perform pure alpha/pixel updates (0 ShowWindow/SetWindowPos).
         if (!wheel_active) {
             constexpr uint64_t kStandbyArmDelayMs = 800;
             constexpr uint64_t kStandbyDisarmDelayMs = 1000;
@@ -1465,11 +2103,33 @@ public:
                                   overlay.WindowX(), overlay.WindowY());
                     AppendDiskLog(arm_log);
                 }
-            } else if (overlay.IsWindowShown()) {
-                if (game_bg_since_tick == 0) game_bg_since_tick = now;
-                if ((now - game_bg_since_tick) >= kStandbyDisarmDelayMs) {
-                    overlay.Hide();
-                    AppendDiskLog("Overlay standby disarmed (game left foreground)");
+                if (cfg.crosshair.enabled && !crosshair.IsWindowShown() && game_fg_since_tick > 0 &&
+                    (now - game_fg_since_tick) >= kStandbyArmDelayMs) {
+                    if (cfg.crosshair.display_mode == hd2::CrosshairDisplayMode::AlwaysInGame) {
+                        crosshair.ShowCrosshair(game_fg_hwnd, cfg.crosshair);
+                    } else {
+                        crosshair.ArmStandby(game_fg_hwnd, cfg.crosshair);
+                    }
+                    char ch_log[160];
+                    std::snprintf(ch_log, sizeof(ch_log),
+                                  "Crosshair standby armed (mode=%d visible=%d @ %d,%d)",
+                                  static_cast<int>(cfg.crosshair.display_mode),
+                                  crosshair.IsAlphaVisible() ? 1 : 0,
+                                  crosshair.WindowX(), crosshair.WindowY());
+                    AppendDiskLog(ch_log);
+                }
+            } else {
+                if (overlay.IsWindowShown() || (crosshair.IsWindowShown() && !crosshair_preview_mode)) {
+                    if (game_bg_since_tick == 0) game_bg_since_tick = now;
+                    if ((now - game_bg_since_tick) >= kStandbyDisarmDelayMs) {
+                        if (overlay.IsWindowShown()) {
+                            overlay.Hide();
+                            AppendDiskLog("Overlay standby disarmed (game left foreground)");
+                        }
+                        if (crosshair.IsWindowShown() && !crosshair_preview_mode && cfg.only_in_game) {
+                            crosshair.Hide();
+                        }
+                    }
                 }
             }
         }
@@ -1510,6 +2170,14 @@ public:
     }
 };
 
+Application* g_app_for_winevent = nullptr;
+
+void CALLBACK OnForegroundWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (g_app_for_winevent) {
+        g_app_for_winevent->OnMainTimer();
+    }
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
@@ -1534,11 +2202,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     }
 
     Application app;
+    app.is_elevated = hd2::InputEngine::IsProcessElevated();
     app.base_dir = ResolveBaseDir();
     app.config_path = app.base_dir / L"config.json";
     app.log_path = app.base_dir / L"app.log";
     app.db_path = app.base_dir / L"data" / L"stratagems.json";
     app.icon_cache_dir = app.base_dir / L"data" / L"icon_cache";
+    app.wiki_icons_dir = app.base_dir / L"data" / L"wiki_icons";
     app.debug_capture_dir = app.base_dir / L"debug_captures";
     app.html_path = app.base_dir / L"ui" / L"index.html";
     std::string err;
@@ -1549,7 +2219,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         wcsncpy_s(g_crash_log_path, app.log_path.c_str(), _TRUNCATE);
         app.SyncFileLoggingFlag();
         SetUnhandledExceptionFilter(&UnhandledCrashFilter);
-        app.AppendDiskLog("=== HD2StratagemWheel starting (pid=" + std::to_string(GetCurrentProcessId()) + ") ===");
+        app.AppendDiskLog("=== HD2StratagemWheel starting (pid=" + std::to_string(GetCurrentProcessId()) +
+                          ", elevated=" + (app.is_elevated ? "1" : "0") + ") ===");
     }
     if (!app.db.LoadFromFile(app.db_path, err)) {
         app.AddLog(app.Tr("初始战备库未找到，将在联网后自动从 Wiki 同步",
@@ -1561,6 +2232,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     }
     app.RefreshDbSnapshot();
     app.cached_icon_count = app.loadout_rec.LoadIconCache(app.capturer, app.icon_cache_dir);
+    app.wiki_icon_count = app.loadout_rec.LoadWikiIconCache(app.capturer, app.wiki_icons_dir);
+    app.RefreshLoadoutSnapshot();
     app.debug_capture_count = app.CountDebugCaptureFiles();
 
     if (!app.overlay.Initialize(hinst, err)) {
@@ -1572,10 +2245,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         return 1;
     }
 
+    if (!app.crosshair.Initialize(hinst, err)) {
+        app.AppendDiskLog("Crosshair overlay init warning: " + err);
+    }
+
     hd2::InputCallbacks icb{};
     icb.on_raw_mouse_delta = [&](int dx, int dy) {
         if (!app.wheel_active || app.wheel_preview_mode) return;
-        app.tracker.AddDelta(static_cast<float>(dx), static_cast<float>(dy));
+        const float sens = std::clamp(app.cfg.wheel_mouse_sensitivity, 0.20f, 2.00f);
+        app.tracker.AddDelta(static_cast<float>(dx) * sens, static_cast<float>(dy) * sens);
         app.dirty_render = true;
     };
     icb.on_open_key_edge = [&](bool down) {
@@ -1610,9 +2288,23 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     icb.on_loadout_scan_hotkey = [&]() {
         app.RunLoadoutScanHotkey();
     };
-    icb.on_macro_done = [&](bool ok, const std::string& info) {
+    icb.on_crosshair_toggle_hotkey = [&]() {
+        app.ToggleCrosshairByHotkey(false);
+    };
+    icb.on_repeat_last_hotkey = [&]() {
+        app.FireRepeatLastStratagem();
+    };
+    icb.on_aim_mouse_event = [&](hd2::AimMouseEvent ev) {
+        app.OnAimMouseEvent(ev);
+    };
+    icb.on_macro_done = [&](bool ok, DWORD error_code, const std::string& info) {
         if (!ok) {
             app.AddLog(std::string(app.Tr("发键异常: ", "Input error: ")) + info);
+            if (error_code == ERROR_ACCESS_DENIED && !app.is_elevated) {
+                app.AddLog(app.Tr("提示：检测到权限不足（UIPI 拦截），若游戏以管理员运行请同样以管理员启动本工具",
+                                  "Tip: SendInput was denied (UIPI). If Helldivers 2 runs elevated, run this tool as Administrator."));
+            }
+            if (app.settings_wnd.IsVisible()) app.PushStateToUi();
         }
     };
 
@@ -1621,6 +2313,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             const std::string msg = std::string(app.Tr("输入引擎初始化失败: ", "Input engine initialization failed: ")) + err;
             MessageBoxW(nullptr, hd2::Utf8ToWide(msg).c_str(), app.TrW(L"HD2 战备轮盘", L"HD2 Stratagem Wheel"), MB_ICONERROR);
         }
+        app.crosshair.Shutdown();
         app.overlay.Shutdown();
         if (single_mutex) CloseHandle(single_mutex);
         return 2;
@@ -1628,7 +2321,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.input.ApplyConfig(app.cfg);
 
     if (smoke_mode) {
-        // Non-interactive smoke test: verify config, DB, overlay standby/render/clear lifecycle, and clean COM shutdown.
+        // Non-interactive smoke test: verify config, DB, wheel + crosshair overlay lifecycle, SVG rasterizer, and clean COM shutdown.
         app.active_items = app.BuildLoadout4Plus6Items();
         app.tracker.Configure(static_cast<int>(app.active_items.size()), app.cfg.wheel_deadzone_px, app.cfg.wheel_max_radius_px);
         app.tracker.AddDelta(50.0f, -50.0f);
@@ -1646,16 +2339,43 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         const bool rerender_ok = app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
         Sleep(40);
         app.overlay.Hide();
+
+        // Exercise standalone crosshair overlay lifecycle (arm -> show -> clear -> hide).
+        hd2::CrosshairConfig smoke_ch{};
+        smoke_ch.enabled = true;
+        const bool ch_arm = app.crosshair.ArmStandby(nullptr, smoke_ch);
+        const bool ch_show = app.crosshair.ShowCrosshair(nullptr, smoke_ch) && app.crosshair.IsAlphaVisible();
+        const bool ch_clear = app.crosshair.ClearToTransparent() && !app.crosshair.IsAlphaVisible();
+        app.crosshair.Hide();
+
+        // Exercise pure-software Direct2D 1.3 SVG rasterizer.
+        hd2::BgraImage svg_out;
+        const std::string sample_svg =
+            "<svg viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\">"
+            "<rect width=\"64\" height=\"64\" fill=\"#081901\"/>"
+            "<circle cx=\"32\" cy=\"32\" r=\"20\" fill=\"#facc15\"/></svg>";
+        const bool svg_ok = hd2::WikiIconFetcher::RasterizeSvgToBgra(sample_svg, 96, svg_out) &&
+                            svg_out.width == 96 && svg_out.height == 96;
+
         app.input.Shutdown();
+        app.crosshair.Shutdown();
         app.overlay.Shutdown();
         app.capturer.ReleaseDuplication();
         if (!arm_ok || !render_ok || !clear_ok || !rerender_ok) return 4;
+        if (!ch_arm || !ch_show || !ch_clear) return 5;
+        if (!svg_ok) return 6;
         return app.db.Entries().empty() ? 3 : 0;
     }
 
     auto on_tray_or_cmd = [&](UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == hd2::TrayIcon::kWmTrayCallback) {
-            app.tray.HandleTrayMessage(lp, app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud);
+            hd2::TrayMenuState ms{};
+            ms.is_dynamic_hud_mode = (app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud);
+            ms.crosshair_enabled = app.cfg.crosshair.enabled;
+            for (const auto& p : app.cfg.profiles) {
+                ms.profiles.push_back({p.id, p.name, p.id == app.cfg.active_profile_id});
+            }
+            app.tray.HandleTrayMessage(lp, ms);
         } else if (msg == WM_COMMAND) {
             app.tray.HandleCommand(LOWORD(wp));
         } else if (msg == WM_TIMER) {
@@ -1667,6 +2387,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             app.FinishHudScanOnMainThread();
         } else if (msg == kWmDebugSaveDone) {
             app.FinishDebugSaveOnMainThread();
+        } else if (msg == kWmLoadoutScanDone) {
+            app.FinishLoadoutScanOnMainThread();
+        } else if (msg == kWmWikiIconsDone) {
+            app.FinishWikiIconsFetchOnMainThread();
         }
     };
 
@@ -1677,6 +2401,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         const std::string msg = std::string(app.Tr("设置窗口初始化失败: ", "Settings window initialization failed: ")) + err;
         MessageBoxW(nullptr, hd2::Utf8ToWide(msg).c_str(), app.TrW(L"HD2 战备轮盘", L"HD2 Stratagem Wheel"), MB_ICONERROR);
         app.input.Shutdown();
+        app.crosshair.Shutdown();
         app.overlay.Shutdown();
         if (single_mutex) CloseHandle(single_mutex);
         return 3;
@@ -1691,13 +2416,21 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.cfg.wheel_source_mode = (app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud)
                                         ? hd2::WheelSourceMode::Loadout4Plus6
                                         : hd2::WheelSourceMode::DynamicHud;
+        hd2::SyncActiveFieldsToProfile(app.cfg);
         std::string serr;
         hd2::SaveConfigFile(app.config_path, app.cfg, serr);
+        app.UpdateTimerCadence();
         const bool is_dyn = (app.cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud);
         app.AddLog(app.IsEn()
                        ? (std::string("Tray switched mode -> ") + (is_dyn ? "Live HUD Scan" : "4 Loadout + 6 Custom"))
                        : (std::string("托盘切换模式 -> ") + (is_dyn ? "战局实时全识别" : "4自带+6自定义")));
         app.PushStateToUi();
+    };
+    tcb.on_toggle_crosshair = [&]() {
+        app.ToggleCrosshairByHotkey(true);
+    };
+    tcb.on_switch_profile = [&](const std::string& pid) {
+        app.SwitchProfileAndApply(pid);
     };
     tcb.on_sync_wiki = [&]() { app.StartWikiSyncAsync(); };
     tcb.on_quit = [&]() { PostQuitMessage(0); };
@@ -1719,11 +2452,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
     app.StartBackgroundWorkers();
 
-    // Bind timers to settings HWND so timer IDs match, KillTimer succeeds,
-    // and unrelated WM_TIMER messages (e.g. WebView2/COM) remain dispatched normally.
+    // Event-driven foreground detection + adaptive timer cadence (near-zero idle CPU wakeups!).
+    g_app_for_winevent = &app;
+    HWINEVENTHOOK fg_event_hook = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+        nullptr, &OnForegroundWinEvent, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
     const HWND main_hwnd = app.settings_wnd.Handle();
-    SetTimer(main_hwnd, kTimerMainTick, 16, nullptr);
-    SetTimer(main_hwnd, kTimerHudPoll, 550, nullptr);
+    app.UpdateTimerCadence();
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1731,14 +2468,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         DispatchMessageW(&msg);
     }
 
+    if (fg_event_hook) UnhookWinEvent(fg_event_hook);
+    g_app_for_winevent = nullptr;
     KillTimer(main_hwnd, kTimerMainTick);
     KillTimer(main_hwnd, kTimerHudPoll);
     app.wiki_state->alive.store(false, std::memory_order_release);
+    app.wiki_icons_state->cancel.store(true, std::memory_order_release);
+    app.wiki_icons_state->alive.store(false, std::memory_order_release);
     app.CloseWheel(false, false);
+    app.crosshair.Hide();
     app.StopBackgroundWorkers();
     app.settings_wnd.Shutdown();
     app.tray.Destroy();
     app.input.Shutdown();
+    app.crosshair.Shutdown();
     app.overlay.Shutdown();
     app.capturer.ReleaseDuplication();
     app.capturer.ReleaseGdiCache();

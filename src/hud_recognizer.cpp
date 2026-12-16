@@ -779,7 +779,10 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     const int eff_screen_h = full_screen_h / ds;
 
     // Limit arrow search to the HUD text/arrow column band (skips left icon column & far-right scenery).
-    const int scan_x0 = std::clamp(static_cast<int>(eff_screen_w * 0.042f), 0, ww - 1);
+    // Bound scan_x0 by eff_screen_h too so 21:9 / 32:9 ultrawide monitors never skip column 0.
+    const int scan_x0 = std::clamp(
+        static_cast<int>(std::min(eff_screen_w * 0.042f, eff_screen_h * 0.075f)),
+        0, ww - 1);
     const int scan_x1 = std::clamp(static_cast<int>(eff_screen_w * 0.250f), scan_x0 + 1, ww);
     const int scan_y0 = std::clamp(static_cast<int>(eff_screen_h * 0.045f), 0, wh - 1);
     const int scan_y1 = std::clamp(static_cast<int>(eff_screen_h * 0.650f), scan_y0 + 1, wh);
@@ -1421,6 +1424,19 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
 
     // Decode every candidate row slot-by-slot using continuous local NCC (+ whiteout shadow fallback) + DB matching.
     std::vector<float> verified_row_cys;
+    struct PendingRowMeta {
+        size_t item_index = 0;
+        std::vector<Direction> raw_code;
+        StratagemColor obs_color = StratagemColor::Yellow;
+        bool was_fuzzy = false;
+        bool all_strong = false;
+        bool any_shadow = false;
+        float min_sc = 0.0f;
+    };
+    std::vector<PendingRowMeta> row_metas;
+    int crisp_unknown_rows = 0;
+    int color_conflict_rows = 0;
+
     for (float cy : cand_cys) {
         struct SlotRes {
             PatchEval ev;
@@ -1489,6 +1505,8 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 HudSlotObservation o{};
                 o.valid = src[i].ev.valid;
                 o.strong = src[i].strong;
+                o.crisp = src[i].strong && !src[i].ev.from_shadow &&
+                          src[i].ev.shape_score >= 0.84f && src[i].ev.ortho_margin >= 0.42f;
                 o.best_dir = src[i].ev.dir;
                 o.dir_scores = src[i].ev.dir_scores;
                 obs.push_back(o);
@@ -1559,10 +1577,18 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             item.db_verified = true;
             item.fuzzy_repaired = bm.fuzzy_repaired;
             item.unknown_new = false;
+            if (obs_color != StratagemColor::Unknown &&
+                bm.entry->color != StratagemColor::Unknown &&
+                obs_color != bm.entry->color &&
+                res.p90_lum < 235) {
+                ++color_conflict_rows;
+            }
+            const size_t idx = res.items.size();
             res.items.push_back(std::move(item));
             verified_row_cys.push_back(refined_cy);
+            row_metas.push_back({idx, raw_code, obs_color, bm.fuzzy_repaired, all_strong, any_shadow, min_sc});
         } else if (!using_fallback_grid && !any_shadow && all_strong && min_sc >= 0.75f) {
-            // Day-0 unknown/new stratagem or modified code: pass through directly with live cropped icon!
+            // Day-0 unknown/new stratagem or Illuminate Cognitive Disruptor scrambled code: pass through live!
             item.stratagem_id = "hud_" + CodeToString(raw_code);
             item.name_zh = std::string("未知新战备 ") + CodeToArrowsUtf8(raw_code);
             item.name_en = std::string("Unknown ") + CodeToArrowsUtf8(raw_code);
@@ -1571,8 +1597,38 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             item.color = (obs_color != StratagemColor::Unknown) ? obs_color : StratagemColor::Yellow;
             item.db_verified = false;
             item.unknown_new = true;
+            const size_t idx = res.items.size();
             res.items.push_back(std::move(item));
             verified_row_cys.push_back(refined_cy);
+            row_metas.push_back({idx, raw_code, obs_color, false, all_strong, any_shadow, min_sc});
+            if (min_sc >= 0.78f) ++crisp_unknown_rows;
+        }
+    }
+
+    // Illuminate Cognitive Disruptor protection:
+    // Triggers when >=2 crisp rows miss DB, OR crisp misses combine with icon-border color conflicts
+    // (HD2's Disruptor scrambles codes either into random sequences or into other stratagems' codes).
+    if (crisp_unknown_rows >= 2 ||
+        (crisp_unknown_rows >= 1 && color_conflict_rows >= 1) ||
+        color_conflict_rows >= 2) {
+        res.disruptor_detected = true;
+        for (const auto& rm : row_metas) {
+            if (rm.item_index >= res.items.size()) continue;
+            auto& it = res.items[rm.item_index];
+            // Revert any fuzzy-repaired crisp row back to its live raw arrows, and preserve live icon border color.
+            if (rm.was_fuzzy && rm.all_strong && !rm.any_shadow && rm.min_sc >= 0.75f) {
+                it.code = rm.raw_code;
+                it.fuzzy_repaired = false;
+            }
+            if (rm.obs_color != StratagemColor::Unknown) {
+                it.color = rm.obs_color;
+            }
+            it.stratagem_id = "hud_" + CodeToString(it.code);
+            it.name_zh = std::string("干扰实时码");
+            it.name_en = std::string("Scrambled");
+            it.display_name = it.name_zh;
+            it.db_verified = false;
+            it.unknown_new = true;
         }
     }
 

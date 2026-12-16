@@ -7,12 +7,27 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace hd2 {
+
+struct TrayProfileItem {
+    std::string id;
+    std::string name;
+    bool active = false;
+};
+
+struct TrayMenuState {
+    bool is_dynamic_hud_mode = true;
+    bool crosshair_enabled = false;
+    std::vector<TrayProfileItem> profiles;
+};
 
 struct TrayCallbacks {
     std::function<void()> on_open_settings;
     std::function<void()> on_toggle_mode;
+    std::function<void()> on_toggle_crosshair;
+    std::function<void(const std::string& profile_id)> on_switch_profile;
     std::function<void()> on_sync_wiki;
     std::function<void()> on_quit;
 };
@@ -24,6 +39,9 @@ public:
     static constexpr UINT kCmdToggleMode = 1002;
     static constexpr UINT kCmdSyncWiki = 1003;
     static constexpr UINT kCmdQuit = 1004;
+    static constexpr UINT kCmdToggleCrosshair = 1005;
+    static constexpr UINT kCmdProfileBase = 1100;
+    static constexpr UINT kCmdProfileMax = 1199;
 
     TrayIcon() = default;
     ~TrayIcon();
@@ -38,7 +56,7 @@ public:
     void ShowBalloon(const std::wstring& title, const std::wstring& body);
 
     // Call from owner_hwnd's WndProc on kWmTrayCallback and WM_COMMAND.
-    void HandleTrayMessage(LPARAM lp, bool is_dynamic_hud_mode);
+    void HandleTrayMessage(LPARAM lp, const TrayMenuState& menu_state);
     bool HandleCommand(UINT cmd_id);
 
     HICON IconHandle() const { return icon_; }
@@ -53,6 +71,7 @@ private:
     bool added_ = false;
     UiLanguage lang_ = UiLanguage::ZhCn;
     TrayCallbacks cb_{};
+    std::vector<std::string> last_menu_profile_ids_;
 };
 
 }  // namespace hd2

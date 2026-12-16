@@ -12,6 +12,7 @@ namespace hd2 {
 struct HudSlotObservation {
     bool valid = false;
     bool strong = false;
+    bool crisp = false;  // Unmistakably clear positive-contrast arrow (must never be overwritten by fuzzy repair)
     Direction best_dir = Direction::Up;
     std::array<float, 4> dir_scores{};  // Continuous shape NCC score for Up, Down, Left, Right
 };
@@ -53,7 +54,8 @@ public:
     // Soft-score grid-slot matching: uses full 4-direction continuous NCC scores per slot to recover
     // rows where 1-2 arrows are overlapped (e.g. '就位' fade-out text) or degraded by bright glare.
     BidirectionalMatch MatchHudSlots(const std::vector<HudSlotObservation>& slots,
-                                     StratagemColor observed_color) const;
+                                     StratagemColor observed_color,
+                                     bool allow_fuzzy = true) const;
 
     // Adds or updates a user custom / HUD-discovered stratagem locally.
     void UpsertCustom(const StratagemEntry& entry);

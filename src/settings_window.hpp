@@ -5,8 +5,10 @@
 #include <WebView2.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace hd2 {
@@ -60,6 +62,7 @@ private:
     EventRegistrationToken web_msg_token_{};
     bool webview_ready_ = false;
     std::string pending_json_;
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 
 }  // namespace hd2

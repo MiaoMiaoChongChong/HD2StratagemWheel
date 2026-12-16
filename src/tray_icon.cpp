@@ -132,7 +132,7 @@ void TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& body) 
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 
-void TrayIcon::HandleTrayMessage(LPARAM lp, bool is_dynamic_hud_mode) {
+void TrayIcon::HandleTrayMessage(LPARAM lp, const TrayMenuState& menu_state) {
     const UINT evt = LOWORD(lp);
     if (evt == WM_LBUTTONDBLCLK || evt == WM_LBUTTONUP) {
         if (cb_.on_open_settings) cb_.on_open_settings();
@@ -142,9 +142,28 @@ void TrayIcon::HandleTrayMessage(LPARAM lp, bool is_dynamic_hud_mode) {
         const bool en = IsEnglish(lang_);
         AppendMenuW(menu, MF_STRING, kCmdOpenSettings, en ? L"Open Settings" : L"打开设置面板");
         const wchar_t* toggle_label = en
-            ? (is_dynamic_hud_mode ? L"Switch Mode -> 4 Loadout + 6 Custom" : L"Switch Mode -> Live HUD Scan")
-            : (is_dynamic_hud_mode ? L"切换轮盘模式 -> 4自带+6自定义" : L"切换轮盘模式 -> 战局实时全识别");
+            ? (menu_state.is_dynamic_hud_mode ? L"Switch Mode -> 4 Loadout + 6 Custom" : L"Switch Mode -> Live HUD Scan")
+            : (menu_state.is_dynamic_hud_mode ? L"切换轮盘模式 -> 4自带+6自定义" : L"切换轮盘模式 -> 战局实时全识别");
         AppendMenuW(menu, MF_STRING, kCmdToggleMode, toggle_label);
+
+        const UINT ch_flags = MF_STRING | (menu_state.crosshair_enabled ? MF_CHECKED : MF_UNCHECKED);
+        AppendMenuW(menu, ch_flags, kCmdToggleCrosshair, en ? L"Tactical Crosshair" : L"辅助准星开关");
+
+        last_menu_profile_ids_.clear();
+        if (!menu_state.profiles.empty()) {
+            HMENU sub = CreatePopupMenu();
+            if (sub) {
+                const size_t cap = std::min<size_t>(menu_state.profiles.size(), kCmdProfileMax - kCmdProfileBase + 1);
+                for (size_t i = 0; i < cap; ++i) {
+                    const auto& p = menu_state.profiles[i];
+                    last_menu_profile_ids_.push_back(p.id);
+                    const UINT pf = MF_STRING | (p.active ? MF_CHECKED : MF_UNCHECKED);
+                    AppendMenuW(sub, pf, kCmdProfileBase + static_cast<UINT>(i), Utf8ToWide(p.name).c_str());
+                }
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), en ? L"Profiles" : L"配置预设");
+            }
+        }
+
         AppendMenuW(menu, MF_STRING, kCmdSyncWiki,
                     en ? L"Sync Stratagems from helldivers.wiki.gg" : L"从 helldivers.wiki.gg 同步战备库");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -160,12 +179,23 @@ void TrayIcon::HandleTrayMessage(LPARAM lp, bool is_dynamic_hud_mode) {
 }
 
 bool TrayIcon::HandleCommand(UINT cmd_id) {
+    if (cmd_id >= kCmdProfileBase && cmd_id <= kCmdProfileMax) {
+        const size_t idx = static_cast<size_t>(cmd_id - kCmdProfileBase);
+        if (idx < last_menu_profile_ids_.size() && cb_.on_switch_profile) {
+            cb_.on_switch_profile(last_menu_profile_ids_[idx]);
+            return true;
+        }
+        return false;
+    }
     switch (cmd_id) {
         case kCmdOpenSettings:
             if (cb_.on_open_settings) cb_.on_open_settings();
             return true;
         case kCmdToggleMode:
             if (cb_.on_toggle_mode) cb_.on_toggle_mode();
+            return true;
+        case kCmdToggleCrosshair:
+            if (cb_.on_toggle_crosshair) cb_.on_toggle_crosshair();
             return true;
         case kCmdSyncWiki:
             if (cb_.on_sync_wiki) cb_.on_sync_wiki();
