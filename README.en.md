@@ -68,7 +68,7 @@ A lightweight, native C++20 external stratagem wheel, gamepad helper, and Hellpo
 ### 7. Full Control Customization, Game Diagnostics & Reliability Hardening
 - **Strict `helldivers2.exe` Foreground Guard**: Event-driven foreground tracking (`SetWinEventHook`) ensures hotkeys and overlays never trigger in your desktop or browser.
 - **Automatic Game Config Diagnostics**: Read-only parser for `%APPDATA%\Arrowhead\Helldivers2\user_settings.config` detects resolution, HDR, UI brightness, and display mode — warning you upfront if the game is set to **Exclusive Fullscreen** instead of **Borderless Windowed**.
-- **Rock-Solid Engineering**: Atomic `config.json` writes with automatic `.corrupt.bak` recovery, dynamic multi-monitor DPI handling, crash diagnostics, and a built-in **120-assertion regression test suite (`HD2RegressionTests`)**.
+- **Core Reliability & Stability**: Atomic `config.json` writes with automatic `.corrupt.bak` recovery, dynamic multi-monitor DPI handling, crash diagnostics, and a built-in **120-assertion regression test suite (`HD2RegressionTests`)**.
 - **Flexible Input Mapping**: Customizable open key (Hold/Toggle), confirm trigger (Release / LMB / RMB / MMB / Side Buttons X1·X2 / Custom Key), in-game arrow mapping (`Arrow Keys ↑↓←→` recommended, `WASD`, or custom 4 keys), optional clearable Repeat-Last hotkey, independent wheel mouse sensitivity (`0.50x – 3.00x`), deadzone, scale, and opacity.
 
 ---
