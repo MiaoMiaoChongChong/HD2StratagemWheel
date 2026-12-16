@@ -1,5 +1,9 @@
 # HD2StratagemWheel — 绝地潜兵 2 实时战备轮盘助手
 
+<p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+</p>
+
 轻量级原生 C++20 打造的《绝地潜兵 2》（HELLDIVERS™ 2）战备呼叫工具：通过 **零 GPU 干扰安全 GDI 截屏（可选 DXGI）+ 实时 HUD 方向箭头识别 + 战备库双向校验**，在不读内存、不注入游戏的前提下，实现**免维护战备库**与**跑动不断流的屏幕轮盘搓球**。
 
 - **极致轻量**：核心可执行文件仅 ~1.1 MB（含内置多分辨率图标），采用系统托盘 + Windows 11 自带 WebView2 现代暗色设置界面，无需 200MB Electron 运行时。
