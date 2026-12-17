@@ -79,16 +79,18 @@ enum class DirectionKeyPreset : uint8_t {
 };
 
 enum class CaptureBackend : uint8_t {
-    GdiSafe = 0,   // Default: pure GDI BitBlt (avoids persistent DXGI/D3D11 GPU driver conflict)
-    DxgiFast = 1,  // Optional: DXGI Desktop Duplication (FP16 HDR tonemapping fallback)
+    GdiSafe = 0, // Default (HDR OFF): pure GDI BitBlt, zero D3D11/GPU contact
+    WgcHdr = 1,  // Optional (HDR ON): persistent Windows Graphics Capture FP16 HDR (auto-falls back to GDI on SDR)
 };
 
 inline const char* CaptureBackendToString(CaptureBackend b) {
-    return (b == CaptureBackend::DxgiFast) ? "dxgi" : "gdi";
+    return (b == CaptureBackend::WgcHdr) ? "hdr" : "gdi";
 }
 
 inline CaptureBackend StringToCaptureBackend(std::string_view s) {
-    if (s == "dxgi" || s == "DXGI") return CaptureBackend::DxgiFast;
+    if (s == "hdr" || s == "HDR" || s == "wgc" || s == "WGC" || s == "dxgi" || s == "DXGI") {
+        return CaptureBackend::WgcHdr;
+    }
     return CaptureBackend::GdiSafe;
 }
 
@@ -320,6 +322,51 @@ inline bool ShouldResetMissionPins(int existing_non_yellow,
     return (overlap * 2 < live_non_yellow) ||
            (missing_existing >= 2 && overlap * 2 <= live_non_yellow);
 }
+
+// Tracks Illuminate Cognitive Disruptor sticky state & cache lifetime cleanly:
+// 1. Only fresh per-frame scramble/color-conflict evidence refreshes the 20s sticky window (no infinite self-renewal).
+// 2. Scrambled cached items keep a strict 2s TTL even after the 20s sticky window expires (no zombie scrambled cache).
+// 3. Disruptor state transitions bypass user_already_aiming so stale codes are immediately replaced on-screen.
+struct DisruptorRuntimeState {
+    uint64_t active_until_tick = 0;
+    bool cached_hud_is_disruptor = false;
+
+    static constexpr uint64_t kStickyWindowMs = 20000u;
+    static constexpr uint64_t kDisruptorCacheMaxAgeMs = 2000u;
+    static constexpr uint64_t kNormalCacheMaxAgeMs = 120000u;
+
+    bool IsStickyActive(uint64_t now) const noexcept {
+        return now < active_until_tick;
+    }
+
+    uint64_t CacheMaxAgeMs(uint64_t now) const noexcept {
+        return (IsStickyActive(now) || cached_hud_is_disruptor)
+                   ? kDisruptorCacheMaxAgeMs
+                   : kNormalCacheMaxAgeMs;
+    }
+
+    // Updates sticky timer from a completed HUD scan.
+    // Returns +1 on fresh entry into disruptor mode, -1 on immediate clean exit, 0 otherwise.
+    int UpdateFromScan(uint64_t now, bool auto_disruptor_detected, bool disruptor_detected) noexcept {
+        if (auto_disruptor_detected) {
+            const bool newly_entered = (now >= active_until_tick);
+            active_until_tick = now + kStickyWindowMs;
+            return newly_entered ? 1 : 0;
+        }
+        if (now < active_until_tick && !disruptor_detected) {
+            active_until_tick = 0;
+            return -1;
+        }
+        // Sticky hold without fresh auto_disruptor evidence must NEVER extend active_until_tick.
+        return 0;
+    }
+
+    static bool ShouldReplaceActiveWheelItems(bool user_already_aiming,
+                                              bool active_items_are_disruptor,
+                                              bool incoming_is_disruptor) noexcept {
+        return !user_already_aiming || (incoming_is_disruptor != active_items_are_disruptor);
+    }
+};
 
 struct WheelMathResult {
     float vec_x = 0.0f;
@@ -584,12 +631,20 @@ inline float HalfToFloat(uint16_t h) {
 }
 
 inline uint8_t ScRgbLinearToSrgb8(float linear_val, float sdr_white_nits = 240.0f) {
-    if (!std::isfinite(linear_val) || linear_val <= 0.0f) return 0;
+    if (std::isnan(linear_val) || linear_val <= 0.0f) return 0;
+    if (!std::isfinite(linear_val)) return 255;
     const float white_scale = std::max(80.0f, sdr_white_nits) / 80.0f;
     float v = linear_val / white_scale;
-    if (v > 0.85f) {
-        const float excess = v - 0.85f;
-        v = 0.85f + (0.15f * excess) / (0.15f + excess);
+    // C1-smooth highlight rolloff (Khronos PBR Neutral scalar curve, knee = 0.75):
+    // - Preserves exact standard sRGB for v <= 0.75 (0..225), keeping dark/midtone scenes,
+    //   colored icon borders, and HDR snow-sky HUD panels (v~0.73 -> 222) undistorted.
+    // - Keeps white HUD arrows crisp (v~0.95 -> 239, SDR white v=1.0 -> 240) for strong Stage-1
+    //   contrast while smoothly compressing 1.0..6.0x+ HDR highlights (240..254) without clipping.
+    constexpr float kKnee = 0.75f;
+    constexpr float kHeadroom = 1.0f - kKnee;
+    if (v > kKnee) {
+        const float excess = v - kKnee;
+        v = kKnee + (kHeadroom * excess) / (kHeadroom + excess);
     }
     v = std::clamp(v, 0.0f, 1.0f);
     const float srgb = (v <= 0.0031308f)

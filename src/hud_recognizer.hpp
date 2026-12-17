@@ -21,7 +21,8 @@ struct HudDebugBlob {
 
 struct HudRecognitionResult {
     bool ok = false;
-    bool disruptor_detected = false;  // True when >=2 crisp rows have scrambled codes (Illuminate Cognitive Disruptor)
+    bool auto_disruptor_detected = false;  // True ONLY when this frame itself shows fresh scramble/color-conflict evidence
+    bool disruptor_detected = false;       // True when auto_disruptor_detected OR sticky force_disruptor_mode held active
     double elapsed_ms = 0.0;
     int detected_arrow_blobs = 0;
     int scan_pixels = 0;
@@ -51,6 +52,15 @@ public:
 
     // Resizes a cropped BGRA region cleanly to dst_w x dst_h (bilinear) for smooth wheel rendering.
     static BgraImage CropAndResizeIcon(const BgraImage& src, int x, int y, int w, int h, int dst_size = 96);
+
+    // Pure quality gate for emitting a live scrambled row in Cognitive Disruptor mode (unit-testable).
+    static bool ShouldAcceptDisruptorRow(size_t slot_count,
+                                         bool orig_all_valid,
+                                         bool orig_all_strong,
+                                         bool orig_any_shadow,
+                                         bool using_fallback_grid,
+                                         float orig_min_sc,
+                                         bool exact_unmodified_db_match) noexcept;
 
 private:
     static constexpr int kTplSize = 16;

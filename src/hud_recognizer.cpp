@@ -275,6 +275,23 @@ void HudStratagemRecognizer::BuildCanonicalTemplates() {
     }
 }
 
+bool HudStratagemRecognizer::ShouldAcceptDisruptorRow(size_t slot_count,
+                                                      bool orig_all_valid,
+                                                      bool orig_all_strong,
+                                                      bool orig_any_shadow,
+                                                      bool using_fallback_grid,
+                                                      float orig_min_sc,
+                                                      bool exact_unmodified_db_match) noexcept {
+    // Never emit a live scrambled code containing fabricated Direction::Up placeholders (!orig_all_valid)
+    // or weak/unverified arrow slots (!orig_all_strong).
+    if (!orig_all_valid || !orig_all_strong) return false;
+    if (exact_unmodified_db_match && slot_count >= 2) return true;
+    if (slot_count < 3) return false;
+    if (!using_fallback_grid && !orig_any_shadow && orig_min_sc >= 0.75f) return true;
+    if (orig_any_shadow && orig_min_sc >= 0.62f) return true;
+    return false;
+}
+
 BgraImage HudStratagemRecognizer::CropAndResizeIcon(const BgraImage& src, int x, int y, int w, int h, int dst_size) {
     BgraImage out;
     if (src.Empty() || w <= 0 || h <= 0 || dst_size <= 0) return out;
@@ -1633,6 +1650,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         bool extended_with_trailing_weak = false;
         std::vector<Direction> orig_raw_code;
         float orig_min_sc = 0.0f;
+        bool orig_all_valid = false;
         bool orig_all_strong = false;
         bool orig_any_shadow = false;
     };
@@ -1719,6 +1737,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
 
         float orig_min_sc = 1.0f;
         float orig_min_margin = 10.0f;
+        bool orig_all_valid = true;
         bool orig_all_strong = true;
         bool orig_any_shadow = false;
         std::vector<Direction> orig_raw_code;
@@ -1734,6 +1753,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 if (s.ev.shape_score < orig_min_sc) orig_min_sc = s.ev.shape_score;
                 if (s.ev.ortho_margin < orig_min_margin) orig_min_margin = s.ev.ortho_margin;
             } else {
+                orig_all_valid = false;
                 orig_raw_code.push_back(Direction::Up);
                 orig_scores.push_back(0.0f);
                 orig_min_sc = 0.0f;
@@ -1799,18 +1819,21 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         cr.extended_with_trailing_weak = extended_with_trailing_weak;
         cr.orig_raw_code = std::move(orig_raw_code);
         cr.orig_min_sc = orig_min_sc;
+        cr.orig_all_valid = orig_all_valid;
         cr.orig_all_strong = orig_all_strong;
         cr.orig_any_shadow = orig_any_shadow;
         cand_rows.push_back(std::move(cr));
     }
 
     // Illuminate Cognitive Disruptor detection:
-    // Triggers when >=2 crisp rows miss DB, OR crisp misses combine with icon-border color conflicts,
-    // OR force_disruptor_mode is enabled without >=2 crisp exact DB+color matches (auto-recovery on exit).
+    // auto_disruptor_detected is true ONLY when this frame itself contains fresh scramble/color-conflict evidence
+    // (used by the caller to refresh the 20s sticky window without self-renewing on low-CD/glare frames).
+    // disruptor_detected additionally stays true while force_disruptor_mode is active and <2 crisp DB+color rows match.
     const bool auto_disruptor =
         (crisp_unknown_rows >= 2) ||
         (crisp_unknown_rows >= 1 && color_conflict_rows >= 1) ||
         (color_conflict_rows >= 2);
+    res.auto_disruptor_detected = auto_disruptor;
     res.disruptor_detected = auto_disruptor || (force_disruptor_mode && crisp_clean_exact_rows < 2);
 
     std::vector<float> verified_row_cys;
@@ -1881,15 +1904,16 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             }
         } else {
             // Disruptor active: keep raw observed codes intact (never DB-prefix trim, revert ALL fuzzy-repaired rows,
-            // and allow solid shadow-fallback rows with min_sc >= 0.62f through on bright/whiteout Disruptor maps).
-            if (cr.orig_raw_code.size() < 3 && (cr.extended_with_trailing_weak || cr.bm.fuzzy_repaired)) {
-                continue;
-            }
-            const bool allow_unmatched =
-                (cr.raw_slots.size() >= 3) &&
-                ((!using_fallback_grid && !cr.orig_any_shadow && cr.orig_all_strong && cr.orig_min_sc >= 0.75f) ||
-                 (cr.orig_all_strong && cr.orig_min_sc >= 0.62f));
-            if (!(cr.bm.matched && cr.bm.entry) && !allow_unmatched) {
+            // reject any row with invalid/fabricated Up slots, and require shadow-fallback rows >= 0.62f or crisp >= 0.75f).
+            const bool exact_unmodified_db_match =
+                cr.bm.matched && cr.bm.entry && !cr.bm.fuzzy_repaired && !cr.extended_with_trailing_weak;
+            if (!ShouldAcceptDisruptorRow(cr.raw_slots.size(),
+                                          cr.orig_all_valid,
+                                          cr.orig_all_strong,
+                                          cr.orig_any_shadow,
+                                          using_fallback_grid,
+                                          cr.orig_min_sc,
+                                          exact_unmodified_db_match)) {
                 continue;
             }
 

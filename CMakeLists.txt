@@ -53,6 +53,7 @@ target_link_libraries(HD2StratagemWheel PRIVATE
     dwmapi
     d3d11
     dxgi
+    runtimeobject
     d2d1
     dwrite
     windowscodecs
@@ -107,6 +108,7 @@ target_link_libraries(HD2RegressionTests PRIVATE
     shell32
     d3d11
     dxgi
+    runtimeobject
     d2d1
     windowscodecs
     winhttp

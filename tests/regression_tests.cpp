@@ -538,10 +538,12 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
         }
     }
 
-    // Single-pass multi-target locator (LocateAnyTargetInFrame) across all 4 targets
+    // Single-pass multi-target locator (LocateAnyTargetInFrame) across all 4 targets:
+    // Pass targets in reverse Green -> Blue -> Red order and verify strict Red -> Blue -> Green selection!
     {
         std::vector<std::string> remaining = {
-            samples[0].first, samples[1].first, samples[2].first, samples[3].first};
+            samples[3].first, samples[2].first, samples[1].first, samples[0].first};
+        std::vector<hd2::StratagemColor> picked_colors;
         int found_multi = 0;
         int multi_hint = 0;
         while (!remaining.empty()) {
@@ -549,13 +551,120 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
             const int hit_idx = hd2::LoadoutAutoEquipper::LocateAnyTargetInFrame(
                 frame, remaining, rec, db, search_roi, bar_exclude, multi_hint, mloc, 0.58f);
             if (hit_idx < 0 || hit_idx >= static_cast<int>(remaining.size())) break;
+            const std::string picked_id = remaining[static_cast<size_t>(hit_idx)];
             CHECK(mloc.found && mloc.confirmed_top1,
-                  "LocateAnyTargetInFrame #1-confirms " + remaining[static_cast<size_t>(hit_idx)]);
+                  "LocateAnyTargetInFrame #1-confirms " + picked_id);
+            if (const auto* e = db.FindById(picked_id)) {
+                picked_colors.push_back(e->color);
+            }
             if (multi_hint == 0 && mloc.size > 0) multi_hint = mloc.size;
             remaining.erase(remaining.begin() + hit_idx);
             ++found_multi;
         }
         CHECK(found_multi == 4, "LocateAnyTargetInFrame locates all 4 targets in single-pass grid");
+        CHECK(picked_colors.size() == 4 &&
+                  picked_colors[0] == hd2::StratagemColor::Red &&
+                  picked_colors[1] == hd2::StratagemColor::Red &&
+                  picked_colors[2] == hd2::StratagemColor::Blue &&
+                  picked_colors[3] == hd2::StratagemColor::Green,
+              "LocateAnyTargetInFrame strictly prioritizes Red -> Blue -> Green on multi-match frames");
+    }
+
+    // Poisoned HUD icon_cache cross-validation test:
+    // Register a mismatched red icon (eagle_500kg_bomb) inside icon_cache under eagle_airstrike's ID while
+    // wiki_icons holds the authoritative eagle_airstrike SVG -> EdgeBankCache must reject the poisoned HUD crop
+    // and still match the true eagle_airstrike (and refuse to match eagle_500kg_bomb as eagle_airstrike!).
+    {
+        hd2::LoadoutRecognizer poisoned_rec;
+        for (int i = 0; i < 4; ++i) {
+            poisoned_rec.RegisterWikiIcon(samples[i].first, icons[i]);
+        }
+        poisoned_rec.RegisterInGameIcon(samples[1].first, icons[0], 0.90f);  // Poison eagle_airstrike with 500kg!
+        hd2::IconMatchLocation ploc{};
+        const int phit = hd2::LoadoutAutoEquipper::LocateAnyTargetInFrame(
+            frame, {samples[1].first}, poisoned_rec, db, search_roi, bar_exclude, 64, ploc, 0.58f);
+        CHECK(phit == 0 && ploc.found, "Locator rejects poisoned HUD icon_cache and finds true target via Wiki icon");
+        if (ploc.found) {
+            const int pcx = ploc.x + ploc.size / 2;
+            const int pcy = ploc.y + ploc.size / 2;
+            CHECK(std::abs(pcx - (gx[1] + 32)) <= 4 && std::abs(pcy - (gy[1] + 32)) <= 4,
+                  "Locator clicks real eagle_airstrike instead of poisoned eagle_500kg_bomb");
+        }
+    }
+
+    // Category-aware scroll planner & overshoot early-stop (fixed HD2 order: Red=0 -> Blue=1 -> Green=2)
+    {
+        hd2::HellpodPickerLayout pure_red{};
+        pure_red.open = true;
+        pure_red.dominant_category = 0;
+        pure_red.red_frac = 0.044f;
+        pure_red.blue_frac = 0.000f;
+        pure_red.green_frac = 0.001f;
+
+        hd2::HellpodPickerLayout red_blue_edge{};
+        red_blue_edge.open = true;
+        red_blue_edge.dominant_category = 0;
+        red_blue_edge.red_frac = 0.030f;
+        red_blue_edge.blue_frac = 0.0086f;
+        red_blue_edge.green_frac = 0.0036f;
+
+        hd2::HellpodPickerLayout one_red_four_blue{};
+        one_red_four_blue.open = true;
+        one_red_four_blue.dominant_category = 1;
+        one_red_four_blue.red_frac = 0.0084f;
+        one_red_four_blue.blue_frac = 0.0202f;
+        one_red_four_blue.green_frac = 0.0012f;
+
+        hd2::HellpodPickerLayout pure_blue{};
+        pure_blue.open = true;
+        pure_blue.dominant_category = 1;
+        pure_blue.red_frac = 0.0005f;
+        pure_blue.blue_frac = 0.025f;
+        pure_blue.green_frac = 0.001f;
+
+        hd2::HellpodPickerLayout pure_green{};
+        pure_green.open = true;
+        pure_green.dominant_category = 2;
+        pure_green.red_frac = 0.000f;
+        pure_green.blue_frac = 0.000f;
+        pure_green.green_frac = 0.030f;
+
+        CHECK(!hd2::LoadoutAutoEquipper::ChooseInitialScrollUpFirst(pure_red, 0, 2),
+              "Scroll planner: from Red with Red..Green scrolls down-first");
+        CHECK(hd2::LoadoutAutoEquipper::ChooseInitialScrollUpFirst(pure_blue, 0, 2),
+              "Scroll planner: from Blue with Red+Green goes up to finish Red first");
+        CHECK(!hd2::LoadoutAutoEquipper::ChooseInitialScrollUpFirst(pure_blue, 1, 2),
+              "Scroll planner: from Blue with Blue+Green scrolls down-first");
+        CHECK(hd2::LoadoutAutoEquipper::ChooseInitialScrollUpFirst(pure_green, 0, 1),
+              "Scroll planner: from Green with Red/Blue scrolls up-first");
+        CHECK(!hd2::LoadoutAutoEquipper::ChooseInitialScrollUpFirst(pure_green, 0, 2),
+              "Scroll planner: from Green with Green still needed finishes Green at bottom first");
+
+        CHECK(hd2::LoadoutAutoEquipper::ComputeWheelTicksForStep(pure_red, true, 1, 2, false) == 8,
+              "Wheel ticks: pure Red scrolling down for Blue/Green uses 8-tick category-skip");
+        CHECK(hd2::LoadoutAutoEquipper::ComputeWheelTicksForStep(red_blue_edge, true, 1, 1, false) == 7,
+              "Wheel ticks: Red+Blue boundary scrolling down for Blue drops to 7-tick normal search");
+        CHECK(hd2::LoadoutAutoEquipper::ComputeWheelTicksForStep(red_blue_edge, true, 2, 2, false) == 8,
+              "Wheel ticks: Red+Blue boundary scrolling down for Green uses 8-tick category-skip");
+        CHECK(hd2::LoadoutAutoEquipper::ComputeWheelTicksForStep(pure_blue, true, 1, 1, false) == 7,
+              "Wheel ticks: inside Blue searching for Blue uses 7-tick normal search");
+        CHECK(hd2::LoadoutAutoEquipper::ComputeWheelTicksForStep(pure_blue, false, 0, 0, false) == 8,
+              "Wheel ticks: pure Blue scrolling up for Red uses 8-tick category-skip");
+        CHECK(hd2::LoadoutAutoEquipper::ComputeWheelTicksForStep(pure_red, false, 1, 2, true) == 5,
+              "Wheel ticks: reverse pass always uses fine 5-tick sweep");
+
+        CHECK(!hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(one_red_four_blue, true, 0, 0),
+              "Overshoot guard: does NOT stop down-sweep while 1 row of Red is still visible");
+        CHECK(hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_blue, true, 0, 0),
+              "Overshoot guard: stops down-sweep for Red once inside pure Blue");
+        CHECK(hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_green, true, 0, 1),
+              "Overshoot guard: stops down-sweep for Red/Blue once inside pure Green");
+        CHECK(!hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_blue, true, 2, 2),
+              "Overshoot guard: never stops down-sweep while approaching Green");
+        CHECK(hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_red, false, 1, 2),
+              "Overshoot guard: stops up-sweep for Blue/Green once inside pure Red");
+        CHECK(!hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_green, false, 0, 0),
+              "Overshoot guard: never stops up-sweep while approaching Red");
     }
 
     // Frame-diff scroll verifier (ComputeRoiMad): identical == 0, shifted grid >= 1.8, untouched region == 0
@@ -1373,6 +1482,235 @@ void TestLowRiskReliabilityFixes() {
     }
 }
 
+void TestCognitiveDisruptor(const std::filesystem::path& repo, const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestCognitiveDisruptor ---\n";
+
+    // 1. Pure row acceptance gate (no fake Up placeholders, no swallowed 0.75 non-shadow threshold)
+    {
+        CHECK(!hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  4, /*orig_all_valid=*/false, /*orig_all_strong=*/true, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/false, /*orig_min_sc=*/0.85f, /*exact_unmodified_db_match=*/true),
+              "Disruptor gate rejects row containing fabricated invalid Up slot even if DB matched");
+        CHECK(!hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  4, /*orig_all_valid=*/true, /*orig_all_strong=*/false, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/false, /*orig_min_sc=*/0.80f, /*exact_unmodified_db_match=*/true),
+              "Disruptor gate rejects row with non-strong/weak slot");
+        CHECK(!hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  4, /*orig_all_valid=*/true, /*orig_all_strong=*/true, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/false, /*orig_min_sc=*/0.70f, /*exact_unmodified_db_match=*/false),
+              "Disruptor gate preserves strict 0.75 threshold for non-shadow rows (not swallowed by 0.62)");
+        CHECK(!hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  4, /*orig_all_valid=*/true, /*orig_all_strong=*/true, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/true, /*orig_min_sc=*/0.82f, /*exact_unmodified_db_match=*/false),
+              "Disruptor gate rejects non-shadow unmatched row on fallback grid");
+        CHECK(hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  4, /*orig_all_valid=*/true, /*orig_all_strong=*/true, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/false, /*orig_min_sc=*/0.78f, /*exact_unmodified_db_match=*/false),
+              "Disruptor gate accepts crisp non-shadow scrambled row (>= 0.75)");
+        CHECK(hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  4, /*orig_all_valid=*/true, /*orig_all_strong=*/true, /*orig_any_shadow=*/true,
+                  /*using_fallback_grid=*/true, /*orig_min_sc=*/0.65f, /*exact_unmodified_db_match=*/false),
+              "Disruptor gate accepts solid shadow-fallback scrambled row (>= 0.62)");
+        CHECK(hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  2, /*orig_all_valid=*/true, /*orig_all_strong=*/true, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/false, /*orig_min_sc=*/0.85f, /*exact_unmodified_db_match=*/true),
+              "Disruptor gate accepts crisp 2-arrow exact unmodified DB match");
+        CHECK(!hd2::HudStratagemRecognizer::ShouldAcceptDisruptorRow(
+                  2, /*orig_all_valid=*/true, /*orig_all_strong=*/true, /*orig_any_shadow=*/false,
+                  /*using_fallback_grid=*/false, /*orig_min_sc=*/0.85f, /*exact_unmodified_db_match=*/false),
+              "Disruptor gate rejects unmatched 2-arrow noise");
+    }
+
+    // 2. Runtime state machine (no 20s self-renewal, no 25s zombie cache, bypass user_already_aiming on transition)
+    {
+        hd2::DisruptorRuntimeState st{};
+        CHECK(st.CacheMaxAgeMs(1000) == 120000u, "Normal idle cache TTL is 120s");
+
+        // Fresh auto-detected disruptor enters sticky 20s window
+        CHECK(st.UpdateFromScan(10000, /*auto=*/true, /*disruptor=*/true) == 1,
+              "Fresh auto-disruptor returns +1 (entry)");
+        CHECK(st.active_until_tick == 30000u && st.IsStickyActive(29999u),
+              "Entry sets 20s sticky deadline");
+        st.cached_hud_is_disruptor = true;
+        CHECK(st.CacheMaxAgeMs(11000) == 2000u, "Active disruptor cache TTL is 2s");
+
+        // Sticky hold scans without fresh auto_disruptor (e.g. only 1 ready stratagem after leaving range)
+        // MUST NOT renew active_until_tick!
+        CHECK(st.UpdateFromScan(18000, /*auto=*/false, /*disruptor=*/true) == 0,
+              "Sticky hold without fresh auto_disruptor returns 0");
+        CHECK(st.active_until_tick == 30000u,
+              "Sticky hold does NOT self-renew 20s disruptor timer");
+        CHECK(st.UpdateFromScan(28000, /*auto=*/false, /*disruptor=*/true) == 0,
+              "Repeated sticky hold near expiry still returns 0");
+        CHECK(st.active_until_tick == 30000u,
+              "Repeated sticky hold still does NOT extend timer");
+        CHECK(!st.IsStickyActive(30001u),
+              "Sticky window expires cleanly after 20s without fresh disruptor evidence");
+
+        // Zombie cache guard: 25s after disruptor scan (timer expired!), cached_hud_is_disruptor is still true
+        // -> CacheMaxAgeMs MUST stay 2000ms so stale scrambled codes never resurrect as a 120s cache!
+        CHECK(st.CacheMaxAgeMs(35000u) == 2000u,
+              "Expired sticky window still enforces 2s TTL on stale disruptor-produced cache");
+
+        // Normal post-disruptor scan clears cached_hud_is_disruptor -> restores 120s TTL
+        st.cached_hud_is_disruptor = false;
+        CHECK(st.CacheMaxAgeMs(36000u) == 120000u,
+              "Normal post-disruptor scan restores 120s cache TTL");
+
+        // Immediate clean exit before 20s when >=2 crisp DB+color rows match
+        CHECK(st.UpdateFromScan(50000, /*auto=*/true, /*disruptor=*/true) == 1,
+              "Re-entering disruptor returns +1");
+        CHECK(st.UpdateFromScan(54000, /*auto=*/false, /*disruptor=*/false) == -1,
+              "Clean DB scan during sticky window returns -1 (immediate exit)");
+        CHECK(st.active_until_tick == 0u && !st.IsStickyActive(54000u),
+              "Immediate clean exit clears sticky deadline");
+
+        // Wheel refresh override on disruptor transitions vs normal combat
+        CHECK(hd2::DisruptorRuntimeState::ShouldReplaceActiveWheelItems(
+                  /*user_already_aiming=*/true, /*active_is_disruptor=*/false, /*incoming_is_disruptor=*/true),
+              "Entering disruptor bypasses user_already_aiming so stale normal codes are replaced");
+        CHECK(hd2::DisruptorRuntimeState::ShouldReplaceActiveWheelItems(
+                  /*user_already_aiming=*/true, /*active_is_disruptor=*/true, /*incoming_is_disruptor=*/false),
+              "Leaving disruptor bypasses user_already_aiming so scrambled codes are replaced");
+        CHECK(!hd2::DisruptorRuntimeState::ShouldReplaceActiveWheelItems(
+                  /*user_already_aiming=*/true, /*active_is_disruptor=*/false, /*incoming_is_disruptor=*/false),
+              "Normal combat preserves user_already_aiming anti-bait-and-switch protection");
+    }
+
+    // 3. Real 4K HUD end-to-end verification (enter disruptor, immediate exit, 1-row sticky non-renewal, HDR sky)
+    const auto dir = repo / L"probe" / L"regression_samples";
+    std::error_code ec;
+    if (std::filesystem::exists(dir, ec) && !ec) {
+        hd2::FastScreenCapturer loader;
+        std::string err;
+
+        // 3a & 3b. 2-item normal combat HUD: scrambled enter vs empty DB, and immediate clean exit vs real DB
+        hd2::BgraImage two_row_img;
+        const auto two_row_png = dir / L"hud_20261213_225130_024_gdi_items2_blobs8.png";
+        if (loader.LoadPng(two_row_png, two_row_img, err) && !two_row_img.Empty()) {
+            {
+                hd2::StratagemDatabase empty_db;
+                hd2::HudStratagemRecognizer rec;
+                const auto res = rec.Recognize(two_row_img, 3840, 2160, empty_db, /*force_disruptor_mode=*/false);
+                CHECK(res.ok && res.auto_disruptor_detected && res.disruptor_detected,
+                      "4K 2-row scrambled HUD triggers auto_disruptor_detected & disruptor_detected");
+                CHECK(res.items.size() == 2,
+                      "4K 2-row scrambled HUD passes through both live scrambled items");
+                bool all_marked_live = !res.items.empty();
+                for (const auto& it : res.items) {
+                    if (it.db_verified || !it.unknown_new) all_marked_live = false;
+                }
+                CHECK(all_marked_live, "All live scrambled rows are marked unknown_new & !db_verified");
+            }
+            {
+                hd2::HudStratagemRecognizer rec;
+                const auto res = rec.Recognize(two_row_img, 3840, 2160, db, /*force_disruptor_mode=*/true);
+                CHECK(res.ok && !res.auto_disruptor_detected && !res.disruptor_detected,
+                      "4K normal HUD with >=2 crisp exact DB rows immediately exits force_disruptor_mode");
+            }
+        }
+
+        // 3c. Real 1-item combat HUD under force_disruptor_mode=true:
+        //     must hold sticky disruptor_detected=true WITHOUT setting auto_disruptor_detected=true!
+        hd2::BgraImage one_row_img;
+        const auto one_row_png = dir / L"hud_20261213_225303_071_gdi_items1_blobs7.png";
+        if (loader.LoadPng(one_row_png, one_row_img, err) && !one_row_img.Empty()) {
+            hd2::HudStratagemRecognizer rec;
+            const auto res = rec.Recognize(one_row_img, 3840, 2160, db, /*force_disruptor_mode=*/true);
+            CHECK(!res.auto_disruptor_detected,
+                  "Real 1-row normal HUD under force_disruptor_mode does NOT set auto_disruptor_detected (breaks self-renewal loop)");
+            CHECK(res.disruptor_detected,
+                  "Real 1-row normal HUD under force_disruptor_mode still holds sticky disruptor_detected until 20s timeout");
+        }
+
+        // 3d. Real 6-item 4K pure-white HDR sky HUD vs empty DB: shadow-fallback scrambled rows still pass through!
+        hd2::BgraImage hdr_six_img;
+        const auto hdr_six_png = dir / L"hud_20261214_173429_263_gdi_items6_blobs31.png";
+        if (loader.LoadPng(hdr_six_png, hdr_six_img, err) && !hdr_six_img.Empty()) {
+            hd2::StratagemDatabase empty_db;
+            hd2::HudStratagemRecognizer rec;
+            const auto res = rec.Recognize(hdr_six_img, 3840, 2160, empty_db, /*force_disruptor_mode=*/false);
+            CHECK(res.ok && res.auto_disruptor_detected && res.disruptor_detected,
+                  "4K pure-white HDR sky scrambled HUD triggers auto_disruptor_detected");
+            CHECK(res.items.size() == 6,
+                  "4K pure-white HDR sky scrambled HUD passes through all 6 live scrambled rows");
+        }
+    }
+}
+
+void TestWgcHdrCaptureAndToneMapping() {
+    std::cout << "--- TestWgcHdrCaptureAndToneMapping ---\n";
+
+    // Config string backward compatibility ("hdr", "wgc", legacy "dxgi" -> WgcHdr; "gdi" -> GdiSafe)
+    CHECK(hd2::StringToCaptureBackend("hdr") == hd2::CaptureBackend::WgcHdr,
+          "StringToCaptureBackend maps 'hdr' to WgcHdr");
+    CHECK(hd2::StringToCaptureBackend("wgc") == hd2::CaptureBackend::WgcHdr,
+          "StringToCaptureBackend maps 'wgc' to WgcHdr");
+    CHECK(hd2::StringToCaptureBackend("dxgi") == hd2::CaptureBackend::WgcHdr,
+          "StringToCaptureBackend migrates legacy 'dxgi' to WgcHdr");
+    CHECK(hd2::StringToCaptureBackend("gdi") == hd2::CaptureBackend::GdiSafe,
+          "StringToCaptureBackend maps 'gdi' to GdiSafe");
+    CHECK(std::string(hd2::CaptureBackendToString(hd2::CaptureBackend::WgcHdr)) == "hdr",
+          "CaptureBackendToString serializes WgcHdr as 'hdr'");
+    CHECK(std::string(hd2::CaptureBackendToString(hd2::CaptureBackend::GdiSafe)) == "gdi",
+          "CaptureBackendToString serializes GdiSafe as 'gdi'");
+
+    // C1-continuous Khronos PBR Neutral HDR tone mapping (k = 0.75f, scale = 1.0f):
+    // At sdr_white_nits = 240 (white_scale = 3.0), linear 3.0 = 240 nits (SDR white),
+    // real HD2 snow-sky panel = 0.727*3.0, white arrow = 0.948*3.0, shadow = 0.440*3.0.
+    const uint8_t s_dark = hd2::ScRgbLinearToSrgb8(0.6f, 240.0f);         // v = 0.20
+    const uint8_t s_shadow = hd2::ScRgbLinearToSrgb8(0.440f * 3.0f, 240.0f);
+    const uint8_t s_panel = hd2::ScRgbLinearToSrgb8(0.727f * 3.0f, 240.0f);
+    const uint8_t s_arrow = hd2::ScRgbLinearToSrgb8(0.948f * 3.0f, 240.0f);
+    const uint8_t s_sdr = hd2::ScRgbLinearToSrgb8(3.0f, 240.0f);          // v = 1.00 (240 nits)
+    const uint8_t s_mid_hdr = hd2::ScRgbLinearToSrgb8(6.0f, 240.0f);      // v = 2.00 (480 nits)
+    const uint8_t s_sky = hd2::ScRgbLinearToSrgb8(12.0f, 240.0f);         // v = 4.00 (960 nits)
+    const uint8_t s_sun = hd2::ScRgbLinearToSrgb8(18.0f, 240.0f);         // v = 6.00 (1440 nits)
+    const float stage1_thresh = std::clamp(0.28f * (255.0f - static_cast<float>(s_panel)), 2.2f, 32.0f);
+    CHECK(s_dark >= 115 && s_dark <= 135, "HDR LUT keeps dark/midtone scenes accurate");
+    CHECK(static_cast<float>(s_arrow - s_panel) >= stage1_thresh + 5.0f,
+          "HDR LUT gives strong Stage-1 contrast margin on real snow-sky HUD arrows");
+    CHECK(s_panel - s_shadow >= 35, "HDR LUT preserves deep arrow drop-shadow contrast");
+    CHECK(s_sdr >= 234 && s_sdr <= 245, "HDR LUT keeps SDR white bright & crisp for arrow detector");
+    CHECK(s_mid_hdr >= s_sdr + 8, "HDR LUT preserves clear separation between 240 and 480 nits");
+    CHECK(s_sky > s_mid_hdr && s_sky < 255, "HDR LUT maps 960 nits without clipping to 255");
+    CHECK(s_sun > s_sky && s_sun <= 254, "HDR LUT stays strictly monotonic up to 1440+ nits");
+    CHECK(hd2::ScRgbLinearToSrgb8(std::numeric_limits<float>::infinity(), 240.0f) == 255,
+          "HDR LUT maps +Inf to 255");
+    CHECK(hd2::ScRgbLinearToSrgb8(std::numeric_limits<float>::quiet_NaN(), 240.0f) == 0,
+          "HDR LUT maps NaN to 0");
+
+    // Live MTA worker test: verify persistent WGC HDR capture (or clean GDI fallback on SDR) + clean teardown.
+    bool cap1_ok = false;
+    bool cap2_ok = false;
+    bool used_hdr = false;
+    double ms1 = 0.0;
+    double ms2 = 0.0;
+    std::string err1;
+    std::thread worker([&]() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            hd2::FastScreenCapturer cap;
+            const auto r1 = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
+            cap1_ok = r1.ok && !r1.image.Empty();
+            used_hdr = r1.used_hdr;
+            ms1 = r1.elapsed_ms;
+            err1 = r1.error;
+            const auto r2 = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
+            cap2_ok = r2.ok && !r2.image.Empty();
+            ms2 = r2.elapsed_ms;
+            cap.ReleaseCaptureSession();
+            cap.ReleaseGdiCache();
+        }
+        if (SUCCEEDED(hr)) CoUninitialize();
+    });
+    worker.join();
+    std::cout << "  Live WGC HDR probe: ok1=" << cap1_ok << " ok2=" << cap2_ok
+              << " used_hdr=" << used_hdr << " ms1=" << ms1 << "ms ms2=" << ms2
+              << "ms" << (err1.empty() ? "" : (" note=" + err1)) << "\n";
+    CHECK(cap1_ok && cap2_ok, "FastScreenCapturer WgcHdr captures two consecutive frames cleanly (with GDI fallback on SDR)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1397,6 +1735,8 @@ int main(int argc, char** argv) {
     TestMouseOpenKeySupport();
     TestUpdater(repo);
     TestLowRiskReliabilityFixes();
+    TestCognitiveDisruptor(repo, db);
+    TestWgcHdrCaptureAndToneMapping();
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

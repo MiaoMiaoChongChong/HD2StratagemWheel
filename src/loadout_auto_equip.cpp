@@ -8,14 +8,19 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <objbase.h>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -32,6 +37,11 @@ constexpr float kTopSlotVerifyMad = 2.5f;
 constexpr float kPickerClosedTopMad = 32.0f;
 constexpr int kMaxScrollSteps = 18;
 constexpr int kConsecutiveStallLimit = 2;
+constexpr int kNormalWheelTicks = 7;         // ~3.9 rows per step out of ~5.4 detectable rows (~1.5 rows overlap)
+constexpr int kCategorySkipWheelTicks = 8;   // ~4.5 rows when skipping an off-screen category (>=1 row safety margin)
+constexpr int kReverseWheelTicks = 5;        // ~2.8 rows finer reverse sweep (>2.5 rows overlap)
+constexpr int kWheelTickSpacingMs = 18;      // Fast discrete ticks without burst-coalescing
+constexpr int kFastScrollExtraSettleMs = 70; // Let Stingray smooth-scroll easing finish before capture/click
 constexpr size_t kMaxAutoEquipDebugFiles = 24u;
 
 // Normalized 16:9 safe-frame horizontal origins of the 4 player columns (P1..P4) in the Hellpod loadout screen.
@@ -58,6 +68,7 @@ const char* ScrollStrategyToString(ScrollStrategy s) {
 struct ScrollState {
     ScrollStrategy strategy = ScrollStrategy::Untested;
     bool has_active_hover_pt = false;
+    bool hover_settled = false;   // True when cursor is already settled at active_hover_pt and frame is post-hover
     POINT active_hover_pt{0, 0};  // Frame-local (fx, fy) inside grid_roi verified to scroll the picker
 };
 
@@ -177,6 +188,107 @@ int ColorToCategoryIndex(StratagemColor c) {
         default:                    return -1;
     }
 }
+
+int ColorToSortRank(StratagemColor c) {
+    const int idx = ColorToCategoryIndex(c);
+    return (idx >= 0) ? idx : 3;
+}
+
+// 2D prefix-sum (integral image) over search_roi for O(1) exact PatchChroma lookup during Stage-1 sweep.
+// Eliminates ~97M per-frame pixel classifications on 4K frames with identical chromatic gating.
+struct ChromaIntegralGrid {
+    int roi_x0 = 0;
+    int roi_y0 = 0;
+    int step = 1;
+    int gw = 0;
+    int gh = 0;
+    int32_t total_red = 0;
+    int32_t total_blue = 0;
+    int32_t total_green = 0;
+    std::vector<int32_t> ps_r;
+    std::vector<int32_t> ps_b;
+    std::vector<int32_t> ps_g;
+
+    void Build(const BgraImage& img, int x0, int y0, int x1, int y1, int sample_step) {
+        roi_x0 = x0;
+        roi_y0 = y0;
+        step = std::max(1, sample_step);
+        const int rw = std::max(0, x1 - x0);
+        const int rh = std::max(0, y1 - y0);
+        gw = (rw + step - 1) / step;
+        gh = (rh + step - 1) / step;
+        const size_t stride_ps = static_cast<size_t>(gw + 1);
+        const size_t total_cells = static_cast<size_t>(gh + 1) * stride_ps;
+        ps_r.assign(total_cells, 0);
+        ps_b.assign(total_cells, 0);
+        ps_g.assign(total_cells, 0);
+        if (gw <= 0 || gh <= 0 || img.Empty()) return;
+
+        const uint8_t* base = img.bgra.data();
+        const size_t img_stride = static_cast<size_t>(img.width) * 4u;
+        for (int gy = 0; gy < gh; ++gy) {
+            const int py = std::min(img.height - 1, y0 + gy * step);
+            const uint8_t* row = base + static_cast<size_t>(py) * img_stride;
+            int32_t row_r = 0;
+            int32_t row_b = 0;
+            int32_t row_g = 0;
+            const size_t prev_off = static_cast<size_t>(gy) * stride_ps;
+            const size_t cur_off = static_cast<size_t>(gy + 1) * stride_ps;
+            for (int gx = 0; gx < gw; ++gx) {
+                const int px = std::min(img.width - 1, x0 + gx * step);
+                const size_t o = static_cast<size_t>(px) * 4u;
+                const int cls = ClassifyStratagemChromaPixel(
+                    static_cast<int>(row[o + 2]),
+                    static_cast<int>(row[o + 1]),
+                    static_cast<int>(row[o + 0]));
+                if (cls == 1) ++row_r;
+                else if (cls == 2) ++row_b;
+                else if (cls == 3) ++row_g;
+                const size_t col = static_cast<size_t>(gx + 1);
+                ps_r[cur_off + col] = ps_r[prev_off + col] + row_r;
+                ps_b[cur_off + col] = ps_b[prev_off + col] + row_b;
+                ps_g[cur_off + col] = ps_g[prev_off + col] + row_g;
+            }
+        }
+        const size_t last = static_cast<size_t>(gh) * stride_ps + static_cast<size_t>(gw);
+        total_red = ps_r[last];
+        total_blue = ps_b[last];
+        total_green = ps_g[last];
+    }
+
+    bool HasAnyColorFor(StratagemColor c) const noexcept {
+        switch (c) {
+            case StratagemColor::Red:   return total_red >= 8;
+            case StratagemColor::Blue:  return total_blue >= 8;
+            case StratagemColor::Green: return total_green >= 8;
+            case StratagemColor::Yellow:
+            default:                    return true;
+        }
+    }
+
+    PatchChroma Query(int x, int y, int sz) const noexcept {
+        PatchChroma ch{};
+        if (gw <= 0 || gh <= 0 || sz <= 2) return ch;
+        const int gx0 = std::clamp((x - roi_x0) / step, 0, gw);
+        const int gy0 = std::clamp((y - roi_y0) / step, 0, gh);
+        const int gx1 = std::clamp((x + sz - roi_x0 + step - 1) / step, gx0, gw);
+        const int gy1 = std::clamp((y + sz - roi_y0 + step - 1) / step, gy0, gh);
+        const int total = (gx1 - gx0) * (gy1 - gy0);
+        if (total <= 0) return ch;
+
+        const size_t stride_ps = static_cast<size_t>(gw + 1);
+        const size_t a = static_cast<size_t>(gy0) * stride_ps + static_cast<size_t>(gx0);
+        const size_t b = static_cast<size_t>(gy0) * stride_ps + static_cast<size_t>(gx1);
+        const size_t c = static_cast<size_t>(gy1) * stride_ps + static_cast<size_t>(gx0);
+        const size_t d = static_cast<size_t>(gy1) * stride_ps + static_cast<size_t>(gx1);
+
+        const float inv = 1.0f / static_cast<float>(total);
+        ch.red_frac = static_cast<float>(ps_r[d] - ps_r[b] - ps_r[c] + ps_r[a]) * inv;
+        ch.blue_frac = static_cast<float>(ps_b[d] - ps_b[b] - ps_b[c] + ps_b[a]) * inv;
+        ch.green_frac = static_cast<float>(ps_g[d] - ps_g[b] - ps_g[c] + ps_g[a]) * inv;
+        return ch;
+    }
+};
 
 // Fast 4x4 contrast precheck to reject flat/uniform UI backgrounds during Stage-1 coarse sweep.
 bool HasCoarsePatchContrast(const BgraImage& img, int x, int y, int sz) {
@@ -353,10 +465,14 @@ struct EdgeBankItem {
 };
 
 // Reusable lazy per-color Sobel edge bank shared across all scroll/inspect frames in a single Auto-Equip run
-// (avoids recomputing 60-80+ template Sobel maps on every frame with bit-for-bit identical scores).
+// (avoids recomputing 60-80+ template Sobel maps on every frame). When both an auto-cached in-game HUD crop
+// (`imgs[0]`) and an authoritative Wiki icon (`imgs[1]`) exist for the same stratagem, validates `imgs[0]`
+// against the same-color Wiki bank in alignment-tolerant Sobel edge space so a mis-cached HUD crop (e.g. a
+// Flame Sentry accidentally cached under Gas Mortar Sentry's ID) can never poison #1 verification or targeting.
 struct EdgeBankCache {
     std::array<bool, 4> built{};
     std::array<std::vector<EdgeBankItem>, 4> buckets{};
+    std::array<std::unordered_set<std::string>, 4> rejected_hud_ids{};
 
     static size_t ColorBucket(StratagemColor c) noexcept {
         switch (c) {
@@ -368,16 +484,60 @@ struct EdgeBankCache {
         }
     }
 
-    const std::vector<EdgeBankItem>& Get(StratagemColor col,
-                                         const LoadoutRecognizer& rec,
-                                         const StratagemDatabase& db) {
+    void EnsureBuilt(StratagemColor col,
+                     const LoadoutRecognizer& rec,
+                     const StratagemDatabase& db) {
         const size_t bi = ColorBucket(col);
-        if (!built[bi]) {
-            built[bi] = true;
-            for (const auto& entry : db.Entries()) {
-                if (col != StratagemColor::Yellow && entry.color != col) continue;
-                std::array<const BgraImage*, 2> imgs{};
-                const int n_imgs = rec.GetIconImages(entry.id, imgs);
+        if (built[bi]) return;
+        built[bi] = true;
+
+        struct WikiRef {
+            std::string id;
+            std::array<float, 30 * 30 * 2> ef{};
+            std::array<float, 30 * 30 * 2> ef_tight{};
+            bool has_tight = false;
+        };
+        struct DualCandidate {
+            std::string id;
+            const BgraImage* hud_img = nullptr;
+            size_t wiki_ref_idx = 0;
+        };
+
+        std::vector<WikiRef> wiki_refs;
+        std::vector<DualCandidate> dual_cands;
+        wiki_refs.reserve(48u);
+        dual_cands.reserve(24u);
+
+        // Pass 1: Add authoritative Wiki templates (and single-source icons) and build tight-crop Wiki refs.
+        for (const auto& entry : db.Entries()) {
+            if (col != StratagemColor::Yellow && entry.color != col) continue;
+            std::array<const BgraImage*, 2> imgs{};
+            const int n_imgs = rec.GetIconImages(entry.id, imgs);
+            if (n_imgs == 2 && imgs[0] && imgs[1]) {
+                EdgeBankItem wiki_item{};
+                if (BuildEdgeFeatureFromRoi(*imgs[1], 0, 0, imgs[1]->width, imgs[1]->height, wiki_item.ef)) {
+                    WikiRef wr{};
+                    wr.id = entry.id;
+                    wr.ef = wiki_item.ef;
+                    const int dw = std::max(2, std::min(imgs[1]->width, imgs[1]->height) / 22);
+                    if (imgs[1]->width > 2 * dw + 8 && imgs[1]->height > 2 * dw + 8) {
+                        wr.has_tight = BuildEdgeFeatureFromRoi(
+                            *imgs[1], dw, dw, imgs[1]->width - 2 * dw, imgs[1]->height - 2 * dw, wr.ef_tight);
+                    }
+                    const size_t ref_idx = wiki_refs.size();
+                    wiki_refs.push_back(std::move(wr));
+                    dual_cands.push_back(DualCandidate{entry.id, imgs[0], ref_idx});
+
+                    wiki_item.id = entry.id;
+                    buckets[bi].push_back(std::move(wiki_item));
+                } else {
+                    EdgeBankItem hud_item{};
+                    if (BuildEdgeFeatureFromRoi(*imgs[0], 0, 0, imgs[0]->width, imgs[0]->height, hud_item.ef)) {
+                        hud_item.id = entry.id;
+                        buckets[bi].push_back(std::move(hud_item));
+                    }
+                }
+            } else {
                 for (int ii = 0; ii < n_imgs; ++ii) {
                     if (!imgs[static_cast<size_t>(ii)]) continue;
                     EdgeBankItem item{};
@@ -385,13 +545,118 @@ struct EdgeBankCache {
                                                 imgs[static_cast<size_t>(ii)]->width,
                                                 imgs[static_cast<size_t>(ii)]->height,
                                                 item.ef)) {
+                        WikiRef wr{};
+                        wr.id = entry.id;
+                        wr.ef = item.ef;
+                        const int dw = std::max(2, std::min(imgs[static_cast<size_t>(ii)]->width,
+                                                            imgs[static_cast<size_t>(ii)]->height) / 22);
+                        if (imgs[static_cast<size_t>(ii)]->width > 2 * dw + 8 &&
+                            imgs[static_cast<size_t>(ii)]->height > 2 * dw + 8) {
+                            wr.has_tight = BuildEdgeFeatureFromRoi(
+                                *imgs[static_cast<size_t>(ii)], dw, dw,
+                                imgs[static_cast<size_t>(ii)]->width - 2 * dw,
+                                imgs[static_cast<size_t>(ii)]->height - 2 * dw, wr.ef_tight);
+                        }
+                        wiki_refs.push_back(std::move(wr));
                         item.id = entry.id;
                         buckets[bi].push_back(std::move(item));
                     }
                 }
             }
         }
-        return buckets[bi];
+
+        // Pass 2: Validate each auto-cached HUD icon against its own Wiki icon AND all other same-color Wiki icons.
+        constexpr float kMinConsistentHudEdge = 0.42f;
+        constexpr float kMaxOtherWikiLead = 0.05f;
+        std::vector<std::array<float, 30 * 30 * 2>> hud_crops;
+        hud_crops.reserve(18u);
+        for (const auto& dc : dual_cands) {
+            const BgraImage& himg = *dc.hud_img;
+            if (himg.Empty() || himg.width <= 8 || himg.height <= 8) {
+                rejected_hud_ids[bi].insert(dc.id);
+                continue;
+            }
+            EdgeBankItem base_hud{};
+            if (!BuildEdgeFeatureFromRoi(himg, 0, 0, himg.width, himg.height, base_hud.ef)) {
+                rejected_hud_ids[bi].insert(dc.id);
+                continue;
+            }
+
+            hud_crops.clear();
+            const int w = himg.width;
+            const int h = himg.height;
+            const int d = std::max(2, std::min(w, h) / 22);
+            const int pads[2] = {0, d};
+            const int offs[3] = {-d, 0, d};
+            for (int pad : pads) {
+                for (int dy : offs) {
+                    for (int dx : offs) {
+                        if (pad == 0 && dx == 0 && dy == 0) {
+                            hud_crops.push_back(base_hud.ef);
+                            continue;
+                        }
+                        const int x = std::clamp(dx + pad, 0, w - 8);
+                        const int y = std::clamp(dy + pad, 0, h - 8);
+                        const int rw = std::min(w - x, std::max(8, w - 2 * pad));
+                        const int rh = std::min(h - y, std::max(8, h - 2 * pad));
+                        std::array<float, 30 * 30 * 2> ce{};
+                        if (BuildEdgeFeatureFromRoi(himg, x, y, rw, rh, ce)) {
+                            hud_crops.push_back(ce);
+                        }
+                    }
+                }
+            }
+
+            auto score_against = [&](const WikiRef& wr) -> float {
+                float best = -1.0f;
+                for (size_t ci = 0; ci < hud_crops.size(); ++ci) {
+                    const float s = DotEdgeFeatures(hud_crops[ci], wr.ef);
+                    if (s > best) best = s;
+                    // First 9 crops are pad == 0; match against tight-cropped Wiki ref too for HUDs cropped tighter than SVG.
+                    if (wr.has_tight && ci < 9u) {
+                        const float st = DotEdgeFeatures(hud_crops[ci], wr.ef_tight);
+                        if (st > best) best = st;
+                    }
+                }
+                return best;
+            };
+
+            const float self_sc = score_against(wiki_refs[dc.wiki_ref_idx]);
+            bool consistent = (self_sc >= kMinConsistentHudEdge);
+            if (consistent) {
+                float best_other = -1.0f;
+                for (size_t wi = 0; wi < wiki_refs.size(); ++wi) {
+                    if (wi == dc.wiki_ref_idx || wiki_refs[wi].id == dc.id) continue;
+                    const float os = score_against(wiki_refs[wi]);
+                    if (os > best_other) best_other = os;
+                }
+                if (best_other > self_sc + kMaxOtherWikiLead) {
+                    consistent = false;
+                }
+            }
+
+            if (consistent) {
+                base_hud.id = dc.id;
+                buckets[bi].push_back(std::move(base_hud));
+            } else {
+                rejected_hud_ids[bi].insert(dc.id);
+            }
+        }
+    }
+
+    const std::vector<EdgeBankItem>& Get(StratagemColor col,
+                                         const LoadoutRecognizer& rec,
+                                         const StratagemDatabase& db) {
+        EnsureBuilt(col, rec, db);
+        return buckets[ColorBucket(col)];
+    }
+
+    bool IsHudIconRejected(const std::string& id,
+                           StratagemColor col,
+                           const LoadoutRecognizer& rec,
+                           const StratagemDatabase& db) {
+        EnsureBuilt(col, rec, db);
+        return rejected_hud_ids[ColorBucket(col)].count(id) > 0;
     }
 };
 
@@ -413,33 +678,6 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
     }
     if (frame.Empty() || target_ids.empty()) return -1;
 
-    std::vector<PreparedTarget> prepared;
-    prepared.reserve(target_ids.size());
-    for (size_t i = 0; i < target_ids.size(); ++i) {
-        if (target_ids[i].empty()) continue;
-        PreparedTarget pt{};
-        pt.orig_idx = static_cast<int>(i);
-        pt.id = target_ids[i];
-        pt.feat_count = rec.GetIconFeatures(pt.id, pt.feats);
-        if (pt.feat_count <= 0) continue;
-        std::array<const BgraImage*, 2> imgs{};
-        const int n_imgs = rec.GetIconImages(pt.id, imgs);
-        for (int ii = 0; ii < n_imgs; ++ii) {
-            if (imgs[static_cast<size_t>(ii)] &&
-                BuildEdgeFeatureFromRoi(*imgs[static_cast<size_t>(ii)], 0, 0,
-                                        imgs[static_cast<size_t>(ii)]->width,
-                                        imgs[static_cast<size_t>(ii)]->height,
-                                        pt.edge_feats[static_cast<size_t>(pt.edge_feat_count)])) {
-                ++pt.edge_feat_count;
-            }
-        }
-        const StratagemEntry* entry = db.FindById(pt.id);
-        pt.color = entry ? entry->color : StratagemColor::Yellow;
-        pt.exclude_mission = !(entry && entry->color == StratagemColor::Yellow);
-        prepared.push_back(std::move(pt));
-    }
-    if (prepared.empty()) return -1;
-
     // Resolve and clamp search_roi to frame bounds (defaulting to full frame if empty/invalid).
     int roi_x0 = 0;
     int roi_y0 = 0;
@@ -457,16 +695,18 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
     if (roi_max_sz < 16) return -1;
 
     // Determine multi-scale icon size search band.
-    // Real HD2 Hellpod picker inner icon glyphs are ~4.3%..5.6% of frame height; synthetic tests use ~5.9%.
+    // Real HD2 Hellpod picker inner icon glyphs are ~4.3%..5.6% of frame height (HUD crops ~4.5%, Wiki SVGs ~5.0%).
+    // Use +-12% around hint_icon_size so tight HUD crops and slightly wider Wiki borders both remain reachable
+    // while keeping 4 coarse scales for Stage-1 speed.
     int min_sz = 0;
     int max_sz = 0;
     int sz_step = 4;
     if (hint_icon_size > 0) {
-        min_sz = std::max(20, (hint_icon_size * 90) / 100);
-        max_sz = std::min(std::max(min_sz, frame.height / 4), (hint_icon_size * 110) / 100);
+        min_sz = std::max(20, (hint_icon_size * 88) / 100);
+        max_sz = std::min(std::max(min_sz, frame.height / 4), (hint_icon_size * 112) / 100);
         if (max_sz > roi_max_sz) max_sz = roi_max_sz;
         if (min_sz > max_sz) min_sz = std::max(16, max_sz);
-        sz_step = std::max(3, hint_icon_size / 14);
+        sz_step = std::max(3, (max_sz - min_sz) / 3);
     } else {
         min_sz = std::max(20, static_cast<int>(static_cast<float>(frame.height) * 0.036f));
         max_sz = std::max(min_sz + 8, static_cast<int>(static_cast<float>(frame.height) * 0.066f));
@@ -474,6 +714,54 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
         if (min_sz > max_sz) min_sz = std::max(16, max_sz);
         sz_step = std::max(3, (max_sz - min_sz) / 6);
     }
+
+    // Build O(1) 2D chromatic prefix-sum table once over search_roi; skip Stage 1 & bank build immediately if none
+    // of the remaining targets' color buckets exist in this viewport (e.g. searching for Blue/Green on pure Red).
+    ChromaIntegralGrid chroma_grid;
+    chroma_grid.Build(frame, roi_x0, roi_y0, roi_x1, roi_y1, (min_sz > 36) ? 2 : 1);
+
+    EdgeBankCache local_edge_bank;
+    EdgeBankCache& active_edge_bank = shared_edge_bank ? *shared_edge_bank : local_edge_bank;
+
+    std::vector<PreparedTarget> prepared;
+    prepared.reserve(target_ids.size());
+    for (size_t i = 0; i < target_ids.size(); ++i) {
+        if (target_ids[i].empty()) continue;
+        const StratagemEntry* entry = db.FindById(target_ids[i]);
+        const StratagemColor color = entry ? entry->color : StratagemColor::Yellow;
+        if (!chroma_grid.HasAnyColorFor(color)) continue;
+
+        PreparedTarget pt{};
+        pt.orig_idx = static_cast<int>(i);
+        pt.id = target_ids[i];
+        pt.color = color;
+        pt.exclude_mission = !(entry && entry->color == StratagemColor::Yellow);
+        pt.feat_count = rec.GetIconFeatures(pt.id, pt.feats);
+        if (pt.feat_count <= 0) continue;
+
+        std::array<const BgraImage*, 2> imgs{};
+        const int n_imgs = rec.GetIconImages(pt.id, imgs);
+        // When both an auto-cached HUD crop (index 0) and authoritative Wiki icon (index 1) exist,
+        // drop index 0 if EdgeBankCache validation detected a mis-cached HUD icon.
+        const bool skip_hud_idx0 =
+            (n_imgs == 2 && pt.feat_count == 2 && imgs[0] && imgs[1] &&
+             active_edge_bank.IsHudIconRejected(pt.id, pt.color, rec, db));
+        if (skip_hud_idx0) {
+            pt.feats[0] = pt.feats[1];
+            pt.feat_count = 1;
+        }
+        for (int ii = skip_hud_idx0 ? 1 : 0; ii < n_imgs; ++ii) {
+            if (imgs[static_cast<size_t>(ii)] &&
+                BuildEdgeFeatureFromRoi(*imgs[static_cast<size_t>(ii)], 0, 0,
+                                        imgs[static_cast<size_t>(ii)]->width,
+                                        imgs[static_cast<size_t>(ii)]->height,
+                                        pt.edge_feats[static_cast<size_t>(pt.edge_feat_count)])) {
+                ++pt.edge_feat_count;
+            }
+        }
+        prepared.push_back(std::move(pt));
+    }
+    if (prepared.empty()) return -1;
 
     auto is_excluded = [&](int x, int y, int sz) -> bool {
         if (!exclude_rect.Valid()) return false;
@@ -515,7 +803,7 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
                 if (is_excluded(x, y, sz)) continue;
                 if (!HasCoarsePatchContrast(frame, x, y, sz)) continue;
 
-                const PatchChroma ch = MeasurePatchChroma(frame, x, y, sz);
+                const PatchChroma ch = chroma_grid.Query(x, y, sz);
                 bool any_color_ok = false;
                 for (size_t ti = 0; ti < num_targets; ++ti) {
                     if (ChromaMatchesStratagemColor(ch, prepared[ti].color)) {
@@ -538,12 +826,10 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
         }
     }
 
-    EdgeBankCache local_edge_bank;
-    EdgeBankCache& active_edge_bank = shared_edge_bank ? *shared_edge_bank : local_edge_bank;
-
-    const int half_sz_step = sz_step / 2;
     const float edge_verify_rgb_floor = std::min(min_score, 0.50f);
     int best_orig_idx = -1;
+    int best_cat_rank = 99;
+    float best_combined = -1.0f;
     IconMatchLocation best_loc{};
 
     // Stage 2 + Stage 3 + Chroma + Sobel Edge #1 & RGB #1 Identity Verification per target.
@@ -559,19 +845,78 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
         std::vector<SearchPeak> refined_peaks;
         refined_peaks.reserve(refine_limit);
 
+        const int sz_span = max_sz - min_sz;
+        const int sz_sweep_step = (sz_span > 40) ? 4 : 2;
         for (size_t ci = 0; ci < refine_limit; ++ci) {
             const SearchPeak& p = cpeaks[ci];
             SearchPeak best = p;
-            const int sz_lo = std::max(min_sz, p.sz - half_sz_step);
-            const int sz_hi = std::min(max_sz, p.sz + half_sz_step);
 
-            for (int sz = sz_lo; sz <= sz_hi; sz += 2) {
+            // Step 2a: Refine (x, y) at p.sz over +-p.step (step 2) to lock onto the true icon center.
+            {
+                const int sz = p.sz;
                 const int x_lo = std::max(roi_x0, p.x - p.step);
                 const int x_hi = std::min(roi_x1 - sz, p.x + p.step);
                 const int y_lo = std::max(roi_y0, p.y - p.step);
                 const int y_hi = std::min(roi_y1 - sz, p.y + p.step);
-                if (x_hi < x_lo || y_hi < y_lo) continue;
+                for (int y = y_lo; y <= y_hi; y += 2) {
+                    for (int x = x_lo; x <= x_hi; x += 2) {
+                        if (is_excluded(x, y, sz)) continue;
+                        if (!LoadoutRecognizer::BuildFeatureFromRoi(frame, x, y, sz, sz, pf)) continue;
+                        const float sc = ScorePreparedTarget(prepared[ti], pf);
+                        if (sc > best.score) {
+                            best = SearchPeak{sc, x, y, sz, 2};
+                        }
+                    }
+                }
+            }
 
+            // Step 2b: Sweep ALL scales across [min_sz, max_sz] anchored to the refined center (cx, cy) with
+            // +-2px micro-offsets. Prevents Stage-1 coarse phase aliasing from trapping Stage 2 at a wrong scale!
+            const int anchor_cx = best.x + best.sz / 2;
+            const int anchor_cy = best.y + best.sz / 2;
+            auto eval_scale_at_center = [&](int sz, int cx, int cy) {
+                const int bx = cx - sz / 2;
+                const int by = cy - sz / 2;
+                for (int dy = -2; dy <= 2; dy += 2) {
+                    const int y = by + dy;
+                    if (y < roi_y0 || y + sz > roi_y1) continue;
+                    for (int dx = -2; dx <= 2; dx += 2) {
+                        const int x = bx + dx;
+                        if (x < roi_x0 || x + sz > roi_x1) continue;
+                        if (is_excluded(x, y, sz)) continue;
+                        if (!LoadoutRecognizer::BuildFeatureFromRoi(frame, x, y, sz, sz, pf)) continue;
+                        const float sc = ScorePreparedTarget(prepared[ti], pf);
+                        if (sc > best.score) {
+                            best = SearchPeak{sc, x, y, sz, 2};
+                        }
+                    }
+                }
+            };
+            int last_tested_sz = -1;
+            for (int sz = min_sz; sz <= max_sz; sz += sz_sweep_step) {
+                eval_scale_at_center(sz, anchor_cx, anchor_cy);
+                last_tested_sz = sz;
+            }
+            if (last_tested_sz != max_sz) {
+                eval_scale_at_center(max_sz, anchor_cx, anchor_cy);
+            }
+            if (sz_sweep_step > 2) {
+                const int refined_cx = best.x + best.sz / 2;
+                const int refined_cy = best.y + best.sz / 2;
+                const int local_lo = std::max(min_sz, best.sz - sz_sweep_step);
+                const int local_hi = std::min(max_sz, best.sz + sz_sweep_step);
+                for (int sz = local_lo; sz <= local_hi; sz += 2) {
+                    eval_scale_at_center(sz, refined_cx, refined_cy);
+                }
+            }
+
+            // Step 2c: Local +-4px (step 2) position polish at the winning scale to absorb residual center shift.
+            {
+                const int sz = best.sz;
+                const int x_lo = std::max(roi_x0, best.x - 4);
+                const int x_hi = std::min(roi_x1 - sz, best.x + 4);
+                const int y_lo = std::max(roi_y0, best.y - 4);
+                const int y_hi = std::min(roi_y1 - sz, best.y + 4);
                 for (int y = y_lo; y <= y_hi; y += 2) {
                     for (int x = x_lo; x <= x_hi; x += 2) {
                         if (is_excluded(x, y, sz)) continue;
@@ -597,26 +942,33 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
         std::vector<SearchPeak> polished;
         polished.reserve(polish_count);
 
+        // Stage 3: Iterative 1px (x, y, sz) coordinate hill-climbing until local convergence.
         for (size_t i = 0; i < polish_count; ++i) {
-            const SearchPeak seed = refined_peaks[i];
-            SearchPeak best = seed;
-            for (int dsz = -1; dsz <= 1; ++dsz) {
-                const int sz = seed.sz + dsz;
-                if (sz < min_sz || sz > max_sz) continue;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    const int y = seed.y + dy;
-                    if (y < roi_y0 || y + sz > roi_y1) continue;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int x = seed.x + dx;
-                        if (x < roi_x0 || x + sz > roi_x1) continue;
-                        if (is_excluded(x, y, sz)) continue;
-                        if (!LoadoutRecognizer::BuildFeatureFromRoi(frame, x, y, sz, sz, pf)) continue;
-                        const float sc = ScorePreparedTarget(prepared[ti], pf);
-                        if (sc > best.score) {
-                            best = SearchPeak{sc, x, y, sz, 1};
+            SearchPeak best = refined_peaks[i];
+            for (int iter = 0; iter < 6; ++iter) {
+                const SearchPeak cur = best;
+                bool improved = false;
+                for (int dsz = -1; dsz <= 1; ++dsz) {
+                    const int sz = cur.sz + dsz;
+                    if (sz < min_sz || sz > max_sz) continue;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int y = cur.y + dy;
+                        if (y < roi_y0 || y + sz > roi_y1) continue;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dsz == 0 && dy == 0 && dx == 0) continue;
+                            const int x = cur.x + dx;
+                            if (x < roi_x0 || x + sz > roi_x1) continue;
+                            if (is_excluded(x, y, sz)) continue;
+                            if (!LoadoutRecognizer::BuildFeatureFromRoi(frame, x, y, sz, sz, pf)) continue;
+                            const float sc = ScorePreparedTarget(prepared[ti], pf);
+                            if (sc > best.score) {
+                                best = SearchPeak{sc, x, y, sz, 1};
+                                improved = true;
+                            }
                         }
                     }
                 }
+                if (!improved) break;
             }
             if (best.score > best_raw_scores[ti]) best_raw_scores[ti] = best.score;
             polished.push_back(best);
@@ -686,12 +1038,11 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
             if (!LoadoutRecognizer::BuildFeatureFromRoi(frame, pk.x, pk.y, pk.sz, pk.sz, pf)) continue;
 
             float best_all_score = -1.0f;
-            float spec_score = -1.0f;
             const std::string best_id = rec.FindBestMatchFromFeature(
-                pf, db, prepared[ti].exclude_mission, best_all_score, prepared[ti].id, &spec_score);
+                pf, db, prepared[ti].exclude_mission, best_all_score);
 
             const bool rgb_is_top1 = (best_id == prepared[ti].id);
-            const float effective_spec = (spec_score >= 0.0f) ? spec_score : pk.score;
+            const float effective_spec = pk.score;
             const bool dual_top1 = rgb_is_top1 && effective_spec >= min_score && edge_is_top1;
             const bool edge_dominant = (prepared[ti].edge_feat_count > 0) &&
                                        edge_is_top1 &&
@@ -702,12 +1053,27 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
                 const float combined = (prepared[ti].edge_feat_count > 0)
                                            ? (edge_sc * 0.65f + effective_spec * 0.35f)
                                            : effective_spec;
-                const float best_combined = best_loc.found
-                                                ? ((prepared[ti].edge_feat_count > 0)
-                                                       ? (best_loc.edge_score * 0.65f + best_loc.score * 0.35f)
-                                                       : best_loc.score)
-                                                : -1.0f;
-                if (!best_loc.found || combined > best_combined) {
+                const int cand_cat_rank = ColorToSortRank(prepared[ti].color);
+                bool take_candidate = !best_loc.found;
+                if (best_loc.found) {
+                    if (prepared[ti].orig_idx == best_orig_idx) {
+                        // Multiple peaks for the same stratagem: pick the sharpest alignment.
+                        take_candidate = (combined > best_combined);
+                    } else if (cand_cat_rank != best_cat_rank) {
+                        // Multiple #1-verified stratagems on the same frame: strictly follow HD2's
+                        // Red (0) -> Blue (1) -> Green (2) picker order to avoid backtracking!
+                        take_candidate = (cand_cat_rank < best_cat_rank);
+                    } else {
+                        // Same color category: prefer upper rows first, breaking same-row ties by confidence.
+                        const int row_tol = std::max(1, std::max(pk.sz, best_loc.size) / 2);
+                        if (std::abs(pk.y - best_loc.y) > row_tol) {
+                            take_candidate = (pk.y < best_loc.y);
+                        } else {
+                            take_candidate = (combined > best_combined);
+                        }
+                    }
+                }
+                if (take_candidate) {
                     best_loc.found = true;
                     best_loc.x = pk.x;
                     best_loc.y = pk.y;
@@ -716,6 +1082,8 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
                     best_loc.edge_score = edge_sc;
                     best_loc.confirmed_top1 = true;
                     best_orig_idx = prepared[ti].orig_idx;
+                    best_cat_rank = cand_cat_rank;
+                    best_combined = combined;
                 }
             }
         }
@@ -908,8 +1276,8 @@ struct AutomationGuard {
         return hold_ok;
     }
 
-    // Sends N discrete physical +/-120 (WHEEL_DELTA) wheel ticks spaced 28ms apart.
-    bool SendWheelTicks(bool scroll_down, int ticks = 4) {
+    // Sends N discrete physical +/-120 (WHEEL_DELTA) wheel ticks spaced kWheelTickSpacingMs apart.
+    bool SendWheelTicks(bool scroll_down, int ticks = kNormalWheelTicks) {
         const int delta = scroll_down ? -WHEEL_DELTA : WHEEL_DELTA;
         const int count = std::max(1, ticks);
         for (int i = 0; i < count; ++i) {
@@ -923,7 +1291,7 @@ struct AutomationGuard {
                 return false;
             }
             if (i + 1 < count) {
-                if (!SleepInterruptible(28)) return false;
+                if (!SleepInterruptible(kWheelTickSpacingMs)) return false;
             }
         }
         return true;
@@ -1260,10 +1628,82 @@ void PruneAutoEquipDebugFiles(const std::filesystem::path& dir, size_t max_files
 }
 
 struct DebugCaptureWriter {
-    FastScreenCapturer& capturer;
+    struct PendingJob {
+        BgraImage img;
+        std::filesystem::path dir;
+        std::filesystem::path png_path;
+        std::filesystem::path json_path;
+        nlohmann::json meta;
+    };
+
     bool enabled = false;
     std::filesystem::path dir;
     int saved_count = 0;
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<PendingJob> queue;
+    bool stopping = false;
+    std::thread worker;
+
+    DebugCaptureWriter(bool is_enabled, std::filesystem::path capture_dir)
+        : enabled(is_enabled), dir(std::move(capture_dir)) {}
+    DebugCaptureWriter(const DebugCaptureWriter&) = delete;
+    DebugCaptureWriter& operator=(const DebugCaptureWriter&) = delete;
+
+    ~DebugCaptureWriter() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stopping = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void EnsureWorkerStartedLocked() {
+        if (worker.joinable()) return;
+        worker = std::thread([this]() {
+            const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            {
+                FastScreenCapturer worker_cap;
+                for (;;) {
+                    PendingJob job{};
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv.wait(lk, [&]() { return stopping || !queue.empty(); });
+                        if (queue.empty()) {
+                            if (stopping) break;
+                            continue;
+                        }
+                        job = std::move(queue.front());
+                        queue.pop_front();
+                    }
+
+                    try {
+                        std::error_code ec;
+                        std::filesystem::create_directories(job.dir, ec);
+                        std::string save_err;
+                        const bool png_ok = worker_cap.SavePng(job.img, job.png_path, save_err);
+                        job.meta["png_saved"] = png_ok;
+                        if (!png_ok && !save_err.empty()) {
+                            job.meta["png_error"] = save_err;
+                        }
+                        std::ofstream ofs(job.json_path, std::ios::binary | std::ios::trunc);
+                        if (ofs) {
+                            ofs << job.meta.dump(2);
+                        }
+                        PruneAutoEquipDebugFiles(job.dir, kMaxAutoEquipDebugFiles);
+                    } catch (...) {
+                    }
+                }
+            }
+            if (SUCCEEDED(hr)) {
+                ::CoUninitialize();
+            }
+        });
+    }
 
     void Save(const BgraImage& img,
               const std::string& tag,
@@ -1278,17 +1718,9 @@ struct DebugCaptureWriter {
         if (saved_count >= 10 && tag != "miss") return;
         ++saved_count;
 
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-
         const std::string ts = FormatTimestampCompact();
         const std::string stem = "auto_equip_" + ts + "_" + tag;
         const std::wstring wstem = Utf8ToWide(stem);
-        const std::filesystem::path png_path = dir / (wstem + L".png");
-        const std::filesystem::path json_path = dir / (wstem + L".json");
-
-        std::string save_err;
-        const bool png_ok = capturer.SavePng(img, png_path, save_err);
 
         nlohmann::json scores_obj = nlohmann::json::object();
         if (best_scores.size() == remaining_ids.size()) {
@@ -1303,7 +1735,7 @@ struct DebugCaptureWriter {
             {"timestamp", ts},
             {"tag", tag},
             {"png_file", stem + ".png"},
-            {"png_saved", png_ok},
+            {"png_saved", false},
             {"frame_width", img.width},
             {"frame_height", img.height},
             {"picker_open", layout.open},
@@ -1323,16 +1755,24 @@ struct DebugCaptureWriter {
         if (extra_meta.is_object() && !extra_meta.empty()) {
             meta["detail"] = extra_meta;
         }
-        if (!png_ok && !save_err.empty()) {
-            meta["png_error"] = save_err;
-        }
 
-        std::ofstream ofs(json_path, std::ios::binary | std::ios::trunc);
-        if (ofs) {
-            ofs << meta.dump(2);
-        }
+        PendingJob job{};
+        job.img = img;
+        job.dir = dir;
+        job.png_path = dir / (wstem + L".png");
+        job.json_path = dir / (wstem + L".json");
+        job.meta = std::move(meta);
 
-        PruneAutoEquipDebugFiles(dir, kMaxAutoEquipDebugFiles);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            constexpr size_t kMaxPendingJobs = 8u;
+            if (queue.size() >= kMaxPendingJobs) {
+                return;
+            }
+            EnsureWorkerStartedLocked();
+            queue.push_back(std::move(job));
+        }
+        cv.notify_one();
     }
 };
 
@@ -1347,12 +1787,16 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
                                        CaptureFn&& capture_frame,
                                        int step_delay_ms,
                                        std::string& last_cap_err,
+                                       int wheel_ticks = kNormalWheelTicks,
                                        bool allow_category_fallback = true) {
     ScrollStepOutcome out{};
     if (frame.Empty() || !layout.grid_roi.Valid()) {
         out.ok = false;
         return out;
     }
+
+    const int eff_wheel_ticks = std::clamp(wheel_ticks, 1, 12);
+    const int wheel_settle_ms = step_delay_ms + ((eff_wheel_ticks >= kNormalWheelTicks) ? kFastScrollExtraSettleMs : 0);
 
     const RectI& grid_roi = layout.grid_roi;
     auto clamp_pt = [&](int fx, int fy) -> POINT {
@@ -1363,24 +1807,38 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
     };
 
     // Always settle mouse hover BEFORE capturing pre_frame so hover-border changes never spoof scroll MAD!
-    auto try_wheel_at = [&](POINT pt, float& out_mad) -> bool {
+    // When consecutive wheel scrolls stay at the already-settled active_hover_pt, reuse `frame` directly as
+    // `pre_frame` to save ~60ms hover-nudge + a redundant full-resolution BitBlt capture.
+    auto try_wheel_at = [&](POINT pt, bool allow_reuse_settled, float& out_mad) -> bool {
         pt = clamp_pt(static_cast<int>(pt.x), static_cast<int>(pt.y));
-        // Tiny +1px nudge wakes up Stingray UI pointer-over-scroll-container focus reliably.
-        if (!guard.MoveMouseAbs(cli_x + std::min(frame.width - 1, static_cast<int>(pt.x) + 1), cli_y + static_cast<int>(pt.y))) {
-            return false;
-        }
-        if (!guard.SleepInterruptible(16)) return false;
-        if (!guard.MoveMouseAbs(cli_x + static_cast<int>(pt.x), cli_y + static_cast<int>(pt.y))) return false;
-        if (!guard.SleepInterruptible(45)) return false;
+        const int target_abs_x = cli_x + static_cast<int>(pt.x);
+        const int target_abs_y = cli_y + static_cast<int>(pt.y);
+        const bool already_settled = allow_reuse_settled &&
+                                     st.hover_settled &&
+                                     guard.has_last_pos &&
+                                     guard.last_pos.x == target_abs_x &&
+                                     guard.last_pos.y == target_abs_y;
 
         BgraImage pre_frame;
         std::string cap_err;
-        if (!capture_frame(pre_frame, cli_x, cli_y, cap_err)) {
-            if (!cap_err.empty()) last_cap_err = cap_err;
-            return false;
+        if (already_settled) {
+            pre_frame = frame;
+        } else {
+            // Tiny +1px nudge wakes up Stingray UI pointer-over-scroll-container focus reliably.
+            if (!guard.MoveMouseAbs(cli_x + std::min(frame.width - 1, static_cast<int>(pt.x) + 1), target_abs_y)) {
+                return false;
+            }
+            if (!guard.SleepInterruptible(16)) return false;
+            if (!guard.MoveMouseAbs(target_abs_x, target_abs_y)) return false;
+            if (!guard.SleepInterruptible(40)) return false;
+
+            if (!capture_frame(pre_frame, cli_x, cli_y, cap_err)) {
+                if (!cap_err.empty()) last_cap_err = cap_err;
+                return false;
+            }
         }
-        if (!guard.SendWheelTicks(down, 4)) return false;
-        if (!guard.SleepInterruptible(step_delay_ms)) return false;
+        if (!guard.SendWheelTicks(down, eff_wheel_ticks)) return false;
+        if (!guard.SleepInterruptible(wheel_settle_ms)) return false;
 
         BgraImage next_frame;
         if (!capture_frame(next_frame, cli_x, cli_y, cap_err)) {
@@ -1437,7 +1895,7 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
         };
         for (const POINT& pt : wheel_pts) {
             float mad = 0.0f;
-            if (!try_wheel_at(pt, mad)) {
+            if (!try_wheel_at(pt, false, mad)) {
                 out.ok = false;
                 return out;
             }
@@ -1446,6 +1904,7 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
                 st.strategy = ScrollStrategy::WheelAtGrid;
                 st.active_hover_pt = pt;
                 st.has_active_hover_pt = true;
+                st.hover_settled = true;
                 out.scrolled = true;
                 out.mad = mad;
                 return out;
@@ -1492,12 +1951,13 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
     if (st.strategy == ScrollStrategy::WheelAtGrid) {
         const POINT pt = st.has_active_hover_pt ? st.active_hover_pt : layout.hover_pt;
         float mad = 0.0f;
-        if (!try_wheel_at(pt, mad)) {
+        if (!try_wheel_at(pt, true, mad)) {
             out.ok = false;
             return out;
         }
         out.mad = mad;
         out.scrolled = (mad >= kScrollMadThreshold);
+        st.hover_settled = out.scrolled;
         return out;
     }
 
@@ -1609,6 +2069,92 @@ bool LoadoutAutoEquipper::PassesStratagemColorGate(const BgraImage& frame,
     if (expected_color == StratagemColor::Yellow) return true;
     const PatchChroma ch = MeasurePatchChroma(frame, x, y, sz);
     return ChromaMatchesStratagemColor(ch, expected_color);
+}
+
+bool LoadoutAutoEquipper::ChooseInitialScrollUpFirst(const HellpodPickerLayout& layout,
+                                                     int min_target_cat,
+                                                     int max_target_cat) {
+    if (layout.dominant_category < 0 || min_target_cat < 0 || max_target_cat < 0) {
+        return false;
+    }
+    if (max_target_cat < layout.dominant_category) {
+        return true;
+    }
+    if (min_target_cat > layout.dominant_category) {
+        return false;
+    }
+    // Picker order is fixed top-to-bottom: Red (0) -> Blue (1) -> Green (2).
+    // If starting in Blue (1) with a Red (0) target still pending, scroll UP to finish Red first and
+    // then sweep straight down Red -> Blue -> Green instead of diving into Green and backtracking.
+    if (layout.dominant_category == 1 && min_target_cat == 0) {
+        return true;
+    }
+    return false;
+}
+
+int LoadoutAutoEquipper::ComputeWheelTicksForStep(const HellpodPickerLayout& layout,
+                                                  bool down,
+                                                  int min_target_cat,
+                                                  int max_target_cat,
+                                                  bool reverse_pass) {
+    if (reverse_pass) {
+        return kReverseWheelTicks;
+    }
+    if (layout.dominant_category >= 0 && min_target_cat >= 0 && max_target_cat >= 0) {
+        if (down) {
+            // Pure Red viewport while all remaining targets are Blue/Green (none visible in grid yet).
+            if (min_target_cat >= 1 && layout.dominant_category == 0 &&
+                layout.red_frac >= 0.015f && layout.blue_frac < 0.002f && layout.green_frac < 0.006f) {
+                return kCategorySkipWheelTicks;
+            }
+            // Red/Blue viewport while all remaining targets are Green (no Green icons visible yet).
+            if (min_target_cat == 2 && layout.dominant_category <= 1 &&
+                layout.green_frac < 0.006f && (layout.red_frac >= 0.012f || layout.blue_frac >= 0.012f)) {
+                return kCategorySkipWheelTicks;
+            }
+        } else {
+            // Pure Green viewport scrolling UP while all remaining targets are Red/Blue.
+            if (max_target_cat <= 1 && layout.dominant_category == 2 &&
+                layout.green_frac >= 0.015f && layout.red_frac < 0.002f && layout.blue_frac < 0.002f) {
+                return kCategorySkipWheelTicks;
+            }
+            // Blue/Green viewport scrolling UP while all remaining targets are Red.
+            if (max_target_cat == 0 && layout.dominant_category >= 1 &&
+                layout.red_frac < 0.002f && (layout.blue_frac >= 0.012f || layout.green_frac >= 0.012f)) {
+                return kCategorySkipWheelTicks;
+            }
+        }
+    }
+    return kNormalWheelTicks;
+}
+
+bool LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(const HellpodPickerLayout& layout,
+                                                           bool down,
+                                                           int min_target_cat,
+                                                           int max_target_cat) {
+    if (layout.dominant_category < 0 || min_target_cat < 0 || max_target_cat < 0) {
+        return false;
+    }
+    if (down) {
+        if (max_target_cat == 0 && layout.dominant_category >= 1 &&
+            layout.red_frac < 0.002f && (layout.blue_frac >= 0.012f || layout.green_frac >= 0.012f)) {
+            return true;
+        }
+        if (max_target_cat == 1 && layout.dominant_category == 2 &&
+            layout.red_frac < 0.002f && layout.blue_frac < 0.002f && layout.green_frac >= 0.015f) {
+            return true;
+        }
+    } else {
+        if (min_target_cat == 2 && layout.dominant_category == 0 &&
+            layout.red_frac >= 0.015f && layout.blue_frac < 0.002f && layout.green_frac < 0.006f) {
+            return true;
+        }
+        if (min_target_cat == 1 && layout.dominant_category == 0 &&
+            layout.red_frac >= 0.020f && layout.blue_frac < 0.0015f && layout.green_frac < 0.006f) {
+            return true;
+        }
+    }
+    return false;
 }
 
 HellpodPickerLayout LoadoutAutoEquipper::DetectPickerLayout(const BgraImage& frame, int locked_col) {
@@ -1796,6 +2342,9 @@ HellpodPickerLayout LoadoutAutoEquipper::DetectPickerLayout(const BgraImage& fra
                 col_x0 + static_cast<int>(static_cast<float>(ui_w) * 0.198f),
                 static_cast<int>(static_cast<float>(fh) * 0.386f),
             };
+            out.red_frac = rf;
+            out.blue_frac = bf;
+            out.green_frac = gf;
             if (rf >= bf && rf >= gf && rf >= 0.008f) out.dominant_category = 0;
             else if (bf >= rf && bf >= gf && bf >= 0.008f) out.dominant_category = 1;
             else if (gf >= rf && gf >= bf && gf >= 0.008f) out.dominant_category = 2;
@@ -2094,6 +2643,13 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         const StratagemEntry* e = db.FindById(id);
         targets.push_back(TargetSlot{s, id, e ? ColorToCategoryIndex(e->color) : -1});
     }
+    // Always order targets strictly along HD2's top-to-bottom picker layout: Red (0) -> Blue (1) -> Green (2),
+    // preserving the preset's slot order within each color category.
+    std::stable_sort(targets.begin(), targets.end(), [](const TargetSlot& a, const TargetSlot& b) {
+        const int ra = (a.cat_idx >= 0) ? a.cat_idx : 3;
+        const int rb = (b.cat_idx >= 0) ? b.cat_idx : 3;
+        return ra < rb;
+    });
     res.target_count = static_cast<int>(targets.size());
 
     if (targets.empty()) {
@@ -2150,7 +2706,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
     struct CapturerBufferGuard {
         FastScreenCapturer& cap;
         ~CapturerBufferGuard() {
-            cap.ReleaseDuplication();
+            cap.ReleaseCaptureSession();
             cap.ReleaseGdiCache();
         }
     } cap_buffer_guard{capturer};
@@ -2207,10 +2763,8 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         min_picker_sz, max_picker_sz);
 
     DebugCaptureWriter dbg{
-        capturer,
         req.save_debug_captures && !req.debug_capture_dir.empty(),
         req.debug_capture_dir,
-        0,
     };
 
     {
@@ -2462,7 +3016,8 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         const std::string name = display_name(matched.id);
         ++click_seq;
 
-        hint_icon_size = std::clamp(match_loc.size, min_picker_sz, max_picker_sz);
+        const int clamped_sz = std::clamp(match_loc.size, min_picker_sz, max_picker_sz);
+        hint_icon_size = std::clamp((hint_icon_size + clamped_sz + 1) / 2, min_picker_sz, max_picker_sz);
         const int target_fx = match_loc.x + match_loc.size / 2;
         const int target_fy = match_loc.y + match_loc.size / 2;
 
@@ -2475,6 +3030,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         }
 
         const BgraImage pre_click_frame = frame;
+        scroll_state.hover_settled = false;
         if (!guard.ClickAbs(cli_x + target_fx, cli_y + target_fy, 65, 45)) return false;
         if (!guard.SleepInterruptible(std::max(step_delay_ms, 180))) return false;
 
@@ -2592,6 +3148,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
             ++reopen_attempts;
             scroll_state.strategy = ScrollStrategy::Untested;
             scroll_state.has_active_hover_pt = false;
+            scroll_state.hover_settled = false;
         }
 
         const std::vector<std::string> rem_ids = extract_ids_from(remaining);
@@ -2629,9 +3186,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                 if (t.cat_idx > max_target_cat) max_target_cat = t.cat_idx;
             }
         }
-        const bool up_first = (layout.dominant_category >= 0 &&
-                               max_target_cat >= 0 &&
-                               max_target_cat < layout.dominant_category);
+        const bool up_first = ChooseInitialScrollUpFirst(layout, min_target_cat, max_target_cat);
         const bool directions[2] = { !up_first, up_first };
 
         bool found_during_sweep = false;
@@ -2661,9 +3216,12 @@ AutoEquipResult LoadoutAutoEquipper::Run(
             for (int sc = 0; sc < kMaxScrollSteps && !found_during_sweep && !sweep_fatal_error; ++sc) {
                 if (guard.CheckAbort() || guard.input_blocked) break;
 
+                const int wheel_ticks = ComputeWheelTicksForStep(
+                    layout, down, min_target_cat, max_target_cat, /*reverse_pass=*/(dir_pass > 0));
                 const ScrollStepOutcome step = ScrollPickerVerified(
                     down, frame, cli_x, cli_y, layout, scroll_state, guard,
                     capture_frame, step_delay_ms, last_cap_err,
+                    wheel_ticks,
                     /*allow_category_fallback=*/(dir_pass > 0));
                 if (!step.ok) {
                     sweep_fatal_error = true;
@@ -2672,10 +3230,10 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                 last_mad = step.mad;
 
                 if (sc < 3 || !step.scrolled) {
-                    char buf[160]{};
+                    char buf[192]{};
                     std::snprintf(buf, sizeof(buf),
-                                  "AutoEquip scroll dir=%s step=%d strat=%s mad=%.2f moved=%d",
-                                  down ? "down" : "up", sc + 1,
+                                  "AutoEquip scroll dir=%s step=%d ticks=%d strat=%s mad=%.2f moved=%d",
+                                  down ? "down" : "up", sc + 1, wheel_ticks,
                                   ScrollStrategyToString(scroll_state.strategy),
                                   step.mad, step.scrolled ? 1 : 0);
                     trace(buf);
@@ -2685,10 +3243,13 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                     consec_stalls = 0;
                     ++total_effective_scrolls;
 
-                    // Update current dominant category after scroll.
+                    // Update current dominant category and chromatic fractions after scroll.
                     const HellpodPickerLayout refreshed = DetectPickerLayout(frame, locked_col);
                     if (refreshed.open && refreshed.player_col == layout.player_col) {
                         layout.dominant_category = refreshed.dominant_category;
+                        layout.red_frac = refreshed.red_frac;
+                        layout.blue_frac = refreshed.blue_frac;
+                        layout.green_frac = refreshed.green_frac;
                     }
 
                     IconMatchLocation sc_loc{};
@@ -2721,6 +3282,17 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                         }
                         break;
                     }
+
+                    if (ShouldEarlyStopCategoryOvershoot(layout, down, min_target_cat, max_target_cat)) {
+                        char obuf[160]{};
+                        std::snprintf(obuf, sizeof(obuf),
+                                      "AutoEquip early-stop overshoot dir=%s dom=%d target=[%d..%d] rgb=(%.3f,%.3f,%.3f)",
+                                      down ? "down" : "up", layout.dominant_category,
+                                      min_target_cat, max_target_cat,
+                                      layout.red_frac, layout.blue_frac, layout.green_frac);
+                        trace(obuf);
+                        break;
+                    }
                 } else {
                     if (dbg.enabled && !saved_scroll1_dbg) {
                         saved_scroll1_dbg = true;
@@ -2736,6 +3308,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                             scroll_state.strategy != ScrollStrategy::Untested) {
                             scroll_state.strategy = ScrollStrategy::Untested;
                             scroll_state.has_active_hover_pt = false;
+                            scroll_state.hover_settled = false;
                         }
                         break;
                     }

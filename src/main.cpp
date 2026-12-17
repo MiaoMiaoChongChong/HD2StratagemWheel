@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include <windows.h>
 #include <mmsystem.h>
+#include <roapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -74,6 +75,16 @@ struct ComScope {
     }
     ComScope(const ComScope&) = delete;
     ComScope& operator=(const ComScope&) = delete;
+};
+
+struct RoMtaScope {
+    HRESULT hr = E_FAIL;
+    RoMtaScope() { hr = RoInitialize(RO_INIT_MULTITHREADED); }
+    ~RoMtaScope() {
+        if (SUCCEEDED(hr)) RoUninitialize();
+    }
+    RoMtaScope(const RoMtaScope&) = delete;
+    RoMtaScope& operator=(const RoMtaScope&) = delete;
 };
 
 std::filesystem::path ResolveBaseDir() {
@@ -244,7 +255,7 @@ struct HudScanResponse {
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
     int attempt_num = 0;
-    bool used_dxgi = false;
+    bool used_hdr = false;
     bool cap_ok = false;
     double cap_elapsed_ms = 0.0;
     std::string cap_error;
@@ -265,7 +276,7 @@ struct DebugItemSummary {
 
 struct DebugCaptureJob {
     bool from_wheel_open = false;
-    bool used_dxgi = false;
+    bool used_hdr = false;
     hd2::CaptureBackend configured_backend = hd2::CaptureBackend::GdiSafe;
     int full_width = 0;
     int full_height = 0;
@@ -357,7 +368,8 @@ public:
     uint64_t next_hud_scan_tick = 0;
     uint64_t last_hud_dispatch_tick = 0;
     bool last_hud_dispatch_from_wheel = false;
-    uint64_t disruptor_active_until_tick = 0;
+    hd2::DisruptorRuntimeState disruptor_state{};
+    bool active_items_are_disruptor = false;
     bool dirty_render = false;
     bool force_render = false;
     int last_rendered_sector = -2;
@@ -390,6 +402,7 @@ public:
     bool last_settings_visible = false;
     uint64_t game_fg_since_tick = 0;
     uint64_t game_bg_since_tick = 0;
+    bool wgc_idle_released = false;
 
     std::vector<DiscoveredUnknown> unknown_discovered;
     std::mutex logs_mtx;
@@ -494,7 +507,7 @@ public:
         if (debug_worker_thread.joinable()) debug_worker_thread.join();
     }
 
-    void RequestWorkerReleaseDxgi() {
+    void RequestWorkerReleaseCaptureSession() {
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
             hud_release_dxgi_req = true;
@@ -676,7 +689,7 @@ public:
         req.from_wheel_open = from_wheel_open;
         req.attempt_num = from_wheel_open ? (hud_scan_attempts + 1) : 0;
         req.save_debug_capture = cfg.debug_save_hud_captures;
-        req.force_disruptor_mode = (now < disruptor_active_until_tick);
+        req.force_disruptor_mode = disruptor_state.IsStickyActive(now);
         req.roi_w = roi_w;
         req.roi_h = roi_h;
         req.hud_settle_delay_ms = cfg.hud_settle_delay_ms;
@@ -706,7 +719,7 @@ public:
     }
 
     void HudScanWorkerLoop(HWND notify_hwnd) {
-        ComScope com;
+        RoMtaScope ro_mta;
         hd2::FastScreenCapturer worker_cap;
         hd2::HudStratagemRecognizer worker_rec;
 
@@ -738,14 +751,13 @@ public:
             }
 
             if (do_release_dxgi) {
-                worker_cap.ReleaseDuplication();
+                worker_cap.ReleaseCaptureSession();
             }
 
             if (do_loadout) {
-                if (lreq.backend == hd2::CaptureBackend::GdiSafe) {
-                    worker_cap.ReleaseDuplication();
-                }
-                const auto cap = worker_cap.CaptureFullFrame(lreq.fg_wnd, lreq.backend);
+                // F8 loadout screen is always a dark Hellpod UI; use GdiSafe directly without
+                // disturbing the persistent HUD WGC HDR session or allocating a 4K staging buffer.
+                const auto cap = worker_cap.CaptureFullFrame(lreq.fg_wnd, hd2::CaptureBackend::GdiSafe);
                 LoadoutScanResponse lresp{};
                 lresp.cap_ok = cap.ok && !cap.image.Empty();
                 lresp.cap_error = cap.error;
@@ -764,7 +776,7 @@ public:
             if (!do_scan) continue;
 
             if (req.backend == hd2::CaptureBackend::GdiSafe) {
-                worker_cap.ReleaseDuplication();
+                worker_cap.ReleaseCaptureSession();
             }
 
             auto cap = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
@@ -772,7 +784,7 @@ public:
             resp.wheel_session_id = req.wheel_session_id;
             resp.from_wheel_open = req.from_wheel_open;
             resp.attempt_num = req.attempt_num;
-            resp.used_dxgi = cap.used_dxgi;
+            resp.used_hdr = cap.used_hdr;
             resp.cap_ok = cap.ok && !cap.image.Empty();
             resp.cap_elapsed_ms = cap.elapsed_ms;
             resp.cap_error = cap.error;
@@ -796,7 +808,7 @@ public:
                             last_poll_debug_item_count = n_items;
                         }
                         dbg.from_wheel_open = req.from_wheel_open;
-                        dbg.used_dxgi = cap.used_dxgi;
+                        dbg.used_hdr = cap.used_hdr;
                         dbg.configured_backend = req.backend;
                         dbg.full_width = cap.full_width;
                         dbg.full_height = cap.full_height;
@@ -847,13 +859,13 @@ public:
             }
         }
 
-        worker_cap.ReleaseDuplication();
+        worker_cap.ReleaseCaptureSession();
         worker_cap.ReleaseGdiCache();
     }
 
     void DebugSaveWorkerLoop(HWND notify_hwnd) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        ComScope com;
+        RoMtaScope ro_mta;
         hd2::FastScreenCapturer png_saver;
 
         while (true) {
@@ -893,7 +905,7 @@ public:
 
             try {
             const std::string ts = TimeStampFileCompact();
-            const std::string backend_tag = job.used_dxgi ? "dxgi" : "gdi";
+            const std::string backend_tag = job.used_hdr ? "wgc_hdr" : "gdi";
             const std::string stem = "hud_" + ts + "_" + backend_tag +
                                      "_items" + std::to_string(job.items.size()) +
                                      "_blobs" + std::to_string(job.detected_arrow_blobs);
@@ -947,7 +959,7 @@ public:
                     {"png_file", stem + ".png"},
                     {"png_saved", png_ok},
                     {"configured_backend", hd2::CaptureBackendToString(job.configured_backend)},
-                    {"used_dxgi", job.used_dxgi},
+                    {"used_hdr", job.used_hdr},
                     {"full_width", job.full_width},
                     {"full_height", job.full_height},
                     {"roi_width", job.image.width},
@@ -1016,7 +1028,7 @@ public:
             const int max_wheel_attempts = active_items.empty() ? 3 : 2;
 
             if (!resp.cap_ok) {
-                AppendDiskLog(std::string("HUD capture failed [") + (resp.used_dxgi ? "dxgi" : "gdi") + "]: " + resp.cap_error);
+                AppendDiskLog(std::string("HUD capture failed [") + (resp.used_hdr ? "wgc_hdr" : "gdi") + "]: " + resp.cap_error);
                 if (cfg.debug_save_hud_captures && resp.from_wheel_open) {
                     AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + resp.cap_error);
                 }
@@ -1037,7 +1049,7 @@ public:
                 char diag[192];
                 std::snprintf(diag, sizeof(diag),
                               "HUD scan [%s] attempt=%d items=%zu blobs=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
-                              resp.used_dxgi ? "dxgi" : "gdi",
+                              resp.used_hdr ? "wgc_hdr" : "gdi",
                               resp.attempt_num,
                               resp.rec.items.size(),
                               resp.rec.detected_arrow_blobs,
@@ -1061,27 +1073,8 @@ public:
                 continue;
             }
 
-            if (resp.rec.disruptor_detected) {
-                if (now >= disruptor_active_until_tick) {
-                    AddLog(Tr("检测到光能族认知干扰塔：已自动切换为实时直出模式（跳过旧缓存与模糊纠偏）",
-                              "Cognitive Disruptor detected: live passthrough active (bypassing stale cache & fuzzy repair)"));
-                }
-                disruptor_active_until_tick = now + 20000;
-            } else if (now < disruptor_active_until_tick) {
-                // Immediately clear sticky disruptor timer once we get a clean DB-verified scan (>=2 crisp exact rows).
-                int crisp_verified = 0;
-                for (const auto& it : resp.rec.items) {
-                    if (it.db_verified && !it.fuzzy_repaired && !it.unknown_new && it.min_arrow_score >= 0.78f) {
-                        ++crisp_verified;
-                    }
-                }
-                if (crisp_verified >= 2) {
-                    disruptor_active_until_tick = 0;
-                    AddLog(Tr("已离开光能族认知干扰范围，恢复战备库双向校验模式",
-                              "Left Cognitive Disruptor range; normal DB verification restored"));
-                }
-            }
-            const bool in_disruptor = resp.rec.disruptor_detected || (now < disruptor_active_until_tick);
+            const bool was_cached_disruptor = disruptor_state.cached_hud_is_disruptor;
+            const bool in_disruptor = resp.rec.disruptor_detected;
 
             // Count currently-ready (non-cooldown) items in recent cache so pinned CD ghosts never skew drop checks.
             size_t prev_ready_count = 0;
@@ -1089,7 +1082,7 @@ public:
                 if (!it.on_cooldown) ++prev_ready_count;
             }
             const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
-            const bool is_sharp_drop = !in_disruptor && prev_cache_recent &&
+            const bool is_sharp_drop = !in_disruptor && !was_cached_disruptor && prev_cache_recent &&
                                        (prev_ready_count >= 4) &&
                                        (resp.rec.items.size() * 2 < prev_ready_count);
 
@@ -1116,6 +1109,16 @@ public:
                 }
             }
             bg_poll_drop_streak = 0;
+
+            const int disruptor_transition = disruptor_state.UpdateFromScan(
+                now, resp.rec.auto_disruptor_detected, resp.rec.disruptor_detected);
+            if (disruptor_transition > 0) {
+                AddLog(Tr("检测到光能族认知干扰塔：已自动切换为实时直出模式（跳过旧缓存与模糊纠偏）",
+                          "Cognitive Disruptor detected: live passthrough active (bypassing stale cache & fuzzy repair)"));
+            } else if (disruptor_transition < 0 || (was_cached_disruptor && !in_disruptor)) {
+                AddLog(Tr("已离开光能族认知干扰范围，恢复战备库双向校验模式",
+                          "Left Cognitive Disruptor range; normal DB verification restored"));
+            }
 
             bool added_any_icon = false;
             const float frame_glare_factor = (resp.rec.p90_lum >= 245) ? 0.75f : 1.0f;
@@ -1151,13 +1154,26 @@ public:
                 cached_hud_items = std::move(resp.rec.items);
             }
             cached_hud_tick = now;
+            disruptor_state.cached_hud_is_disruptor = in_disruptor;
 
             if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                // Prevent mid-flick bait-and-switch: if the player already moved out of the deadzone onto
-                // a sector in a non-empty cached wheel, don't reshuffle sector angles underneath their cursor!
+                // Prevent mid-flick bait-and-switch on normal refreshes, EXCEPT on Cognitive Disruptor
+                // transitions or when live Disruptor codes rotated in-place with unchanged sector count.
                 const bool user_already_aiming = !active_items.empty() && (tracker.Evaluate().sector >= 0);
-                if (!user_already_aiming) {
+                bool disruptor_codes_rotated = false;
+                if (active_items_are_disruptor && in_disruptor && active_items.size() == cached_hud_items.size()) {
+                    for (size_t i = 0; i < active_items.size(); ++i) {
+                        if (active_items[i].code != cached_hud_items[i].code) {
+                            disruptor_codes_rotated = true;
+                            break;
+                        }
+                    }
+                }
+                if (disruptor_codes_rotated ||
+                    hd2::DisruptorRuntimeState::ShouldReplaceActiveWheelItems(
+                        user_already_aiming, active_items_are_disruptor, in_disruptor)) {
                     active_items = cached_hud_items;
+                    active_items_are_disruptor = in_disruptor;
                     tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
                     force_render = true;
                     dirty_render = true;
@@ -1186,6 +1202,7 @@ public:
             cached_hud_items.end());
         if (cached_hud_items.empty()) {
             cached_hud_tick = 0;
+            disruptor_state.cached_hud_is_disruptor = false;
         }
     }
 
@@ -1565,11 +1582,12 @@ public:
         tracker.Reset();
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
-            // Instant 0ms display if we already have a recent HUD cache (< 120s old; < 2s under Cognitive Disruptor),
-            // plus silent async live refresh after HUD animation settles (0ms wait when in-game HUD is Always Visible).
-            const uint64_t max_age_ms = (wheel_opened_tick < disruptor_active_until_tick) ? 2000u : 120000u;
+            // Instant 0ms display if we already have a recent HUD cache (< 120s old; < 2s if disruptor active or
+            // cached items were produced under Cognitive Disruptor), plus silent async live refresh.
+            const uint64_t max_age_ms = disruptor_state.CacheMaxAgeMs(wheel_opened_tick);
             const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < max_age_ms);
             active_items = cache_fresh ? cached_hud_items : std::vector<hd2::WheelItem>{};
+            active_items_are_disruptor = cache_fresh && disruptor_state.cached_hud_is_disruptor;
             pending_hud_refresh = true;
             hud_scan_attempts = 0;
             const uint64_t settle_ms = cfg.hud_always_visible_poll
@@ -1578,6 +1596,7 @@ public:
             next_hud_scan_tick = wheel_opened_tick + settle_ms;
         } else {
             active_items = BuildLoadout4Plus6Items();
+            active_items_are_disruptor = false;
             pending_hud_refresh = false;
             hud_scan_attempts = 0;
         }
@@ -1633,6 +1652,7 @@ public:
         wheel_active = false;
         wheel_preview_mode = false;
         wheel_opened_by_gamepad = false;
+        active_items_are_disruptor = false;
         gp_last_valid_stick_tick = 0;
         wheel_hidden_for_scan = false;
         pending_hud_refresh = false;
@@ -1768,7 +1788,7 @@ public:
 
         LoadoutScanRequest lreq{};
         lreq.fg_wnd = fg;
-        lreq.backend = cfg.capture_backend;
+        lreq.backend = hd2::CaptureBackend::GdiSafe;
         lreq.anchor_rect = cfg.loadout_anchor_rect;
         lreq.language = cfg.language;
         lreq.db = db_snapshot;
@@ -1796,7 +1816,7 @@ public:
         const uint64_t now = GetTickCount64();
         const auto active_mode = wheel_preview_mode ? preview_wheel_mode : cfg.wheel_source_mode;
         if (active_mode == hd2::WheelSourceMode::DynamicHud) {
-            if (now < disruptor_active_until_tick) {
+            if (disruptor_state.IsStickyActive(now) || active_items_are_disruptor) {
                 st.mode_badge = TrW(L"⚡ 认知干扰模式 · 实时直出", L"⚡ Disruptor Mode · Live");
             } else if (cfg.pin_mission_sectors) {
                 st.mode_badge = TrW(L"战局实时识别 · 固定扇区", L"Live HUD · Pinned Sectors");
@@ -1962,7 +1982,9 @@ public:
 
             hd2::AutoEquipRequest req{};
             req.target_wnd = fg;
-            req.backend = cfg.capture_backend;
+            // Hellpod picker is always a dark panel; keep F9 on zero-GPU GdiSafe so we never create
+            // a second D3D11/WGC session alongside the HUD worker's single persistent HDR session.
+            req.backend = hd2::CaptureBackend::GdiSafe;
             req.target_slots = active_preset ? active_preset->slots : cfg.loadout_slots;
             req.saved_anchor = cfg.loadout_anchor_rect;
             req.step_delay_ms = cfg.loadout_equip_step_delay_ms;
@@ -2000,7 +2022,7 @@ public:
 
             HWND notify_hwnd = settings_wnd.Handle();
             auto_equip_thread = std::thread([shared = std::move(shared), req = std::move(req), notify_hwnd]() mutable {
-                ComScope com;
+                RoMtaScope ro_mta;
                 hd2::FastScreenCapturer cap;
                 auto res = hd2::LoadoutAutoEquipper::Run(
                     cap, req, shared->cancel,
@@ -2016,7 +2038,7 @@ public:
                             PostMessageW(notify_hwnd, kWmAutoEquipProgress, 0, 0);
                         }
                     });
-                cap.ReleaseDuplication();
+                cap.ReleaseCaptureSession();
                 cap.ReleaseGdiCache();
                 if (!shared->alive.load(std::memory_order_acquire)) return;
                 {
@@ -2573,7 +2595,7 @@ public:
             {"last_capture_ms", last_capture_ms},
             {"last_hud_ms", last_hud_ms},
             {"pinned_count", static_cast<int>(mission_pinned_items.size())},
-            {"disruptor_active", GetTickCount64() < disruptor_active_until_tick},
+            {"disruptor_active", disruptor_state.IsStickyActive(GetTickCount64())},
             {"hd2_settings_found", hd2_settings.found},
             {"hd2_exclusive_fullscreen", hd2_settings.IsExclusiveFullscreen()},
             {"hd2_settings_summary", hd2_settings.Summary()},
@@ -2693,7 +2715,7 @@ public:
                     StripCooldownPlaceholdersFromCache();
                 }
                 if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
-                    RequestWorkerReleaseDxgi();
+                    RequestWorkerReleaseCaptureSession();
                 }
                 std::string err;
                 const bool saved_ok = SaveConfigChecked(err);
@@ -2777,6 +2799,7 @@ public:
                 ResetMissionPins();
                 cached_hud_items.clear();
                 cached_hud_tick = 0;
+                disruptor_state.cached_hud_is_disruptor = false;
                 AddLog(Tr("已重置本局固定扇区记忆", "Reset mission pinned sectors"));
                 settings_wnd.PostJsonToUi(nlohmann::json{
                     {"type", "toast"},
@@ -3038,6 +3061,7 @@ public:
                 overlay.ClearBitmapCache();
                 cached_hud_items.clear();
                 cached_hud_tick = 0;
+                disruptor_state.cached_hud_is_disruptor = false;
                 ResetMissionPins();
                 const std::string n_str = std::to_string(removed);
                 AddLog(IsEn()
@@ -3095,11 +3119,13 @@ public:
                 wheel_active = true;
                 wheel_preview_mode = true;
                 preview_end_tick = GetTickCount64() + 2600;
-                if (preview_wheel_mode == hd2::WheelSourceMode::Loadout4Plus6 || cached_hud_items.empty()) {
+                if (preview_wheel_mode == hd2::WheelSourceMode::Loadout4Plus6 ||
+                    cached_hud_items.empty() || disruptor_state.cached_hud_is_disruptor) {
                     active_items = BuildLoadout4Plus6Items();
                 } else {
                     active_items = cached_hud_items;
                 }
+                active_items_are_disruptor = false;
                 tracker.Configure(static_cast<int>(active_items.size()), preview_wheel_deadzone, cfg.wheel_max_radius_px);
                 tracker.Reset();
                 tracker.AddDelta(65.0f, -65.0f);
@@ -3186,6 +3212,8 @@ public:
             constexpr uint64_t kStandbyArmDelayMs = 800;
             constexpr uint64_t kStandbyDisarmDelayMs = 1000;
             if (game_fg && game_fg_hwnd) {
+                game_bg_since_tick = 0;
+                wgc_idle_released = false;
                 if (!overlay.IsWindowShown() && game_fg_since_tick > 0 &&
                     (now - game_fg_since_tick) >= kStandbyArmDelayMs) {
                     overlay.ArmStandby(game_fg_hwnd, cfg.wheel_scale);
@@ -3212,8 +3240,8 @@ public:
                     AppendDiskLog(ch_log);
                 }
             } else {
+                if (game_bg_since_tick == 0) game_bg_since_tick = now;
                 if (overlay.IsWindowShown() || (crosshair.IsWindowShown() && !crosshair_preview_mode)) {
-                    if (game_bg_since_tick == 0) game_bg_since_tick = now;
                     if ((now - game_bg_since_tick) >= kStandbyDisarmDelayMs) {
                         if (overlay.IsWindowShown()) {
                             overlay.Hide();
@@ -3223,6 +3251,14 @@ public:
                             crosshair.Hide();
                         }
                     }
+                }
+                // Release persistent WGC HDR capture cleanly after 20s out of game so desktop/other apps aren't captured.
+                constexpr uint64_t kWgcBgReleaseDelayMs = 20000ULL;
+                if (!wgc_idle_released && cfg.capture_backend == hd2::CaptureBackend::WgcHdr &&
+                    cfg.only_in_game && (now - game_bg_since_tick) >= kWgcBgReleaseDelayMs) {
+                    wgc_idle_released = true;
+                    RequestWorkerReleaseCaptureSession();
+                    AppendDiskLog("WGC HDR session released after 20s out of game");
                 }
             }
         }
@@ -3551,7 +3587,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.status_banner.Shutdown();
         app.crosshair.Shutdown();
         app.overlay.Shutdown();
-        app.capturer.ReleaseDuplication();
+        app.capturer.ReleaseCaptureSession();
         if (!arm_ok || !render_ok || !clear_ok || !rerender_ok) return 4;
         if (!ch_arm || !ch_show || !ch_clear) return 5;
         if (!svg_ok) return 6;
@@ -3602,6 +3638,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             if (app.settings_wnd.IsVisible()) app.PushStatusToUi();
         } else if (msg == kWmUpdateStageDone) {
             app.FinishUpdateStageOnMainThread();
+        } else if (msg == WM_DISPLAYCHANGE) {
+            app.RequestWorkerReleaseCaptureSession();
         } else if (msg != 0 && msg == app.tray.TaskbarCreatedMsg()) {
             app.tray.ReaddAfterExplorerRestart();
         }
@@ -3799,7 +3837,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.status_banner.Shutdown();
     app.crosshair.Shutdown();
     app.overlay.Shutdown();
-    app.capturer.ReleaseDuplication();
+    app.capturer.ReleaseCaptureSession();
     app.capturer.ReleaseGdiCache();
     app.AppendDiskLog("=== HD2StratagemWheel clean exit ===");
 

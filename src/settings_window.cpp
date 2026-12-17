@@ -242,6 +242,9 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 // Hide to system tray instead of exiting the wheel background service.
                 self->HideToTray();
                 return 0;
+            case WM_DISPLAYCHANGE:
+                if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
+                break;
             case TrayIcon::kWmTrayCallback:
             case WM_COMMAND:
             case WM_TIMER:

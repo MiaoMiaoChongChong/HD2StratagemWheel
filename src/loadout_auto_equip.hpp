@@ -45,6 +45,9 @@ struct HellpodPickerLayout {
     POINT btn_z_pt{0, 0};       // Frame-local [Z] previous category button
     POINT btn_c_pt{0, 0};       // Frame-local [C] next category button
     int dominant_category = -1; // 0=Red(Offensive), 1=Blue(Supply), 2=Green(Defensive), -1=unknown
+    float red_frac = 0.0f;      // Chromatic pixel fraction of Red (Offensive) icons in grid_roi
+    float blue_frac = 0.0f;     // Chromatic pixel fraction of Blue (Supply) icons in grid_roi
+    float green_frac = 0.0f;    // Chromatic pixel fraction of Green (Defensive) icons in grid_roi
 };
 
 struct AutoEquipRequest {
@@ -108,6 +111,20 @@ public:
                                          int y,
                                          int sz,
                                          StratagemColor expected_color);
+
+    // Pure category-order scroll planners based on HD2's fixed Red(0) -> Blue(1) -> Green(2) picker layout.
+    static bool ChooseInitialScrollUpFirst(const HellpodPickerLayout& layout,
+                                           int min_target_cat,
+                                           int max_target_cat);
+    static int ComputeWheelTicksForStep(const HellpodPickerLayout& layout,
+                                        bool down,
+                                        int min_target_cat,
+                                        int max_target_cat,
+                                        bool reverse_pass);
+    static bool ShouldEarlyStopCategoryOvershoot(const HellpodPickerLayout& layout,
+                                                 bool down,
+                                                 int min_target_cat,
+                                                 int max_target_cat);
 
     // Single-pass multi-target visual template locator: applies fast chromatic gating, computes each candidate patch's
     // 32x32 feature ONCE and scores all color-compatible target_ids simultaneously, then refines and #1-verifies.

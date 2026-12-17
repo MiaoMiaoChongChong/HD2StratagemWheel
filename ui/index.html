@@ -1224,18 +1224,15 @@
         </div>
         <div class="row">
           <div class="row-label">
-            <div class="name" data-i18n="captureBackendName">截屏方式（防游戏闪退推荐 GDI）</div>
-            <div class="sub" data-i18n="captureBackendSub">默认安全 GDI 不创建 D3D11/DXGI 会话，可避免 AMD/HDR 驱动超时闪退；仅在极端亮光 HDR 下识别异常时再切 DXGI</div>
+            <div class="name" data-i18n="hdrCaptureName">HDR 画面识别支持</div>
+            <div class="sub" data-i18n="hdrCaptureSub">在 Windows 和游戏内同时开启 HDR 时建议打开，可避免雪地/太阳强光下截屏发白漏认箭头；未开 HDR 保持关闭即可（需 Win11 / Win10 1903+）</div>
           </div>
-          <select id="selCaptureBackend" onchange="markDirty()">
-            <option value="gdi" data-i18n="optCapGdi">安全 GDI 模式（推荐 · 防闪退）</option>
-            <option value="dxgi" data-i18n="optCapDxgi">高速 DXGI 模式（原生 HDR 备选）</option>
-          </select>
+          <input id="chkHdrCapture" type="checkbox" onchange="markDirty()" />
         </div>
         <div class="row">
           <div class="row-label">
             <div class="name"><span data-i18n="clearCacheRowName">游戏图标缓存</span><span style="color:var(--muted);font-weight:400;margin-left:6px;font-size:12px;">(<span data-i18n="cachedCountPrefix">已缓存 </span><span id="lblIconCountSettings">0</span><span data-i18n="cachedIconsSuffix"> 张</span>)</span></div>
-            <div class="sub" data-i18n="clearCacheRowSub">缓存不会自动覆盖；切换截屏方式后若使用备战界面 F8 扫描，建议手动清理一次，下次进战局按呼出键会自动重新缓存</div>
+            <div class="sub" data-i18n="clearCacheRowSub">缓存不会自动覆盖；切换 HDR 开关后若使用备战界面 F8 扫描，建议手动清理一次，下次进战局按呼出键会自动重新缓存</div>
           </div>
           <button class="btn danger" onclick="postNative({type:'clear_icon_cache'})" data-i18n="clearIconCacheBtn">清理图标缓存</button>
         </div>
@@ -1941,13 +1938,11 @@ const I18N = {
     pinnedCountPrefix: "当前锁定 ",
     pinSectorsSub: "仅固定红/蓝/绿携带战备与增援/补给的角度，冷却时灰显不可选；地狱火/钻机/SEAF/飞鹰重装等一次性任务黄战备仍按实时出现与消失，绝不占格",
     btnResetPins: "重置本局",
-    captureBackendName: "截屏方式（防游戏闪退推荐 GDI）",
-    captureBackendSub: "默认安全 GDI 不创建 D3D11/DXGI 会话，可避免 AMD/HDR 驱动超时闪退；仅在极端亮光 HDR 下识别异常时再切 DXGI",
-    optCapGdi: "安全 GDI 模式（推荐 · 防闪退）",
-    optCapDxgi: "高速 DXGI 模式（原生 HDR 备选）",
+    hdrCaptureName: "HDR 画面识别支持",
+    hdrCaptureSub: "在 Windows 和游戏内同时开启 HDR 时建议打开，可避免雪地/太阳强光下截屏发白漏认箭头；未开 HDR 保持关闭即可（需 Win11 / Win10 1903+）",
     clearCacheRowName: "游戏图标缓存",
     cachedCountPrefix: "已缓存 ",
-    clearCacheRowSub: "缓存不会自动覆盖；切换截屏方式后若使用备战界面 F8 扫描，建议手动清理一次，下次进战局按呼出键会自动重新缓存",
+    clearCacheRowSub: "缓存不会自动覆盖；切换 HDR 开关后若使用备战界面 F8 扫描，建议手动清理一次，下次进战局按呼出键会自动重新缓存",
     clearIconCacheBtn: "清理图标缓存",
     debugCapRowName: "HUD 识别调试抓帧留档（排查亮背景/漏识）",
     debugCapCountPrefix: "已留档 ",
@@ -2335,13 +2330,11 @@ const I18N = {
     pinnedCountPrefix: "Pinned: ",
     pinSectorsSub: "Keeps Red/Blue/Green stratagems plus Reinforce & Resupply at fixed clock angles (dimmed while on cooldown). One-shot yellow mission stratagems (Hellbomb, Drills, SEAF, Eagle Rearm) stay dynamic and never linger.",
     btnResetPins: "Reset Pins",
-    captureBackendName: "Capture Backend (Safe GDI recommended)",
-    captureBackendSub: "Safe GDI avoids creating D3D11/DXGI sessions to prevent AMD/HDR driver crashes; switch to DXGI only if bright HDR scenes misread",
-    optCapGdi: "Safe GDI (Recommended · Crash-free)",
-    optCapDxgi: "Fast DXGI (Native HDR fallback)",
+    hdrCaptureName: "HDR Screen Recognition",
+    hdrCaptureSub: "Enable when playing with Windows & in-game HDR so bright snow/sun glare won't clip arrows to white; keep off for SDR (Win11 / Win10 1903+)",
     clearCacheRowName: "Cached In-Game Icons",
     cachedCountPrefix: "Cached: ",
-    clearCacheRowSub: "Cached icons are never auto-overwritten. After switching capture backends, clear once if you use F8 Loadout Scan; icons re-cache automatically in-mission.",
+    clearCacheRowSub: "Cached icons are never auto-overwritten. After toggling HDR mode, clear once if you use F8 Loadout Scan; icons re-cache automatically in-mission.",
     clearIconCacheBtn: "Clear Icon Cache",
     debugCapRowName: "HUD Debug Capture Archive (for bright-sky/miss diagnosis)",
     debugCapCountPrefix: "Saved: ",
@@ -3520,7 +3513,7 @@ function renderConfigForm() {
   document.getElementById("chkOnlyInGame").checked = !!c.only_in_game;
   document.getElementById("chkHudPoll").checked = !!c.hud_always_visible_poll;
   document.getElementById("chkPinSectors").checked = !!c.pin_mission_sectors;
-  document.getElementById("selCaptureBackend").value = (c.capture_backend === "dxgi") ? "dxgi" : "gdi";
+  document.getElementById("chkHdrCapture").checked = (c.capture_backend === "hdr" || c.capture_backend === "wgc" || c.capture_backend === "dxgi");
   document.getElementById("chkDebugHudCapture").checked = !!c.debug_save_hud_captures;
   document.getElementById("chkEnableFileLog").checked = !!c.enable_file_logging;
   document.getElementById("chkAutoWiki").checked = !!c.auto_sync_wiki_on_start;
@@ -4720,7 +4713,7 @@ function saveConfig() {
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;
-  c.capture_backend = document.getElementById("selCaptureBackend").value === "dxgi" ? "dxgi" : "gdi";
+  c.capture_backend = document.getElementById("chkHdrCapture").checked ? "hdr" : "gdi";
   c.debug_save_hud_captures = document.getElementById("chkDebugHudCapture").checked;
   c.enable_file_logging = document.getElementById("chkEnableFileLog").checked;
   c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
