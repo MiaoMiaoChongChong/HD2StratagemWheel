@@ -631,7 +631,9 @@ CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd,
     return r;
 }
 
-CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd, CaptureBackend backend) {
+CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd,
+                                                        CaptureBackend backend,
+                                                        bool keep_buffer) {
     CaptureFrameResult res{};
     if (backend == CaptureBackend::GdiSafe) {
         res = CaptureRectGdi(target_wnd, 1.0f, 1.0f);
@@ -640,16 +642,18 @@ CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd, Capture
         res = r.ok ? std::move(r) : CaptureRectGdi(target_wnd, 1.0f, 1.0f);
     }
 
-    // Memory hygiene: release oversized full-frame DIB / staging texture immediately after a rare full-screen scan
-    // so 4+6 Loadout mode never keeps ~33-66 MB allocated indefinitely.
-    if (static_cast<int64_t>(gdi_w_) * static_cast<int64_t>(gdi_h_) >= 1280LL * 720LL) {
-        ReleaseGdiCache();
-    }
-    if (static_cast<int64_t>(staging_w_) * static_cast<int64_t>(staging_h_) >= 1280LL * 720LL) {
-        staging_tex_.Reset();
-        staging_w_ = 0;
-        staging_h_ = 0;
-        staging_fmt_ = DXGI_FORMAT_UNKNOWN;
+    if (!keep_buffer) {
+        // Memory hygiene: release oversized full-frame DIB / staging texture immediately after a rare full-screen scan
+        // so 4+6 Loadout mode never keeps ~33-66 MB allocated indefinitely.
+        if (static_cast<int64_t>(gdi_w_) * static_cast<int64_t>(gdi_h_) >= 1280LL * 720LL) {
+            ReleaseGdiCache();
+        }
+        if (static_cast<int64_t>(staging_w_) * static_cast<int64_t>(staging_h_) >= 1280LL * 720LL) {
+            staging_tex_.Reset();
+            staging_w_ = 0;
+            staging_h_ = 0;
+            staging_fmt_ = DXGI_FORMAT_UNKNOWN;
+        }
     }
     return res;
 }

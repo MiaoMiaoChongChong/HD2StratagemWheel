@@ -466,8 +466,14 @@ void InputEngine::SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom
     }
 }
 
+bool InputEngine::ShouldAcceptMacroJob(const MacroJob& job) noexcept {
+    if (!job.code.empty()) return true;
+    // Allow code-less ToggleCancelClose tap so cancelling in Toggle mode closes the in-game list in sync.
+    return job.open_action == MacroOpenAction::TapToggleOpenKey;
+}
+
 void InputEngine::EnqueueMacro(MacroJob job) {
-    if (job.code.empty()) return;
+    if (!ShouldAcceptMacroJob(job)) return;
     {
         std::lock_guard<std::mutex> lk(job_mtx_);
         // Drop stale queued jobs if user rapidly double-triggered; keep at most 1 pending job.
@@ -1065,7 +1071,9 @@ void InputEngine::WorkerLoop() {
                         if (!SendOpenKey(job.open_key_vk, open_hk, true, gle)) {
                             ok = false;
                         } else {
-                            toggle_menu_opened_by_us = true;
+                            // Only treat this tap as having OPENED the menu when directions follow;
+                            // an empty-code ToggleCancelClose tap already closed the menu and must never double-tap.
+                            toggle_menu_opened_by_us = !job.code.empty();
                             if (is_stopped()) {
                                 ok = false;
                                 aborted_stop = true;

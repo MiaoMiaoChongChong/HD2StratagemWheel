@@ -172,8 +172,30 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 if (mmi) {
                     const UINT wnd_dpi = GetDpiForWindow(hwnd);
                     const int dpi = (wnd_dpi > 0) ? static_cast<int>(wnd_dpi) : 96;
-                    mmi->ptMinTrackSize.x = MulDiv(860, dpi, 96);
-                    mmi->ptMinTrackSize.y = MulDiv(580, dpi, 96);
+                    int min_w = MulDiv(860, dpi, 96);
+                    int min_h = MulDiv(580, dpi, 96);
+
+                    // Clamp minimum track size to the current monitor's work area so high-DPI small screens
+                    // (e.g. 1080p@200% or 768p@150%) never push bottom buttons off-screen or block resizing.
+                    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+                    if (mon && GetMonitorInfoW(mon, &mi)) {
+                        work = mi.rcWork;
+                    }
+                    const int work_w = static_cast<int>(work.right - work.left);
+                    const int work_h = static_cast<int>(work.bottom - work.top);
+                    if (work_w > 0) {
+                        const int cap_w = (work_w > 360) ? (work_w - 40) : work_w;
+                        if (min_w > cap_w) min_w = cap_w;
+                    }
+                    if (work_h > 0) {
+                        const int cap_h = (work_h > 300) ? (work_h - 40) : work_h;
+                        if (min_h > cap_h) min_h = cap_h;
+                    }
+                    mmi->ptMinTrackSize.x = min_w;
+                    mmi->ptMinTrackSize.y = min_h;
                 }
                 return 0;
             }
@@ -287,6 +309,10 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
         err_out = "CreateWindowExW for settings window failed";
         Shutdown();
         return false;
+    }
+
+    if (taskbar_created_msg_ != 0) {
+        ChangeWindowMessageFilterEx(hwnd_, taskbar_created_msg_, MSGFLT_ALLOW, nullptr);
     }
 
     // Re-scale using exact per-monitor window DPI if the target monitor differs from system DPI.

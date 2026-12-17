@@ -98,6 +98,10 @@ bool TrayIcon::Create(HWND owner_hwnd, TrayCallbacks cb, UiLanguage lang) {
     if (taskbar_created_msg_ == 0) {
         taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
     }
+    if (owner_hwnd_ && taskbar_created_msg_ != 0) {
+        // Allow TaskbarCreated broadcast from medium-IL explorer.exe even when running elevated (UIPI).
+        ChangeWindowMessageFilterEx(owner_hwnd_, taskbar_created_msg_, MSGFLT_ALLOW, nullptr);
+    }
     icon_ = CreateTacticalIcon(owns_icon_);
 
     nid_ = {};
@@ -126,7 +130,15 @@ void TrayIcon::ReaddAfterExplorerRestart() {
     }
     nid_.szInfo[0] = L'\0';
     nid_.szInfoTitle[0] = L'\0';
-    added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+    // Try NIM_ADD (Explorer restarted). If the icon still exists (e.g. TaskbarCreated fired on DPI/monitor
+    // change), refresh via NIM_MODIFY so added_ never flips false and leaves a ghost icon on exit.
+    if (Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE) {
+        added_ = true;
+    } else if (Shell_NotifyIconW(NIM_MODIFY, &nid_) != FALSE) {
+        added_ = true;
+    } else {
+        added_ = false;
+    }
 }
 
 void TrayIcon::SetLanguage(UiLanguage lang) {

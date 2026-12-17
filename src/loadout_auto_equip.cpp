@@ -347,28 +347,53 @@ float ScorePreparedTarget(const PreparedTarget& pt, const std::array<float, 32 *
     return sc;
 }
 
-float ScorePreparedTargetEdgeAligned(const PreparedTarget& pt,
-                                     const BgraImage& frame,
-                                     int x, int y, int sz) {
-    if (pt.edge_feat_count <= 0) return 1.0f;  // No image available to compute edge descriptor -> don't block
-    const int align_step = std::max(1, sz / 26);
-    const int offs[3] = {-align_step, 0, align_step};
-    std::array<float, 30 * 30 * 2> pf{};
-    float best_es = -1.0f;
-    for (int dy : offs) {
-        for (int dx : offs) {
-            const int rx = x + dx;
-            const int ry = y + dy;
-            if (rx < 0 || ry < 0 || rx + sz > frame.width || ry + sz > frame.height) continue;
-            if (!BuildEdgeFeatureFromRoi(frame, rx, ry, sz, sz, pf)) continue;
-            for (int ei = 0; ei < pt.edge_feat_count; ++ei) {
-                const float es = DotEdgeFeatures(pf, pt.edge_feats[static_cast<size_t>(ei)]);
-                if (es > best_es) best_es = es;
-            }
+struct EdgeBankItem {
+    std::string id;
+    std::array<float, 30 * 30 * 2> ef{};
+};
+
+// Reusable lazy per-color Sobel edge bank shared across all scroll/inspect frames in a single Auto-Equip run
+// (avoids recomputing 60-80+ template Sobel maps on every frame with bit-for-bit identical scores).
+struct EdgeBankCache {
+    std::array<bool, 4> built{};
+    std::array<std::vector<EdgeBankItem>, 4> buckets{};
+
+    static size_t ColorBucket(StratagemColor c) noexcept {
+        switch (c) {
+            case StratagemColor::Red:   return 0u;
+            case StratagemColor::Blue:  return 1u;
+            case StratagemColor::Green: return 2u;
+            case StratagemColor::Yellow:
+            default:                    return 3u;
         }
     }
-    return best_es;
-}
+
+    const std::vector<EdgeBankItem>& Get(StratagemColor col,
+                                         const LoadoutRecognizer& rec,
+                                         const StratagemDatabase& db) {
+        const size_t bi = ColorBucket(col);
+        if (!built[bi]) {
+            built[bi] = true;
+            for (const auto& entry : db.Entries()) {
+                if (col != StratagemColor::Yellow && entry.color != col) continue;
+                std::array<const BgraImage*, 2> imgs{};
+                const int n_imgs = rec.GetIconImages(entry.id, imgs);
+                for (int ii = 0; ii < n_imgs; ++ii) {
+                    if (!imgs[static_cast<size_t>(ii)]) continue;
+                    EdgeBankItem item{};
+                    if (BuildEdgeFeatureFromRoi(*imgs[static_cast<size_t>(ii)], 0, 0,
+                                                imgs[static_cast<size_t>(ii)]->width,
+                                                imgs[static_cast<size_t>(ii)]->height,
+                                                item.ef)) {
+                        item.id = entry.id;
+                        buckets[bi].push_back(std::move(item));
+                    }
+                }
+            }
+        }
+        return buckets[bi];
+    }
+};
 
 // Single-pass multi-target locator core shared by LocateAnyTargetInFrame, LocateIconInFrame, and Run().
 int LocateAnyTargetInFrameImpl(const BgraImage& frame,
@@ -380,7 +405,8 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
                                int hint_icon_size,
                                IconMatchLocation& out_loc,
                                float min_score,
-                               std::vector<float>* out_best_scores) {
+                               std::vector<float>* out_best_scores,
+                               EdgeBankCache* shared_edge_bank = nullptr) {
     out_loc = IconMatchLocation{};
     if (out_best_scores) {
         out_best_scores->assign(target_ids.size(), -1.0f);
@@ -512,45 +538,8 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
         }
     }
 
-    // Lazy per-color Sobel edge bank for HDR-invariant #1 shape identity verification across all same-color stratagems.
-    struct EdgeBankItem {
-        std::string id;
-        std::array<float, 30 * 30 * 2> ef{};
-    };
-    std::array<bool, 4> edge_bank_built{};
-    std::array<std::vector<EdgeBankItem>, 4> edge_bank{};
-    auto color_bucket = [](StratagemColor c) -> size_t {
-        switch (c) {
-            case StratagemColor::Red:   return 0u;
-            case StratagemColor::Blue:  return 1u;
-            case StratagemColor::Green: return 2u;
-            case StratagemColor::Yellow:
-            default:                    return 3u;
-        }
-    };
-    auto get_edge_bank = [&](StratagemColor col) -> const std::vector<EdgeBankItem>& {
-        const size_t bi = color_bucket(col);
-        if (!edge_bank_built[bi]) {
-            edge_bank_built[bi] = true;
-            for (const auto& entry : db.Entries()) {
-                if (col != StratagemColor::Yellow && entry.color != col) continue;
-                std::array<const BgraImage*, 2> imgs{};
-                const int n_imgs = rec.GetIconImages(entry.id, imgs);
-                for (int ii = 0; ii < n_imgs; ++ii) {
-                    if (!imgs[static_cast<size_t>(ii)]) continue;
-                    EdgeBankItem item{};
-                    if (BuildEdgeFeatureFromRoi(*imgs[static_cast<size_t>(ii)], 0, 0,
-                                                imgs[static_cast<size_t>(ii)]->width,
-                                                imgs[static_cast<size_t>(ii)]->height,
-                                                item.ef)) {
-                        item.id = entry.id;
-                        edge_bank[bi].push_back(std::move(item));
-                    }
-                }
-            }
-        }
-        return edge_bank[bi];
-    };
+    EdgeBankCache local_edge_bank;
+    EdgeBankCache& active_edge_bank = shared_edge_bank ? *shared_edge_bank : local_edge_bank;
 
     const int half_sz_step = sz_step / 2;
     const float edge_verify_rgb_floor = std::min(min_score, 0.50f);
@@ -648,29 +637,37 @@ int LocateAnyTargetInFrameImpl(const BgraImage& frame,
             bool edge_is_top1 = true;
             float edge_gap = 1.0f;
             if (prepared[ti].edge_feat_count > 0) {
-                edge_sc = ScorePreparedTargetEdgeAligned(prepared[ti], frame, pk.x, pk.y, pk.sz);
-                if (edge_sc < kMinEdgeScore) {
-                    continue;
-                }
-
-                // Compare candidate patch against ALL same-color stratagems in Sobel edge space (immune to HDR vs SDR RGB bias!).
+                // Compute the 3x3 sub-alignment Sobel edge descriptors ONCE and reuse them for both
+                // target scoring and same-color #1 bank verification (bit-for-bit identical to two passes).
                 const int align_step = std::max(1, pk.sz / 26);
                 const int offs[3] = {-align_step, 0, align_step};
                 std::array<std::array<float, 30 * 30 * 2>, 9> aligned_pe{};
                 int n_aligned = 0;
+                float best_es = -1.0f;
                 for (int dy : offs) {
                     for (int dx : offs) {
                         const int rx = pk.x + dx;
                         const int ry = pk.y + dy;
                         if (rx < 0 || ry < 0 || rx + pk.sz > frame.width || ry + pk.sz > frame.height) continue;
-                        if (BuildEdgeFeatureFromRoi(frame, rx, ry, pk.sz, pk.sz, aligned_pe[static_cast<size_t>(n_aligned)])) {
-                            ++n_aligned;
+                        if (!BuildEdgeFeatureFromRoi(frame, rx, ry, pk.sz, pk.sz, aligned_pe[static_cast<size_t>(n_aligned)])) {
+                            continue;
                         }
+                        for (int ei = 0; ei < prepared[ti].edge_feat_count; ++ei) {
+                            const float es = DotEdgeFeatures(
+                                aligned_pe[static_cast<size_t>(n_aligned)],
+                                prepared[ti].edge_feats[static_cast<size_t>(ei)]);
+                            if (es > best_es) best_es = es;
+                        }
+                        ++n_aligned;
                     }
                 }
-                if (n_aligned <= 0) continue;
+                edge_sc = best_es;
+                if (n_aligned <= 0 || edge_sc < kMinEdgeScore) {
+                    continue;
+                }
 
-                const auto& bank = get_edge_bank(prepared[ti].color);
+                // Compare candidate patch against ALL same-color stratagems in Sobel edge space (immune to HDR vs SDR RGB bias!).
+                const auto& bank = active_edge_bank.Get(prepared[ti].color, rec, db);
                 float best_other_edge = -1.0f;
                 for (const auto& item : bank) {
                     if (item.id == prepared[ti].id) continue;
@@ -1804,56 +1801,22 @@ HellpodPickerLayout LoadoutAutoEquipper::DetectPickerLayout(const BgraImage& fra
     return out;
 }
 
-LoadoutSlotsSnapshot LoadoutAutoEquipper::InspectPlayerLoadoutSlots(const BgraImage& frame,
-                                                                    int player_col,
-                                                                    bool top_slots,
-                                                                    const LoadoutRecognizer& rec,
-                                                                    const StratagemDatabase& db) {
+namespace {
+
+LoadoutSlotsSnapshot InspectPlayerLoadoutSlotsWithCache(const BgraImage& frame,
+                                                        int player_col,
+                                                        bool top_slots,
+                                                        const LoadoutRecognizer& rec,
+                                                        const StratagemDatabase& db,
+                                                        EdgeBankCache* shared_edge_bank) {
     LoadoutSlotsSnapshot snap{};
     if (frame.Empty() || player_col < 0 || player_col >= 4) return snap;
     snap.player_col = player_col;
     snap.slot_rects = ComputePlayerSlotRects(frame.width, frame.height, player_col, top_slots);
     snap.active_slot_idx = DetectActiveSlotYellowRing(frame, snap.slot_rects);
 
-    // Lazy per-color Sobel edge bank shared across all 4 slots (< 0.5 ms total).
-    struct SlotEdgeItem {
-        std::string id;
-        std::array<float, 30 * 30 * 2> ef{};
-    };
-    std::array<bool, 4> bank_built{};
-    std::array<std::vector<SlotEdgeItem>, 4> bank{};
-    auto col_idx = [](StratagemColor c) -> size_t {
-        switch (c) {
-            case StratagemColor::Red:   return 0u;
-            case StratagemColor::Blue:  return 1u;
-            case StratagemColor::Green: return 2u;
-            case StratagemColor::Yellow:
-            default:                    return 3u;
-        }
-    };
-    auto get_bank = [&](StratagemColor col) -> const std::vector<SlotEdgeItem>& {
-        const size_t bi = col_idx(col);
-        if (!bank_built[bi]) {
-            bank_built[bi] = true;
-            for (const auto& entry : db.Entries()) {
-                if (col != StratagemColor::Yellow && entry.color != col) continue;
-                std::array<const BgraImage*, 2> imgs{};
-                const int n_imgs = rec.GetIconImages(entry.id, imgs);
-                for (int ii = 0; ii < n_imgs; ++ii) {
-                    if (!imgs[static_cast<size_t>(ii)]) continue;
-                    SlotEdgeItem item{};
-                    if (BuildEdgeFeatureFromRoi(*imgs[static_cast<size_t>(ii)], 0, 0,
-                                                imgs[static_cast<size_t>(ii)]->width,
-                                                imgs[static_cast<size_t>(ii)]->height,
-                                                item.ef)) {
-                        item.id = entry.id;
-                        bank[bi].push_back(std::move(item));
-                    }
-                }
-            }
-        }
-        return bank[bi];
-    };
+    EdgeBankCache local_edge_bank;
+    EdgeBankCache& active_edge_bank = shared_edge_bank ? *shared_edge_bank : local_edge_bank;
 
     std::array<float, 32 * 32 * 3> sf{};
     for (int s = 0; s < 4; ++s) {
@@ -1909,7 +1872,7 @@ LoadoutSlotsSnapshot LoadoutAutoEquipper::InspectPlayerLoadoutSlots(const BgraIm
         }
 
         // Build Sobel edge descriptors across the 3 crop scales and +-3% offsets, then score against same-color bank.
-        const auto& ebank = get_bank(slot_color);
+        const auto& ebank = active_edge_bank.Get(slot_color, rec, db);
         if (!ebank.empty()) {
             std::vector<std::array<float, 30 * 30 * 2>> patch_edges;
             patch_edges.reserve(15);
@@ -1992,6 +1955,16 @@ LoadoutSlotsSnapshot LoadoutAutoEquipper::InspectPlayerLoadoutSlots(const BgraIm
         }
     }
     return snap;
+}
+
+}  // namespace
+
+LoadoutSlotsSnapshot LoadoutAutoEquipper::InspectPlayerLoadoutSlots(const BgraImage& frame,
+                                                                    int player_col,
+                                                                    bool top_slots,
+                                                                    const LoadoutRecognizer& rec,
+                                                                    const StratagemDatabase& db) {
+    return InspectPlayerLoadoutSlotsWithCache(frame, player_col, top_slots, rec, db, nullptr);
 }
 
 int LoadoutAutoEquipper::ChooseClosedSlotToReplace(const LoadoutSlotsSnapshot& snap,
@@ -2167,10 +2140,23 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         }
     }
 
+    // Keep full-frame GDI/DXGI capture buffers alive across all scroll/verify frames in this run,
+    // and deterministically release them on every exit path (success, cancel, or early error).
+    struct CapturerBufferGuard {
+        FastScreenCapturer& cap;
+        ~CapturerBufferGuard() {
+            cap.ReleaseDuplication();
+            cap.ReleaseGdiCache();
+        }
+    } cap_buffer_guard{capturer};
+
+    // Build per-color template Sobel edge banks at most ONCE per Auto-Equip run.
+    EdgeBankCache run_edge_bank;
+
     auto capture_frame = [&](BgraImage& out_img, int& out_cli_x, int& out_cli_y, std::string& out_err) -> bool {
         if (guard.CheckAbort()) return false;
         ResolveCaptureOrigin(effective_wnd, out_cli_x, out_cli_y);
-        CaptureFrameResult cap = capturer.CaptureFullFrame(effective_wnd, req.backend);
+        CaptureFrameResult cap = capturer.CaptureFullFrame(effective_wnd, req.backend, /*keep_buffer=*/true);
         if (!cap.ok || cap.image.Empty()) {
             out_err = cap.error;
             return false;
@@ -2344,7 +2330,8 @@ AutoEquipResult LoadoutAutoEquipper::Run(
     }
 
     // Inspect the 4 top slots inside the locked player column using exact geometry + Sobel edge verification.
-    const LoadoutSlotsSnapshot top_snap = InspectPlayerLoadoutSlots(frame, locked_col, true, rec, db);
+    const LoadoutSlotsSnapshot top_snap =
+        InspectPlayerLoadoutSlotsWithCache(frame, locked_col, true, rec, db, &run_edge_bank);
     if (current_open_slot_idx < 0) {
         current_open_slot_idx = top_snap.active_slot_idx;
     }
@@ -2609,7 +2596,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         std::vector<float> best_scores;
         const int matched_idx = LocateAnyTargetInFrameImpl(
             frame, rem_ids, rec, db, layout.grid_roi, layout.top_slots_roi, hint_icon_size, loc,
-            kPickerMinScore, &best_scores);
+            kPickerMinScore, &best_scores, &run_edge_bank);
 
         if (matched_idx >= 0 && loc.found) {
             if (!equip_matched_target(matched_idx, loc)) break;
@@ -2702,7 +2689,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                     std::vector<float> sc_scores;
                     const int sc_idx = LocateAnyTargetInFrameImpl(
                         frame, rem_ids, rec, db, layout.grid_roi, layout.top_slots_roi, hint_icon_size, sc_loc,
-                        kPickerMinScore, &sc_scores);
+                        kPickerMinScore, &sc_scores, &run_edge_bank);
                     if (sc_scores.size() == last_best_scores.size()) {
                         for (size_t si = 0; si < sc_scores.size(); ++si) {
                             if (sc_scores[si] > last_best_scores[si]) last_best_scores[si] = sc_scores[si];

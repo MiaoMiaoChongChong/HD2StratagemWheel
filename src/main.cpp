@@ -183,6 +183,7 @@ struct LoadoutScanResponse {
 struct IconSaveJob {
     std::filesystem::path path;
     hd2::BgraImage image;
+    uint64_t cache_gen = 0;
 };
 
 bool IsPinnableMissionStratagem(const hd2::WheelItem& it) {
@@ -391,6 +392,8 @@ public:
     std::mutex debug_worker_mtx;
     std::condition_variable debug_worker_cv;
     std::mutex debug_fs_mtx;
+    std::mutex icon_fs_mtx;
+    std::atomic<uint64_t> icon_cache_gen{0};
     bool debug_worker_stop = false;
     std::deque<IconSaveJob> icon_save_queue;
     std::deque<DebugCaptureJob> debug_save_queue;
@@ -407,10 +410,11 @@ public:
 
     void EnqueueIconSaveJob(std::filesystem::path path, hd2::BgraImage image) {
         if (path.empty() || image.Empty()) return;
+        const uint64_t gen = icon_cache_gen.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(debug_worker_mtx);
             if (debug_worker_stop) return;
-            icon_save_queue.push_back({std::move(path), std::move(image)});
+            icon_save_queue.push_back({std::move(path), std::move(image), gen});
         }
         debug_worker_cv.notify_one();
     }
@@ -829,12 +833,19 @@ public:
             }
 
             if (has_icon_job) {
-                std::string save_err;
-                png_saver.SavePng(icon_job.image, icon_job.path, save_err);
+                try {
+                    std::lock_guard<std::mutex> fs_lk(icon_fs_mtx);
+                    if (icon_job.cache_gen == icon_cache_gen.load(std::memory_order_acquire)) {
+                        std::string save_err;
+                        png_saver.SavePng(icon_job.image, icon_job.path, save_err);
+                    }
+                } catch (...) {
+                }
                 continue;
             }
             if (!has_debug_job) continue;
 
+            try {
             const std::string ts = TimeStampFileCompact();
             const std::string backend_tag = job.used_dxgi ? "dxgi" : "gdi";
             const std::string stem = "hud_" + ts + "_" + backend_tag +
@@ -935,6 +946,8 @@ public:
                 debug_done_events.push_back(std::move(ev));
             }
             if (notify_hwnd) PostMessageW(notify_hwnd, kWmDebugSaveDone, 0, 0);
+            } catch (...) {
+            }
         }
     }
 
@@ -1061,7 +1074,8 @@ public:
                 }
             }
             if (added_any_icon) {
-                RefreshLoadoutSnapshot();
+                // Invalidate snapshot lazily; F8 scan / F9 auto-equip rebuilds it on demand without blocking the UI thread.
+                loadout_snapshot.reset();
             }
 
             if (cfg.pin_mission_sectors && !in_disruptor) {
@@ -1380,21 +1394,23 @@ public:
 
     int CountIconCacheFiles() const {
         std::error_code ec;
-        if (!std::filesystem::exists(icon_cache_dir, ec)) return 0;
+        if (!std::filesystem::exists(icon_cache_dir, ec) || ec) return 0;
         int n = 0;
-        for (const auto& e : std::filesystem::directory_iterator(icon_cache_dir, ec)) {
+        for (std::filesystem::directory_iterator it(icon_cache_dir, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code f_ec;
-            if (e.is_regular_file(f_ec) && !f_ec && e.path().extension() == L".png") ++n;
+            if (it->is_regular_file(f_ec) && !f_ec && it->path().extension() == L".png") ++n;
         }
         return n;
     }
 
+    // Caller holds debug_fs_mtx (or runs before background workers start).
     int CountDebugCaptureFiles() const {
         std::error_code ec;
-        if (!std::filesystem::exists(debug_capture_dir, ec)) return 0;
+        if (!std::filesystem::exists(debug_capture_dir, ec) || ec) return 0;
         int n = 0;
-        for (const auto& e : std::filesystem::directory_iterator(debug_capture_dir, ec)) {
-            if (e.is_regular_file(ec) && e.path().extension() == L".png") ++n;
+        for (std::filesystem::directory_iterator it(debug_capture_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code f_ec;
+            if (it->is_regular_file(f_ec) && !f_ec && it->path().extension() == L".png") ++n;
         }
         return n;
     }
@@ -1403,13 +1419,14 @@ public:
         std::lock_guard<std::mutex> fs_lk(debug_fs_mtx);
         int removed = 0;
         std::error_code ec;
-        if (!std::filesystem::exists(debug_capture_dir, ec)) return 0;
-        for (const auto& e : std::filesystem::directory_iterator(debug_capture_dir, ec)) {
-            if (!e.is_regular_file(ec)) continue;
-            const auto ext = e.path().extension();
+        if (!std::filesystem::exists(debug_capture_dir, ec) || ec) return 0;
+        for (std::filesystem::directory_iterator it(debug_capture_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code f_ec;
+            if (!it->is_regular_file(f_ec) || f_ec) continue;
+            const auto ext = it->path().extension();
             if (ext == L".png" || ext == L".json") {
                 std::error_code rm_ec;
-                if (std::filesystem::remove(e.path(), rm_ec) && !rm_ec && ext == L".png") {
+                if (std::filesystem::remove(it->path(), rm_ec) && !rm_ec && ext == L".png") {
                     ++removed;
                 }
             }
@@ -1418,15 +1435,17 @@ public:
         return removed;
     }
 
+    // Caller holds debug_fs_mtx.
     void PruneOldDebugCaptures(size_t max_keep) const {
         std::error_code ec;
-        if (!std::filesystem::exists(debug_capture_dir, ec)) return;
+        if (!std::filesystem::exists(debug_capture_dir, ec) || ec) return;
         std::vector<std::filesystem::path> pngs;
-        for (const auto& e : std::filesystem::directory_iterator(debug_capture_dir, ec)) {
-            if (e.is_regular_file(ec) && e.path().extension() == L".png") {
-                const std::wstring fn = e.path().filename().wstring();
+        for (std::filesystem::directory_iterator it(debug_capture_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code f_ec;
+            if (it->is_regular_file(f_ec) && !f_ec && it->path().extension() == L".png") {
+                const std::wstring fn = it->path().filename().wstring();
                 if (fn.rfind(L"hud_", 0) == 0) {
-                    pngs.push_back(e.path());
+                    pngs.push_back(it->path());
                 }
             }
         }
@@ -1941,6 +1960,7 @@ public:
             SaveConfigChecked(err);
         }
         if (cfg.loadout_equip_debug_captures) {
+            std::lock_guard<std::mutex> fs_lk(debug_fs_mtx);
             debug_capture_count = CountDebugCaptureFiles();
         }
         for (const auto& line : res.trace_lines) {
@@ -2040,7 +2060,7 @@ public:
         wiki_icon_count = loadout_rec.WikiIconCount();
         if (!res.fetched_icons.empty()) {
             overlay.ClearBitmapCache();
-            RefreshLoadoutSnapshot();
+            loadout_snapshot.reset();
         }
 
         if (res.ok) {
@@ -2592,15 +2612,21 @@ public:
                 }.dump());
                 PushStateToUi();
             } else if (type == "clear_icon_cache") {
+                icon_cache_gen.fetch_add(1, std::memory_order_acq_rel);
                 {
                     // Drain any queued async icon writes before deleting files so deleted PNGs are never resurrected.
                     std::lock_guard<std::mutex> lk(debug_worker_mtx);
                     icon_save_queue.clear();
                 }
-                const int removed = loadout_rec.ClearIconCache(icon_cache_dir);
-                RefreshLoadoutSnapshot();
+                int removed = 0;
+                {
+                    // Serialize with any in-flight icon PNG write in DebugSaveWorkerLoop.
+                    std::lock_guard<std::mutex> fs_lk(icon_fs_mtx);
+                    removed = loadout_rec.ClearIconCache(icon_cache_dir);
+                    cached_icon_count = CountIconCacheFiles();
+                }
+                loadout_snapshot.reset();
                 overlay.ClearBitmapCache();
-                cached_icon_count = CountIconCacheFiles();
                 cached_hud_items.clear();
                 cached_hud_tick = 0;
                 ResetMissionPins();
@@ -2911,7 +2937,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.RefreshDbSnapshot();
     app.cached_icon_count = app.loadout_rec.LoadIconCache(app.capturer, app.icon_cache_dir);
     app.wiki_icon_count = app.loadout_rec.LoadWikiIconCache(app.capturer, app.wiki_icons_dir);
-    app.RefreshLoadoutSnapshot();
+    app.loadout_snapshot.reset();
     app.debug_capture_count = app.CountDebugCaptureFiles();
 
     if (!app.overlay.Initialize(hinst, err)) {
@@ -3111,9 +3137,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             hinst, nullptr, app.html_path,
             [&](const std::string& json_utf8) { app.HandleWebMessage(json_utf8); },
             on_tray_or_cmd, err, app.SettingsWindowTitle())) {
+        // Disarm hooks and stop any started threads BEFORE showing modal MessageBoxW so hotkeys
+        // cannot spawn worker threads during the dialog and trigger std::terminate on early exit.
+        app.input.Shutdown();
+        app.StopNetworkThreads();
+        app.StopBackgroundWorkers();
         const std::string msg = std::string(app.Tr("设置窗口初始化失败: ", "Settings window initialization failed: ")) + err;
         MessageBoxW(nullptr, hd2::Utf8ToWide(msg).c_str(), app.TrW(L"HD2 战备轮盘", L"HD2 Stratagem Wheel"), MB_ICONERROR);
-        app.input.Shutdown();
         app.status_banner.Shutdown();
         app.crosshair.Shutdown();
         app.overlay.Shutdown();
@@ -3266,17 +3296,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
     if (fg_event_hook) UnhookWinEvent(fg_event_hook);
     g_fg_notify_hwnd.store(nullptr, std::memory_order_release);
+    app.CloseWheel(false, false);
     KillTimer(main_hwnd, kTimerMainTick);
     KillTimer(main_hwnd, kTimerHudPoll);
-    app.CloseWheel(false, false);
     app.status_banner.Hide();
     app.crosshair.Hide();
+    // Unhook input/gamepad and remove tray icon while main_hwnd is still valid, before joining workers.
+    app.input.Shutdown();
+    app.gamepad.Shutdown();
+    if (main_hwnd) {
+        SendMessageW(main_hwnd, WM_SETICON, ICON_BIG, 0);
+        SendMessageW(main_hwnd, WM_SETICON, ICON_SMALL, 0);
+    }
+    app.tray.Destroy();
     app.StopNetworkThreads();
     app.StopBackgroundWorkers();
     app.settings_wnd.Shutdown();
-    app.tray.Destroy();
-    app.gamepad.Shutdown();
-    app.input.Shutdown();
     app.status_banner.Shutdown();
     app.crosshair.Shutdown();
     app.overlay.Shutdown();

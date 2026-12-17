@@ -40,9 +40,12 @@ public:
                                      float height_ratio = 0.66f,
                                      CaptureBackend backend = CaptureBackend::GdiSafe);
 
-    // Captures full monitor/window (used for Loadout 4-slot screen scan).
+    // Captures full monitor/window (used for Loadout 4-slot screen scan & Hellpod Auto-Equip).
+    // When keep_buffer=true, reuses internal GDI/DXGI full-frame buffers across back-to-back captures
+    // (caller should invoke ReleaseGdiCache() / ReleaseDuplication() once the multi-frame sequence finishes).
     CaptureFrameResult CaptureFullFrame(HWND target_wnd,
-                                        CaptureBackend backend = CaptureBackend::GdiSafe);
+                                        CaptureBackend backend = CaptureBackend::GdiSafe,
+                                        bool keep_buffer = false);
 
     bool SavePng(const BgraImage& img, const std::filesystem::path& path, std::string& err_out);
     bool LoadPng(const std::filesystem::path& path, BgraImage& out_img, std::string& err_out);

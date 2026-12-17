@@ -14,6 +14,7 @@
 #include <objbase.h>
 #include <windows.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -252,6 +253,41 @@ void TestHd2SettingsParser() {
         "screen_resolution = [2560 1440]\n";
     const auto s2 = hd2::ParseHd2UserSettingsContent(sample_bl);
     CHECK(s2.found && !s2.IsExclusiveFullscreen() && s2.screen_w == 2560, "Borderless fullscreen OK");
+
+    // Verify per-account saves\*_user_settings.config hud_scale merge (picks most recently modified valid file).
+    const auto tmp_root = std::filesystem::temp_directory_path() / L"hd2_test_hd2_settings";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root / L"saves", ec);
+    {
+        std::ofstream(tmp_root / L"user_settings.config", std::ios::binary)
+            << "borderless_fullscreen = true\n"
+            << "hdr_enabled = true\n"
+            << "screen_resolution = [3840 2160]\n";
+        const auto old_save = tmp_root / L"saves" / L"1111aaaa_user_settings.config";
+        const auto new_save = tmp_root / L"saves" / L"2222bbbb_user_settings.config";
+        std::ofstream(old_save, std::ios::binary) << "hud_scale = 0.75\n";
+        std::ofstream(new_save, std::ios::binary) << "hud_scale = 1.25\n";
+        const auto now_ft = std::filesystem::file_time_type::clock::now();
+        std::filesystem::last_write_time(old_save, now_ft - std::chrono::seconds(120), ec);
+        std::filesystem::last_write_time(new_save, now_ft, ec);
+
+        const auto merged = hd2::ReadHd2UserSettingsFromDir(tmp_root);
+        CHECK(merged.found && merged.screen_w == 3840 && merged.screen_h == 2160 && merged.hdr_enabled,
+              "ReadHd2UserSettingsFromDir preserves main display settings");
+        CHECK(std::fabs(merged.hud_scale - 1.25f) < 0.01f,
+              "ReadHd2UserSettingsFromDir reads hud_scale from newest saves\\*_user_settings.config");
+    }
+
+    // Verify 0-byte user_settings.config does not falsely report found=true.
+    const auto empty_root = tmp_root / L"empty_case";
+    std::filesystem::create_directories(empty_root, ec);
+    {
+        std::ofstream(empty_root / L"user_settings.config", std::ios::binary);
+        const auto empty_cfg = hd2::ReadHd2UserSettingsFromDir(empty_root);
+        CHECK(!empty_cfg.found, "0-byte user_settings.config leaves found=false");
+    }
+    std::filesystem::remove_all(tmp_root, ec);
 }
 
 void TestHudRegressionSamples(const std::filesystem::path& repo_root, const hd2::StratagemDatabase& db) {
@@ -851,6 +887,30 @@ void TestMouseOpenKeySupport() {
         hd2::AppConfig loaded = hd2::DefaultConfig();
         hd2::ConfigFromJson(nlohmann::json{{"trigger_custom_vk", bad_vk}}, loaded);
         CHECK(loaded.trigger_custom_vk == VK_SPACE, "Invalid trigger_custom_vk falls back to VK_SPACE");
+    }
+
+    // ToggleCancelClose job acceptance: empty code allowed ONLY for TapToggleOpenKey.
+    {
+        hd2::MacroJob cancel_toggle{};
+        cancel_toggle.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
+        CHECK(hd2::InputEngine::ShouldAcceptMacroJob(cancel_toggle),
+              "Empty-code TapToggleOpenKey (ToggleCancelClose) job is accepted");
+
+        hd2::MacroJob empty_hold{};
+        empty_hold.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
+        CHECK(!hd2::InputEngine::ShouldAcceptMacroJob(empty_hold),
+              "Empty-code HoldOpenKeyDuring job is rejected");
+
+        hd2::MacroJob empty_open{};
+        empty_open.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+        CHECK(!hd2::InputEngine::ShouldAcceptMacroJob(empty_open),
+              "Empty-code NoneMenuAlreadyOpen job is rejected");
+
+        hd2::MacroJob normal_job{};
+        normal_job.code = {hd2::Direction::Up, hd2::Direction::Down};
+        normal_job.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
+        CHECK(hd2::InputEngine::ShouldAcceptMacroJob(normal_job),
+              "Non-empty direction macro job is accepted");
     }
 }
 

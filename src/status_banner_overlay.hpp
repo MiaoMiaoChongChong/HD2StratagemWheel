@@ -45,6 +45,7 @@ public:
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    bool CreateRenderTarget();
     bool EnsureBackbuffer(int width, int height);
     void ReleaseBackbuffer();
     bool EnsureTextFormats(float scale);

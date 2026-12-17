@@ -72,6 +72,16 @@ LRESULT CALLBACK StatusBannerOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LP
     }
 }
 
+bool StatusBannerOverlay::CreateRenderTarget() {
+    if (!d2d_factory_) return false;
+    rt_.Reset();
+    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    return SUCCEEDED(d2d_factory_->CreateDCRenderTarget(&props, &rt_));
+}
+
 bool StatusBannerOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
     hinst_ = hinst;
 
@@ -86,11 +96,7 @@ bool StatusBannerOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
         return false;
     }
 
-    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-    if (FAILED(d2d_factory_->CreateDCRenderTarget(&props, &rt_))) {
+    if (!CreateRenderTarget()) {
         err_out = "StatusBanner CreateDCRenderTarget failed";
         Shutdown();
         return false;
@@ -236,125 +242,144 @@ bool StatusBannerOverlay::EnsureTextFormats(float scale) {
 }
 
 bool StatusBannerOverlay::PaintToBackbuffer(const StatusBannerState& state, float scale) {
-    if (!rt_ || !mem_dc_ || !dib_bits_ || width_ <= 0 || height_ <= 0) return false;
+    if (!d2d_factory_ || !mem_dc_ || !dib_bits_ || width_ <= 0 || height_ <= 0) return false;
     if (!EnsureTextFormats(scale)) return false;
 
-    std::memset(dib_bits_, 0, static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u);
-
     const RECT bind_rc{0, 0, width_, height_};
-    if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!rt_ && !CreateRenderTarget()) return false;
 
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_bg;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_accent;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_border;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_badge_bg;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_text;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_muted;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_track;
+        std::memset(dib_bits_, 0, static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u);
 
-    if (FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(10.0f / 255.0f, 14.0f / 255.0f, 22.0f / 255.0f, 0.90f), &br_bg)) ||
-        FAILED(rt_->CreateSolidColorBrush(AccentColorFor(state.tone, 1.0f), &br_accent)) ||
-        FAILED(rt_->CreateSolidColorBrush(AccentColorFor(state.tone, 0.65f), &br_border)) ||
-        FAILED(rt_->CreateSolidColorBrush(AccentColorFor(state.tone, 0.16f), &br_badge_bg)) ||
-        FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.98f), &br_text)) ||
-        FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.68f, 0.74f, 0.84f, 0.95f), &br_muted)) ||
-        FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &br_track))) {
+        const HRESULT bind_hr = rt_->BindDC(mem_dc_, &bind_rc);
+        if (bind_hr == D2DERR_RECREATE_TARGET) {
+            if (!CreateRenderTarget()) return false;
+            continue;
+        }
+        if (FAILED(bind_hr)) return false;
+
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_bg;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_accent;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_border;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_badge_bg;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_text;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_muted;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_track;
+
+        if (FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(10.0f / 255.0f, 14.0f / 255.0f, 22.0f / 255.0f, 0.90f), &br_bg)) ||
+            FAILED(rt_->CreateSolidColorBrush(AccentColorFor(state.tone, 1.0f), &br_accent)) ||
+            FAILED(rt_->CreateSolidColorBrush(AccentColorFor(state.tone, 0.65f), &br_border)) ||
+            FAILED(rt_->CreateSolidColorBrush(AccentColorFor(state.tone, 0.16f), &br_badge_bg)) ||
+            FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.98f), &br_text)) ||
+            FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(0.68f, 0.74f, 0.84f, 0.95f), &br_muted)) ||
+            FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &br_track))) {
+            if (attempt == 0 && CreateRenderTarget()) continue;
+            return false;
+        }
+
+        const float fw = static_cast<float>(width_);
+        const float fh = static_cast<float>(height_);
+        const float pad = 3.0f * scale;
+        const float radius = 8.0f * scale;
+        const float accent_w = 5.0f * scale;
+
+        rt_->BeginDraw();
+        rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+        // Card background + tactical border
+        const D2D1_ROUNDED_RECT card = D2D1::RoundedRect(
+            D2D1::RectF(pad, pad, fw - pad, fh - pad), radius, radius);
+        rt_->FillRoundedRectangle(card, br_bg.Get());
+        rt_->DrawRoundedRectangle(card, br_border.Get(), std::max(1.25f, 1.5f * scale));
+
+        // Left vertical tactical accent stripe
+        const D2D1_ROUNDED_RECT stripe = D2D1::RoundedRect(
+            D2D1::RectF(pad + 6.0f * scale, pad + 10.0f * scale,
+                        pad + 6.0f * scale + accent_w, fh - pad - 14.0f * scale),
+            accent_w * 0.5f, accent_w * 0.5f);
+        rt_->FillRoundedRectangle(stripe, br_accent.Get());
+
+        const float content_l = pad + 18.0f * scale + accent_w;
+        const float content_r = fw - pad - 16.0f * scale;
+
+        // Optional step badge ("2 / 4") in top-right corner
+        float title_r = content_r;
+        if (state.step_total > 0) {
+            const float badge_w = 64.0f * scale;
+            const float badge_h = 26.0f * scale;
+            const D2D1_RECT_F badge_rc = D2D1::RectF(
+                content_r - badge_w, pad + 10.0f * scale,
+                content_r, pad + 10.0f * scale + badge_h);
+            const D2D1_ROUNDED_RECT badge_rr = D2D1::RoundedRect(badge_rc, 5.0f * scale, 5.0f * scale);
+            rt_->FillRoundedRectangle(badge_rr, br_badge_bg.Get());
+            rt_->DrawRoundedRectangle(badge_rr, br_border.Get(), 1.0f);
+
+            const std::wstring badge_txt = std::to_wstring(std::clamp(state.step_done, 0, state.step_total)) +
+                                           L" / " + std::to_wstring(state.step_total);
+            rt_->DrawTextW(badge_txt.c_str(), static_cast<UINT32>(badge_txt.size()),
+                           fmt_badge_.Get(), badge_rc, br_accent.Get());
+            title_r = badge_rc.left - 10.0f * scale;
+        }
+
+        // Top headline (bold warning / result)
+        const D2D1_RECT_F title_rc = D2D1::RectF(
+            content_l, pad + 8.0f * scale, title_r, pad + 38.0f * scale);
+        rt_->DrawTextW(state.title.c_str(), static_cast<UINT32>(state.title.size()),
+                       fmt_title_.Get(), title_rc, br_accent.Get());
+
+        // Bottom detail line + right-aligned cancel hint
+        const float detail_top = pad + 40.0f * scale;
+        const float detail_bot = fh - pad - 14.0f * scale;
+        float detail_r = content_r;
+        if (!state.cancel_hint.empty()) {
+            const float hint_w = std::min((content_r - content_l) * 0.44f, 215.0f * scale);
+            const D2D1_RECT_F hint_rc = D2D1::RectF(content_r - hint_w, detail_top, content_r, detail_bot);
+            rt_->DrawTextW(state.cancel_hint.c_str(), static_cast<UINT32>(state.cancel_hint.size()),
+                           fmt_hint_.Get(), hint_rc, br_muted.Get());
+            detail_r = hint_rc.left - 10.0f * scale;
+        }
+        if (!state.detail.empty() && detail_r > content_l + 20.0f) {
+            const D2D1_RECT_F detail_rc = D2D1::RectF(content_l, detail_top, detail_r, detail_bot);
+            rt_->DrawTextW(state.detail.c_str(), static_cast<UINT32>(state.detail.size()),
+                           fmt_detail_.Get(), detail_rc, br_text.Get());
+        }
+
+        // Bottom thin progress track + fill bar
+        const float bar_h = std::max(3.0f, 3.5f * scale);
+        const float bar_y = fh - pad - 7.0f * scale;
+        const D2D1_ROUNDED_RECT track_rr = D2D1::RoundedRect(
+            D2D1::RectF(content_l, bar_y, content_r, bar_y + bar_h), bar_h * 0.5f, bar_h * 0.5f);
+        rt_->FillRoundedRectangle(track_rr, br_track.Get());
+
+        float frac = 0.0f;
+        if (state.tone == StatusBannerTone::Success) {
+            frac = 1.0f;
+        } else if (state.step_total > 0) {
+            // Keep a minimal active sliver (12%) at 0/N so the player immediately sees activity.
+            frac = std::clamp(static_cast<float>(state.step_done) / static_cast<float>(state.step_total),
+                              (state.tone == StatusBannerTone::Active) ? 0.12f : 0.0f, 1.0f);
+        }
+        if (frac > 0.001f) {
+            const float fill_r = content_l + (content_r - content_l) * frac;
+            const D2D1_ROUNDED_RECT fill_rr = D2D1::RoundedRect(
+                D2D1::RectF(content_l, bar_y, std::max(content_l + bar_h, fill_r), bar_y + bar_h),
+                bar_h * 0.5f, bar_h * 0.5f);
+            rt_->FillRoundedRectangle(fill_rr, br_accent.Get());
+        }
+
+        const HRESULT end_hr = rt_->EndDraw();
+        if (SUCCEEDED(end_hr)) {
+            return true;
+        }
+        if (end_hr == D2DERR_RECREATE_TARGET) {
+            if (!CreateRenderTarget()) return false;
+            continue;
+        }
         return false;
     }
-
-    const float fw = static_cast<float>(width_);
-    const float fh = static_cast<float>(height_);
-    const float pad = 3.0f * scale;
-    const float radius = 8.0f * scale;
-    const float accent_w = 5.0f * scale;
-
-    rt_->BeginDraw();
-    rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-    // Card background + tactical border
-    const D2D1_ROUNDED_RECT card = D2D1::RoundedRect(
-        D2D1::RectF(pad, pad, fw - pad, fh - pad), radius, radius);
-    rt_->FillRoundedRectangle(card, br_bg.Get());
-    rt_->DrawRoundedRectangle(card, br_border.Get(), std::max(1.25f, 1.5f * scale));
-
-    // Left vertical tactical accent stripe
-    const D2D1_ROUNDED_RECT stripe = D2D1::RoundedRect(
-        D2D1::RectF(pad + 6.0f * scale, pad + 10.0f * scale,
-                    pad + 6.0f * scale + accent_w, fh - pad - 14.0f * scale),
-        accent_w * 0.5f, accent_w * 0.5f);
-    rt_->FillRoundedRectangle(stripe, br_accent.Get());
-
-    const float content_l = pad + 18.0f * scale + accent_w;
-    const float content_r = fw - pad - 16.0f * scale;
-
-    // Optional step badge ("2 / 4") in top-right corner
-    float title_r = content_r;
-    if (state.step_total > 0) {
-        const float badge_w = 64.0f * scale;
-        const float badge_h = 26.0f * scale;
-        const D2D1_RECT_F badge_rc = D2D1::RectF(
-            content_r - badge_w, pad + 10.0f * scale,
-            content_r, pad + 10.0f * scale + badge_h);
-        const D2D1_ROUNDED_RECT badge_rr = D2D1::RoundedRect(badge_rc, 5.0f * scale, 5.0f * scale);
-        rt_->FillRoundedRectangle(badge_rr, br_badge_bg.Get());
-        rt_->DrawRoundedRectangle(badge_rr, br_border.Get(), 1.0f);
-
-        const std::wstring badge_txt = std::to_wstring(std::clamp(state.step_done, 0, state.step_total)) +
-                                       L" / " + std::to_wstring(state.step_total);
-        rt_->DrawTextW(badge_txt.c_str(), static_cast<UINT32>(badge_txt.size()),
-                       fmt_badge_.Get(), badge_rc, br_accent.Get());
-        title_r = badge_rc.left - 10.0f * scale;
-    }
-
-    // Top headline (bold warning / result)
-    const D2D1_RECT_F title_rc = D2D1::RectF(
-        content_l, pad + 8.0f * scale, title_r, pad + 38.0f * scale);
-    rt_->DrawTextW(state.title.c_str(), static_cast<UINT32>(state.title.size()),
-                   fmt_title_.Get(), title_rc, br_accent.Get());
-
-    // Bottom detail line + right-aligned cancel hint
-    const float detail_top = pad + 40.0f * scale;
-    const float detail_bot = fh - pad - 14.0f * scale;
-    float detail_r = content_r;
-    if (!state.cancel_hint.empty()) {
-        const float hint_w = std::min((content_r - content_l) * 0.44f, 215.0f * scale);
-        const D2D1_RECT_F hint_rc = D2D1::RectF(content_r - hint_w, detail_top, content_r, detail_bot);
-        rt_->DrawTextW(state.cancel_hint.c_str(), static_cast<UINT32>(state.cancel_hint.size()),
-                       fmt_hint_.Get(), hint_rc, br_muted.Get());
-        detail_r = hint_rc.left - 10.0f * scale;
-    }
-    if (!state.detail.empty() && detail_r > content_l + 20.0f) {
-        const D2D1_RECT_F detail_rc = D2D1::RectF(content_l, detail_top, detail_r, detail_bot);
-        rt_->DrawTextW(state.detail.c_str(), static_cast<UINT32>(state.detail.size()),
-                       fmt_detail_.Get(), detail_rc, br_text.Get());
-    }
-
-    // Bottom thin progress track + fill bar
-    const float bar_h = std::max(3.0f, 3.5f * scale);
-    const float bar_y = fh - pad - 7.0f * scale;
-    const D2D1_ROUNDED_RECT track_rr = D2D1::RoundedRect(
-        D2D1::RectF(content_l, bar_y, content_r, bar_y + bar_h), bar_h * 0.5f, bar_h * 0.5f);
-    rt_->FillRoundedRectangle(track_rr, br_track.Get());
-
-    float frac = 0.0f;
-    if (state.tone == StatusBannerTone::Success) {
-        frac = 1.0f;
-    } else if (state.step_total > 0) {
-        // Keep a minimal active sliver (12%) at 0/N so the player immediately sees activity.
-        frac = std::clamp(static_cast<float>(state.step_done) / static_cast<float>(state.step_total),
-                          (state.tone == StatusBannerTone::Active) ? 0.12f : 0.0f, 1.0f);
-    }
-    if (frac > 0.001f) {
-        const float fill_r = content_l + (content_r - content_l) * frac;
-        const D2D1_ROUNDED_RECT fill_rr = D2D1::RoundedRect(
-            D2D1::RectF(content_l, bar_y, std::max(content_l + bar_h, fill_r), bar_y + bar_h),
-            bar_h * 0.5f, bar_h * 0.5f);
-        rt_->FillRoundedRectangle(fill_rr, br_accent.Get());
-    }
-
-    return SUCCEEDED(rt_->EndDraw());
+    return false;
 }
 
 bool StatusBannerOverlay::Show(HWND ref_wnd, const StatusBannerState& state) {

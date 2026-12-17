@@ -90,6 +90,7 @@ public:
     // Constructs a Win32 INPUT_MOUSE packet for bindable mouse buttons (MMB / X1 / X2).
     static bool BuildMouseButtonInput(UINT btn_vk, bool button_up, INPUT& out_input) noexcept;
     static bool MatchesMouseConfirmTrigger(TriggerMode tm, UINT custom_vk, UINT btn_vk) noexcept;
+    static bool ShouldAcceptMacroJob(const MacroJob& job) noexcept;
 
 private:
     struct MacroDonePayload {
