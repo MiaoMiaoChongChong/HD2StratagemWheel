@@ -1745,8 +1745,19 @@ public:
                     st.deadzone_hint = TrW(L"滑动选择战备\n点中心或关闭取消", L"Move to select\nClick center to cancel");
                     break;
                 case hd2::TriggerMode::CustomKey:
-                    st.hint_text = TrW(L"滑动选区 · 按确认键呼叫", L"Move to select · Press confirm key");
-                    st.deadzone_hint = TrW(L"滑动选择战备\n关闭轮盘取消", L"Move to select\nClose wheel to cancel");
+                    if (cfg.trigger_custom_vk == VK_MBUTTON) {
+                        st.hint_text = TrW(L"滑动选区 · 点中键呼叫", L"Move to select · Middle click to call");
+                        st.deadzone_hint = TrW(L"滑动选择战备\n点中键或关闭取消", L"Move to select\nClick center to cancel");
+                    } else if (cfg.trigger_custom_vk == VK_XBUTTON1) {
+                        st.hint_text = TrW(L"滑动选区 · 点侧键X1呼叫", L"Move to select · Click Mouse X1");
+                        st.deadzone_hint = TrW(L"滑动选择战备\n点中心或关闭取消", L"Move to select\nClick center to cancel");
+                    } else if (cfg.trigger_custom_vk == VK_XBUTTON2) {
+                        st.hint_text = TrW(L"滑动选区 · 点侧键X2呼叫", L"Move to select · Click Mouse X2");
+                        st.deadzone_hint = TrW(L"滑动选择战备\n点中心或关闭取消", L"Move to select\nClick center to cancel");
+                    } else {
+                        st.hint_text = TrW(L"滑动选区 · 按确认键呼叫", L"Move to select · Press confirm key");
+                        st.deadzone_hint = TrW(L"滑动选择战备\n关闭轮盘取消", L"Move to select\nClose wheel to cancel");
+                    }
                     break;
             }
         }

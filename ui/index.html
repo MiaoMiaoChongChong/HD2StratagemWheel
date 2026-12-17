@@ -991,9 +991,9 @@
         <div class="row">
           <div class="row-label">
             <div class="name" data-i18n="openKeyName">战备栏呼出键（与游戏内设置保持一致）</div>
-            <div class="sub" data-i18n="openKeySub">点击右侧按钮后按下键盘任意键录制，默认 Left Ctrl</div>
+            <div class="sub" data-i18n="openKeySub">点击右侧按钮后按下键盘任意键或鼠标侧键/中键录制，默认 Left Ctrl</div>
           </div>
-          <button id="btnOpenKey" class="key-btn" onclick="startRecordKey('open_key_vk', this)">LCtrl</button>
+          <button id="btnOpenKey" class="key-btn" onclick="startRecordKey('open_key_vk', this, -1, true)">LCtrl</button>
         </div>
         <div class="row">
           <div class="row-label">
@@ -1023,9 +1023,9 @@
         <div id="rowCustomTriggerKey" class="row" style="display:none;">
           <div class="row-label">
             <div class="name" data-i18n="customTriggerName">自定义确认按键</div>
-            <div class="sub" data-i18n="customTriggerSub">滑向轮盘扇区后按下该键立即呼叫</div>
+            <div class="sub" data-i18n="customTriggerSub">滑向轮盘扇区后按下该键立即呼叫（支持键盘按键或鼠标侧键/中键）</div>
           </div>
-          <button id="btnCustomTriggerKey" class="key-btn" onclick="startRecordKey('trigger_custom_vk', this)">Space</button>
+          <button id="btnCustomTriggerKey" class="key-btn" onclick="startRecordKey('trigger_custom_vk', this, -1, true)">Space</button>
         </div>
         <div class="row">
           <div class="row-label">
@@ -1742,7 +1742,7 @@ const I18N = {
     langRowSub: "默认简体中文；切换后立即保存并同步更新设置面板、轮盘浮层与系统托盘",
     openCardTitle: "呼出键与触发时机（完全适配不同玩家习惯）",
     openKeyName: "战备栏呼出键（与游戏内设置保持一致）",
-    openKeySub: "点击右侧按钮后按下键盘任意键录制，默认 Left Ctrl",
+    openKeySub: "点击右侧按钮后按下键盘任意键或鼠标侧键/中键录制，默认 Left Ctrl",
     openBehaviorName: "呼出键操作模式",
     openBehaviorSub: "与游戏内「按住 / 切换」战备栏设置对应",
     optHold: "长按呼出（松开关闭）",
@@ -1757,7 +1757,7 @@ const I18N = {
     optTrig5: "滑向目标 + 点击鼠标侧键 X2",
     optTrig6: "滑向目标 + 按下自定义确认键",
     customTriggerName: "自定义确认按键",
-    customTriggerSub: "滑向轮盘扇区后按下该键立即呼叫",
+    customTriggerSub: "滑向轮盘扇区后按下该键立即呼叫（支持键盘按键或鼠标侧键/中键）",
     repeatLastKeyName: "一键重呼上一个战备热键（可选 · 默认不绑定）",
     repeatLastKeySub: "默认置空不生效；绑定后可一键重搓最近呼叫的战备（如连发飞鹰扫射），支持键盘或鼠标侧键，随时可清空",
     btnClearKey: "清空",
@@ -1869,6 +1869,7 @@ const I18N = {
 
     conflictBannerTitle: "热键冲突：",
     conflictOpenKey: "战备呼出键",
+    conflictMouseTrigger: "轮盘确认键",
     conflictCustomTrigger: "自定义确认键",
     conflictRepeatLast: "一键重呼热键",
     conflictLoadoutScan: "备战扫描热键",
@@ -2101,7 +2102,7 @@ const I18N = {
     langRowSub: "Default is Simplified Chinese. Changes save immediately and update this panel, the wheel overlay, and the system tray.",
     openCardTitle: "Open Key & Confirm Trigger",
     openKeyName: "Stratagem Open Key (match your in-game binding)",
-    openKeySub: "Click the button and press any keyboard key to bind (default: Left Ctrl)",
+    openKeySub: "Click the button and press any keyboard key or mouse side/middle button to bind (default: Left Ctrl)",
     openBehaviorName: "Open Key Input Mode",
     openBehaviorSub: "Match your in-game Hold / Toggle stratagem list setting",
     optHold: "Hold (release to close)",
@@ -2116,7 +2117,7 @@ const I18N = {
     optTrig5: "Aim + Mouse Side Button X2",
     optTrig6: "Aim + press custom confirm key",
     customTriggerName: "Custom Confirm Key",
-    customTriggerSub: "Move to a wheel sector and press this key to call immediately",
+    customTriggerSub: "Move to a wheel sector and press this key to call immediately (supports keyboard or mouse side/middle buttons)",
     repeatLastKeyName: "Repeat Last Stratagem Hotkey (Optional · Unbound by default)",
     repeatLastKeySub: "Inactive when empty. Bind a keyboard or mouse side button to re-call your last stratagem (great for Strafing Run / EAT); clear anytime",
     btnClearKey: "Clear",
@@ -2228,6 +2229,7 @@ const I18N = {
 
     conflictBannerTitle: "Hotkey conflict: ",
     conflictOpenKey: "Stratagem Open Key",
+    conflictMouseTrigger: "Wheel Confirm Trigger",
     conflictCustomTrigger: "Custom Confirm Key",
     conflictRepeatLast: "Repeat Last Hotkey",
     conflictLoadoutScan: "Loadout Scan Hotkey",
@@ -2635,7 +2637,13 @@ function refreshHotkeyConflicts() {
   };
 
   addBinding(c.open_key_vk, d.conflictOpenKey);
-  if (triggerMode === 6) {
+  if (triggerMode === 3) {
+    addBinding(4, d.conflictMouseTrigger);
+  } else if (triggerMode === 4) {
+    addBinding(5, d.conflictMouseTrigger);
+  } else if (triggerMode === 5) {
+    addBinding(6, d.conflictMouseTrigger);
+  } else if (triggerMode === 6) {
     addBinding(c.trigger_custom_vk || 32, d.conflictCustomTrigger);
   }
   addBinding(c.repeat_last_hotkey_vk, d.conflictRepeatLast);
@@ -2953,8 +2961,25 @@ window.addEventListener("mousedown", (e) => {
   if (!recordingTarget || !recordingTarget.allowMouse) return;
   if (e.button === 1 || e.button === 3 || e.button === 4) {
     e.preventDefault();
+    e.stopPropagation();
     const map = {1: 4, 3: 5, 4: 6};
     finishRecord(map[e.button]);
+  }
+}, true);
+
+window.addEventListener("mouseup", (e) => {
+  if (e.button === 3 || e.button === 4) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
+
+window.addEventListener("auxclick", (e) => {
+  if (e.button === 1 || e.button === 3 || e.button === 4) {
+    if (recordingTarget || e.button === 3 || e.button === 4) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   }
 }, true);
 

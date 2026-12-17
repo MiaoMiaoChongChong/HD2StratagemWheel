@@ -24,6 +24,7 @@ constexpr UINT kWmMacroDone = WM_APP + 17;
 
 constexpr uint64_t kConfirmUpSwallowTimeoutMs = 2000u;
 constexpr uint64_t kLlRawConfirmDedupMs = 50u;
+constexpr uint64_t kLlRawOpenDedupMs = 120u;
 constexpr uint64_t kFgFailureCacheTtlMs = 500u;
 
 struct HighResTimerScope {
@@ -133,12 +134,25 @@ bool DecodeMouseButtonMsg(WPARAM wp, DWORD mouse_data, UINT& out_vk, bool& out_d
     }
 }
 
-bool MatchesMouseConfirmTrigger(TriggerMode tm, UINT btn_vk) noexcept {
-    return (tm == TriggerMode::MouseLeft && btn_vk == VK_LBUTTON) ||
-           (tm == TriggerMode::MouseRight && btn_vk == VK_RBUTTON) ||
-           (tm == TriggerMode::MouseMiddle && btn_vk == VK_MBUTTON) ||
-           (tm == TriggerMode::MouseX1 && btn_vk == VK_XBUTTON1) ||
-           (tm == TriggerMode::MouseX2 && btn_vk == VK_XBUTTON2);
+bool DecodeRawMouseOpenFlags(USHORT bf, UINT open_vk, bool& out_down, bool& out_up) noexcept {
+    out_down = false;
+    out_up = false;
+    switch (open_vk) {
+        case VK_MBUTTON:
+            out_down = (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0;
+            out_up = (bf & RI_MOUSE_MIDDLE_BUTTON_UP) != 0;
+            return out_down || out_up;
+        case VK_XBUTTON1:
+            out_down = (bf & RI_MOUSE_BUTTON_4_DOWN) != 0;
+            out_up = (bf & RI_MOUSE_BUTTON_4_UP) != 0;
+            return out_down || out_up;
+        case VK_XBUTTON2:
+            out_down = (bf & RI_MOUSE_BUTTON_5_DOWN) != 0;
+            out_up = (bf & RI_MOUSE_BUTTON_5_UP) != 0;
+            return out_down || out_up;
+        default:
+            return false;
+    }
 }
 
 std::wstring BasenameLower(std::wstring_view full_path) {
@@ -347,6 +361,7 @@ void InputEngine::Shutdown() {
     swallowed_mouse_confirm_btn_.store(0, std::memory_order_release);
     swallowed_mouse_confirm_tick_ms_.store(0, std::memory_order_release);
     last_ll_confirm_tick_ms_.store(0, std::memory_order_release);
+    last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
     last_confirmed_gen_ = 0;
     ResetTransientKeyStates();
 
@@ -384,9 +399,13 @@ void InputEngine::Shutdown() {
 void InputEngine::ApplyConfig(const AppConfig& cfg) {
     // Only reset a *_key_down_ flag when its bound VK actually changed, so saving config
     // or toggling crosshair while holding a key never clobbers its held edge state.
-    const UINT next_open_vk = cfg.open_key_vk ? cfg.open_key_vk : VK_LCONTROL;
+    const UINT next_open_vk =
+        (cfg.open_key_vk != 0 && cfg.open_key_vk != VK_LBUTTON && cfg.open_key_vk != VK_RBUTTON)
+            ? cfg.open_key_vk
+            : VK_LCONTROL;
     if (open_key_vk_.exchange(next_open_vk, std::memory_order_acq_rel) != next_open_vk) {
         open_key_down_.store(false, std::memory_order_release);
+        last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
     }
     if (loadout_scan_vk_.exchange(cfg.loadout_scan_hotkey_vk, std::memory_order_acq_rel) != cfg.loadout_scan_hotkey_vk) {
         loadout_key_down_.store(false, std::memory_order_release);
@@ -426,6 +445,7 @@ void InputEngine::ResetTransientKeyStates() {
     }
     swallowed_custom_confirm_vk_.store(0, std::memory_order_release);
     swallowed_mouse_confirm_btn_.store(0, std::memory_order_release);
+    last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
 }
 
 void InputEngine::SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom_vk, uint64_t max_duration_ms) {
@@ -533,9 +553,11 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
     if (bf == 0) return;
 
     const uint64_t now = GetTickCount64();
+    const UINT open_vk = open_key_vk_.load(std::memory_order_relaxed);
     const bool gate_active = wheel_gate_active_.load(std::memory_order_acquire) &&
                              now < wheel_gate_deadline_ms_.load(std::memory_order_acquire);
     const auto gate_tm = static_cast<TriggerMode>(wheel_trigger_mode_.load(std::memory_order_relaxed));
+    const UINT gate_custom_vk = wheel_custom_vk_.load(std::memory_order_relaxed);
 
     const UINT recent_sw_btn = swallowed_mouse_confirm_btn_.load(std::memory_order_acquire);
     const uint64_t recent_sw_tick = swallowed_mouse_confirm_tick_ms_.load(std::memory_order_acquire);
@@ -545,7 +567,7 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
         if ((bf & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0) {
             // Suppress AimOnly crosshair flash when RMB is being used to confirm the wheel.
             const bool suppress_rmb =
-                (gate_active && gate_tm == TriggerMode::MouseRight) ||
+                (gate_active && MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_RBUTTON)) ||
                 (recent_sw_fresh && recent_sw_btn == VK_RBUTTON);
             if (!suppress_rmb) {
                 cb_.on_aim_mouse_event(AimMouseEvent::RmbDown);
@@ -556,10 +578,29 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
         }
         if ((bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 && crosshair_hide_on_mmb_.load(std::memory_order_relaxed)) {
             const bool suppress_mmb =
-                (gate_active && gate_tm == TriggerMode::MouseMiddle) ||
-                (recent_sw_fresh && recent_sw_btn == VK_MBUTTON);
+                (gate_active && MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_MBUTTON)) ||
+                (recent_sw_fresh && recent_sw_btn == VK_MBUTTON) ||
+                (open_vk == VK_MBUTTON);
             if (!suppress_mmb) {
                 cb_.on_aim_mouse_event(AimMouseEvent::MmbDown);
+            }
+        }
+    }
+
+    // Raw Input fallback for open_key_vk bound to MMB / X1 / X2 if GameGuard ever filters WH_MOUSE_LL.
+    // Ignore SendInput-injected mouse packets (hDevice == nullptr) and yield whenever WH_MOUSE_LL recently fired.
+    if (IsBindableMouseButtonVk(open_vk) && raw->header.hDevice != nullptr) {
+        bool raw_open_down = false;
+        bool raw_open_up = false;
+        if (DecodeRawMouseOpenFlags(bf, open_vk, raw_open_down, raw_open_up)) {
+            const uint64_t ll_open_tick = last_ll_mouse_open_tick_ms_.load(std::memory_order_acquire);
+            if (!WithinMs(now, ll_open_tick, kLlRawOpenDedupMs)) {
+                if (raw_open_down && !open_key_down_.exchange(true, std::memory_order_acq_rel)) {
+                    if (cb_.on_open_key_edge) cb_.on_open_key_edge(true);
+                }
+                if (raw_open_up && open_key_down_.exchange(false, std::memory_order_acq_rel)) {
+                    if (cb_.on_open_key_edge) cb_.on_open_key_edge(false);
+                }
             }
         }
     }
@@ -567,11 +608,11 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
     if (gate_active) {
         // Raw Input fallback for mouse confirm clicks if GameGuard ever filters WH_MOUSE_LL.
         const bool raw_confirm_hit =
-            (gate_tm == TriggerMode::MouseLeft && (bf & RI_MOUSE_LEFT_BUTTON_DOWN) != 0) ||
-            (gate_tm == TriggerMode::MouseRight && (bf & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0) ||
-            (gate_tm == TriggerMode::MouseMiddle && (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0) ||
-            (gate_tm == TriggerMode::MouseX1 && (bf & RI_MOUSE_BUTTON_4_DOWN) != 0) ||
-            (gate_tm == TriggerMode::MouseX2 && (bf & RI_MOUSE_BUTTON_5_DOWN) != 0);
+            (MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_LBUTTON) && (bf & RI_MOUSE_LEFT_BUTTON_DOWN) != 0) ||
+            (MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_RBUTTON) && (bf & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0) ||
+            (MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_MBUTTON) && open_vk != VK_MBUTTON && (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0) ||
+            (MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_XBUTTON1) && open_vk != VK_XBUTTON1 && (bf & RI_MOUSE_BUTTON_4_DOWN) != 0) ||
+            (MatchesMouseConfirmTrigger(gate_tm, gate_custom_vk, VK_XBUTTON2) && open_vk != VK_XBUTTON2 && (bf & RI_MOUSE_BUTTON_5_DOWN) != 0);
         if (raw_confirm_hit && cb_.on_wheel_confirm_trigger) {
             const uint64_t ll_tick = last_ll_confirm_tick_ms_.load(std::memory_order_acquire);
             const uint32_t gen = wheel_gate_gen_.load(std::memory_order_acquire);
@@ -584,6 +625,7 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
     } else {
         // Map Raw Input button-down flags to VK for non-swallowed hotkeys (MMB / X1 / X2).
         auto dispatch_mouse_vk = [&](UINT btn_vk) {
+            if (btn_vk == open_vk) return;
             if (recent_sw_fresh && recent_sw_btn == btn_vk) return;
             const UINT ch_vk = crosshair_toggle_vk_.load(std::memory_order_relaxed);
             if (ch_vk != 0 && btn_vk == ch_vk && cb_.on_crosshair_toggle_hotkey) {
@@ -630,13 +672,41 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
                             return 1;
                         }
                     }
+                }
+
+                // Open-wheel key bound to mouse button (MMB / X1 / X2) — normally never swallowed so game
+                // opens/closes its list naturally; ONLY defer an early physical UP while a Hold+Click-Confirm
+                // macro is mid-sequence so releasing the side button right after clicking doesn't cut it off.
+                const UINT open_vk = self->open_key_vk_.load(std::memory_order_relaxed);
+                if (IsBindableMouseButtonVk(open_vk) && btn_vk == open_vk) {
+                    self->last_ll_mouse_open_tick_ms_.store(GetTickCount64(), std::memory_order_release);
+                    if (is_down) {
+                        self->hold_guard_state_.fetch_and(~kHoldGuardSwallowedUp, std::memory_order_acq_rel);
+                        if (!self->open_key_down_.exchange(true, std::memory_order_acq_rel)) {
+                            PostMessageW(self->msg_hwnd_, kWmOpenKey, 1, 0);
+                        }
+                    } else if (is_up) {
+                        const bool was_down = self->open_key_down_.exchange(false, std::memory_order_acq_rel);
+                        uint32_t st = self->hold_guard_state_.load(std::memory_order_acquire);
+                        while ((st & kHoldGuardActive) != 0) {
+                            if (self->hold_guard_state_.compare_exchange_weak(
+                                    st, st | kHoldGuardSwallowedUp,
+                                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                return 1;
+                            }
+                        }
+                        if (was_down) {
+                            PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
+                        }
+                    }
                 } else if (is_down && self->wheel_gate_active_.load(std::memory_order_acquire)) {
                     // Surgical swallow ONLY for the configured wheel-confirm mouse button while wheel is open.
                     const uint64_t now = GetTickCount64();
                     if (now < self->wheel_gate_deadline_ms_.load(std::memory_order_acquire)) {
                         const auto tm = static_cast<TriggerMode>(
                             self->wheel_trigger_mode_.load(std::memory_order_relaxed));
-                        if (MatchesMouseConfirmTrigger(tm, btn_vk)) {
+                        const UINT custom_vk = self->wheel_custom_vk_.load(std::memory_order_relaxed);
+                        if (MatchesMouseConfirmTrigger(tm, custom_vk, btn_vk)) {
                             self->swallowed_mouse_confirm_tick_ms_.store(now, std::memory_order_release);
                             self->swallowed_mouse_confirm_btn_.store(btn_vk, std::memory_order_release);
                             self->last_ll_confirm_tick_ms_.store(now, std::memory_order_release);
@@ -786,6 +856,38 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
+bool InputEngine::MatchesMouseConfirmTrigger(TriggerMode tm, UINT custom_vk, UINT btn_vk) noexcept {
+    if (tm == TriggerMode::CustomKey) {
+        return IsBindableMouseButtonVk(custom_vk) && btn_vk == custom_vk;
+    }
+    return (tm == TriggerMode::MouseLeft && btn_vk == VK_LBUTTON) ||
+           (tm == TriggerMode::MouseRight && btn_vk == VK_RBUTTON) ||
+           (tm == TriggerMode::MouseMiddle && btn_vk == VK_MBUTTON) ||
+           (tm == TriggerMode::MouseX1 && btn_vk == VK_XBUTTON1) ||
+           (tm == TriggerMode::MouseX2 && btn_vk == VK_XBUTTON2);
+}
+
+bool InputEngine::BuildMouseButtonInput(UINT btn_vk, bool button_up, INPUT& out_input) noexcept {
+    out_input = {};
+    out_input.type = INPUT_MOUSE;
+    switch (btn_vk) {
+        case VK_MBUTTON:
+            out_input.mi.dwFlags = button_up ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_MIDDLEDOWN;
+            return true;
+        case VK_XBUTTON1:
+            out_input.mi.dwFlags = button_up ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+            out_input.mi.mouseData = XBUTTON1;
+            return true;
+        case VK_XBUTTON2:
+            out_input.mi.dwFlags = button_up ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+            out_input.mi.mouseData = XBUTTON2;
+            return true;
+        default:
+            out_input = {};
+            return false;
+    }
+}
+
 bool InputEngine::SendHardwareKey(const HardwareScanKey& hk, bool key_up, DWORD& err_out) {
     if (hk.scan_code == 0) {
         err_out = ERROR_INVALID_PARAMETER;
@@ -803,6 +905,26 @@ bool InputEngine::SendHardwareKey(const HardwareScanKey& hk, bool key_up, DWORD&
         return false;
     }
     return true;
+}
+
+bool InputEngine::SendMouseButton(UINT btn_vk, bool button_up, DWORD& err_out) {
+    INPUT in{};
+    if (!BuildMouseButtonInput(btn_vk, button_up, in)) {
+        err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    if (SendInput(1, &in, sizeof(INPUT)) != 1) {
+        err_out = GetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool InputEngine::SendOpenKey(UINT open_vk, const HardwareScanKey& open_hk, bool key_up, DWORD& err_out) {
+    if (IsBindableMouseButtonVk(open_vk)) {
+        return SendMouseButton(open_vk, key_up, err_out);
+    }
+    return SendHardwareKey(open_hk, key_up, err_out);
 }
 
 void InputEngine::WorkerLoop() {
@@ -823,7 +945,8 @@ void InputEngine::WorkerLoop() {
 
         HighResTimerScope hi_res;
         const auto t0 = std::chrono::steady_clock::now();
-        const HardwareScanKey open_hk = VkToHardwareScanKey(job.open_key_vk);
+        const HardwareScanKey open_hk =
+            IsBindableMouseButtonVk(job.open_key_vk) ? HardwareScanKey{} : VkToHardwareScanKey(job.open_key_vk);
         const UINT dir_vks[4] = {
             job.dir_up_vk,
             job.dir_down_vk,
@@ -858,7 +981,7 @@ void InputEngine::WorkerLoop() {
         auto ensure_release = [&]() {
             if (open_key_pressed_by_us) {
                 DWORD ignored = 0;
-                SendHardwareKey(open_hk, true, ignored);
+                SendOpenKey(job.open_key_vk, open_hk, true, ignored);
                 open_key_pressed_by_us = false;
             }
         };
@@ -875,6 +998,7 @@ void InputEngine::WorkerLoop() {
                 bool active = false;
                 std::atomic<uint32_t>& state;
                 std::atomic<bool>& open_key_down;
+                UINT open_vk = VK_LCONTROL;
                 const HardwareScanKey& hk;
                 HANDLE timer;
                 HANDLE stop_ev;
@@ -893,13 +1017,13 @@ void InputEngine::WorkerLoop() {
                         }
                         if (!open_key_down.load(std::memory_order_acquire)) {
                             DWORD ignored = 0;
-                            SendHardwareKey(hk, true, ignored);
+                            SendOpenKey(open_vk, hk, true, ignored);
                         }
                     }
                 }
             } hold_guard_cleanup{
                 use_hold_guard, hold_guard_state_, open_key_down_,
-                open_hk, wait_timer, stop_event_, job.key_gap_ms
+                job.open_key_vk, open_hk, wait_timer, stop_event_, job.key_gap_ms
             };
 
             if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) {
@@ -914,7 +1038,7 @@ void InputEngine::WorkerLoop() {
                     aborted_focus = true;
                 }
                 if (ok) {
-                    if (SendHardwareKey(open_hk, false, gle)) {
+                    if (SendOpenKey(job.open_key_vk, open_hk, false, gle)) {
                         open_key_pressed_by_us = true;
                         if (!PreciseWaitMs(wait_timer, stop_event_, job.post_open_delay_ms)) {
                             ok = false;
@@ -936,9 +1060,9 @@ void InputEngine::WorkerLoop() {
                     aborted_focus = true;
                 }
                 if (ok) {
-                    if (SendHardwareKey(open_hk, false, gle)) {
+                    if (SendOpenKey(job.open_key_vk, open_hk, false, gle)) {
                         PreciseWaitMs(wait_timer, stop_event_, job.key_hold_ms);
-                        if (!SendHardwareKey(open_hk, true, gle)) {
+                        if (!SendOpenKey(job.open_key_vk, open_hk, true, gle)) {
                             ok = false;
                         } else {
                             toggle_menu_opened_by_us = true;
@@ -1065,13 +1189,13 @@ void InputEngine::WorkerLoop() {
                 // while Helldivers 2 is still foreground (never tap into another app after Alt-Tab).
                 if (is_fg_allowed()) {
                     DWORD ignored = 0;
-                    if (SendHardwareKey(open_hk, false, ignored)) {
+                    if (SendOpenKey(job.open_key_vk, open_hk, false, ignored)) {
                         if (is_stopped()) {
                             Sleep(15);
                         } else {
                             PreciseWaitMs(wait_timer, stop_event_, job.key_hold_ms);
                         }
-                        SendHardwareKey(open_hk, true, ignored);
+                        SendOpenKey(job.open_key_vk, open_hk, true, ignored);
                     }
                 }
             }

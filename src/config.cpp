@@ -596,7 +596,9 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     }
 
     cfg.open_key_vk = j.value("open_key_vk", cfg.open_key_vk);
-    if (cfg.open_key_vk == 0) cfg.open_key_vk = VK_LCONTROL;
+    if (cfg.open_key_vk == 0 || cfg.open_key_vk == VK_LBUTTON || cfg.open_key_vk == VK_RBUTTON) {
+        cfg.open_key_vk = VK_LCONTROL;
+    }
 
     if (j.contains("open_key_behavior") && j["open_key_behavior"].is_string()) {
         const std::string beh = j["open_key_behavior"].get<std::string>();
@@ -608,6 +610,9 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         cfg.trigger_mode = static_cast<TriggerMode>(tm);
     }
     cfg.trigger_custom_vk = j.value("trigger_custom_vk", cfg.trigger_custom_vk);
+    if (cfg.trigger_custom_vk == 0 || cfg.trigger_custom_vk == VK_LBUTTON || cfg.trigger_custom_vk == VK_RBUTTON) {
+        cfg.trigger_custom_vk = VK_SPACE;
+    }
 
     const int dp = j.value("direction_preset", static_cast<int>(cfg.direction_preset));
     if (dp >= 0 && dp <= static_cast<int>(DirectionKeyPreset::Custom)) {

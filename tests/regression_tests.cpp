@@ -3,6 +3,7 @@
 #include "gamepad_engine.hpp"
 #include "hd2_settings.hpp"
 #include "hud_recognizer.hpp"
+#include "input_engine.hpp"
 #include "loadout_auto_equip.hpp"
 #include "loadout_recognizer.hpp"
 #include "stratagem_db.hpp"
@@ -755,6 +756,104 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
           "DeleteLoadoutPreset refuses to delete the last remaining preset");
 }
 
+void TestMouseOpenKeySupport() {
+    std::cout << "--- TestMouseOpenKeySupport ---\n";
+    CHECK(hd2::IsBindableMouseButtonVk(VK_MBUTTON), "VK_MBUTTON is bindable mouse open key");
+    CHECK(hd2::IsBindableMouseButtonVk(VK_XBUTTON1), "VK_XBUTTON1 is bindable mouse open key");
+    CHECK(hd2::IsBindableMouseButtonVk(VK_XBUTTON2), "VK_XBUTTON2 is bindable mouse open key");
+    CHECK(!hd2::IsBindableMouseButtonVk(VK_LBUTTON), "VK_LBUTTON is not bindable mouse open key");
+    CHECK(!hd2::IsBindableMouseButtonVk(VK_RBUTTON), "VK_RBUTTON is not bindable mouse open key");
+    CHECK(!hd2::IsBindableMouseButtonVk(VK_LCONTROL), "VK_LCONTROL is not a mouse button");
+    CHECK(!hd2::IsBindableMouseButtonVk(0), "0 is not a bindable mouse button");
+
+    INPUT in{};
+    CHECK(hd2::InputEngine::BuildMouseButtonInput(VK_XBUTTON1, false, in) &&
+              in.type == INPUT_MOUSE &&
+              in.mi.dwFlags == MOUSEEVENTF_XDOWN &&
+              in.mi.mouseData == XBUTTON1,
+          "BuildMouseButtonInput X1 DOWN");
+    CHECK(hd2::InputEngine::BuildMouseButtonInput(VK_XBUTTON1, true, in) &&
+              in.type == INPUT_MOUSE &&
+              in.mi.dwFlags == MOUSEEVENTF_XUP &&
+              in.mi.mouseData == XBUTTON1,
+          "BuildMouseButtonInput X1 UP");
+    CHECK(hd2::InputEngine::BuildMouseButtonInput(VK_XBUTTON2, false, in) &&
+              in.type == INPUT_MOUSE &&
+              in.mi.dwFlags == MOUSEEVENTF_XDOWN &&
+              in.mi.mouseData == XBUTTON2,
+          "BuildMouseButtonInput X2 DOWN");
+    CHECK(hd2::InputEngine::BuildMouseButtonInput(VK_XBUTTON2, true, in) &&
+              in.type == INPUT_MOUSE &&
+              in.mi.dwFlags == MOUSEEVENTF_XUP &&
+              in.mi.mouseData == XBUTTON2,
+          "BuildMouseButtonInput X2 UP");
+    CHECK(hd2::InputEngine::BuildMouseButtonInput(VK_MBUTTON, false, in) &&
+              in.type == INPUT_MOUSE &&
+              in.mi.dwFlags == MOUSEEVENTF_MIDDLEDOWN &&
+              in.mi.mouseData == 0,
+          "BuildMouseButtonInput MMB DOWN");
+    CHECK(hd2::InputEngine::BuildMouseButtonInput(VK_MBUTTON, true, in) &&
+              in.type == INPUT_MOUSE &&
+              in.mi.dwFlags == MOUSEEVENTF_MIDDLEUP &&
+              in.mi.mouseData == 0,
+          "BuildMouseButtonInput MMB UP");
+    CHECK(!hd2::InputEngine::BuildMouseButtonInput(VK_LBUTTON, false, in),
+          "BuildMouseButtonInput rejects VK_LBUTTON");
+    CHECK(!hd2::InputEngine::BuildMouseButtonInput(VK_RBUTTON, false, in),
+          "BuildMouseButtonInput rejects VK_RBUTTON");
+    CHECK(!hd2::InputEngine::BuildMouseButtonInput(VK_LCONTROL, false, in),
+          "BuildMouseButtonInput rejects keyboard VK");
+
+    // Config JSON round-trip for mouse side/middle button open_key_vk
+    for (UINT vk : {static_cast<UINT>(VK_XBUTTON1), static_cast<UINT>(VK_XBUTTON2), static_cast<UINT>(VK_MBUTTON)}) {
+        hd2::AppConfig cfg = hd2::DefaultConfig();
+        cfg.open_key_vk = vk;
+        const auto j = hd2::ConfigToJson(cfg);
+        hd2::AppConfig loaded = hd2::DefaultConfig();
+        hd2::ConfigFromJson(j, loaded);
+        CHECK(loaded.open_key_vk == vk, "open_key_vk mouse button round-trips cleanly");
+    }
+
+    // Invalid/unsafe LMB/RMB open_key_vk values fall back to VK_LCONTROL
+    for (UINT bad_vk : {0u, static_cast<UINT>(VK_LBUTTON), static_cast<UINT>(VK_RBUTTON)}) {
+        hd2::AppConfig loaded = hd2::DefaultConfig();
+        hd2::ConfigFromJson(nlohmann::json{{"open_key_vk", bad_vk}}, loaded);
+        CHECK(loaded.open_key_vk == VK_LCONTROL, "Invalid open_key_vk falls back to VK_LCONTROL");
+    }
+
+    // Custom confirm key (TriggerMode::CustomKey) mouse side/middle button matching & config persistence
+    CHECK(hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::CustomKey, VK_XBUTTON1, VK_XBUTTON1),
+          "CustomKey matches VK_XBUTTON1");
+    CHECK(hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::CustomKey, VK_XBUTTON2, VK_XBUTTON2),
+          "CustomKey matches VK_XBUTTON2");
+    CHECK(hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::CustomKey, VK_MBUTTON, VK_MBUTTON),
+          "CustomKey matches VK_MBUTTON");
+    CHECK(!hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::CustomKey, VK_XBUTTON1, VK_XBUTTON2),
+          "CustomKey does not match wrong mouse side button");
+    CHECK(!hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::CustomKey, VK_SPACE, VK_XBUTTON1),
+          "CustomKey keyboard VK does not match mouse buttons");
+    CHECK(!hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::CustomKey, VK_LBUTTON, VK_LBUTTON),
+          "CustomKey does not treat LMB as custom bindable mouse button");
+    CHECK(hd2::InputEngine::MatchesMouseConfirmTrigger(hd2::TriggerMode::MouseX1, VK_SPACE, VK_XBUTTON1),
+          "Dedicated MouseX1 trigger still matches VK_XBUTTON1");
+
+    for (UINT vk : {static_cast<UINT>(VK_XBUTTON1), static_cast<UINT>(VK_XBUTTON2), static_cast<UINT>(VK_MBUTTON)}) {
+        hd2::AppConfig cfg = hd2::DefaultConfig();
+        cfg.trigger_mode = hd2::TriggerMode::CustomKey;
+        cfg.trigger_custom_vk = vk;
+        const auto j = hd2::ConfigToJson(cfg);
+        hd2::AppConfig loaded = hd2::DefaultConfig();
+        hd2::ConfigFromJson(j, loaded);
+        CHECK(loaded.trigger_mode == hd2::TriggerMode::CustomKey && loaded.trigger_custom_vk == vk,
+              "trigger_custom_vk mouse button round-trips cleanly");
+    }
+    for (UINT bad_vk : {0u, static_cast<UINT>(VK_LBUTTON), static_cast<UINT>(VK_RBUTTON)}) {
+        hd2::AppConfig loaded = hd2::DefaultConfig();
+        hd2::ConfigFromJson(nlohmann::json{{"trigger_custom_vk", bad_vk}}, loaded);
+        CHECK(loaded.trigger_custom_vk == VK_SPACE, "Invalid trigger_custom_vk falls back to VK_SPACE");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -770,6 +869,7 @@ int main() {
     TestSvgRasterizer();
     TestGamepadAndWheelMath();
     TestLoadoutAutoEquipLocator(db);
+    TestMouseOpenKeySupport();
 
     CoUninitialize();
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";

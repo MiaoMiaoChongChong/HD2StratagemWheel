@@ -87,6 +87,10 @@ public:
     static bool WasLastForegroundAccessDenied();
     static bool IsProcessElevated();
 
+    // Constructs a Win32 INPUT_MOUSE packet for bindable mouse buttons (MMB / X1 / X2).
+    static bool BuildMouseButtonInput(UINT btn_vk, bool button_up, INPUT& out_input) noexcept;
+    static bool MatchesMouseConfirmTrigger(TriggerMode tm, UINT custom_vk, UINT btn_vk) noexcept;
+
 private:
     struct MacroDonePayload {
         bool ok = false;
@@ -102,6 +106,8 @@ private:
     void HandleRawInput(HRAWINPUT hraw);
     void WorkerLoop();
     static bool SendHardwareKey(const HardwareScanKey& hk, bool key_up, DWORD& err_out);
+    static bool SendMouseButton(UINT btn_vk, bool button_up, DWORD& err_out);
+    static bool SendOpenKey(UINT open_vk, const HardwareScanKey& open_hk, bool key_up, DWORD& err_out);
 
     static constexpr uint32_t kHoldGuardActive = 1u << 0;
     static constexpr uint32_t kHoldGuardSwallowedUp = 1u << 1;
@@ -146,6 +152,7 @@ private:
     std::atomic<UINT> swallowed_mouse_confirm_btn_{0};
     std::atomic<uint64_t> swallowed_mouse_confirm_tick_ms_{0};
     std::atomic<uint64_t> last_ll_confirm_tick_ms_{0};
+    std::atomic<uint64_t> last_ll_mouse_open_tick_ms_{0};
 
     std::array<std::atomic<UINT>, 6> custom_slot_vks_{};
     std::array<std::atomic<bool>, 6> custom_slot_down_{};

@@ -390,6 +390,10 @@ struct HardwareScanKey {
     bool extended = false;
 };
 
+inline constexpr bool IsBindableMouseButtonVk(UINT vk) noexcept {
+    return vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
+}
+
 inline HardwareScanKey VkToHardwareScanKey(UINT vk) {
     // Explicit handling for keys whose extended bit can be ambiguous under MapVirtualKeyW.
     switch (vk) {
