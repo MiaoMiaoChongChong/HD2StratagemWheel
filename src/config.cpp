@@ -43,30 +43,69 @@ nlohmann::json CrosshairToJson(const CrosshairConfig& ch) {
     };
 }
 
+bool JsonBool(const nlohmann::json& j, const char* key, bool fallback) {
+    auto it = j.find(key);
+    return (it != j.end() && it->is_boolean()) ? it->get<bool>() : fallback;
+}
+
+int JsonInt(const nlohmann::json& j, const char* key, int fallback) {
+    auto it = j.find(key);
+    if (it == j.end() || !it->is_number()) return fallback;
+    const double v = it->get<double>();
+    if (!std::isfinite(v)) return fallback;
+    return static_cast<int>(std::lround(std::clamp(v, -2147483647.0, 2147483647.0)));
+}
+
+UINT JsonUint(const nlohmann::json& j, const char* key, UINT fallback) {
+    auto it = j.find(key);
+    if (it == j.end()) return fallback;
+    if (it->is_number_unsigned()) {
+        const uint64_t v = it->get<uint64_t>();
+        return (v <= 0xFFFFFFFFull) ? static_cast<UINT>(v) : fallback;
+    }
+    if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        return (v >= 0 && v <= 0xFFFFFFFFLL) ? static_cast<UINT>(v) : fallback;
+    }
+    return fallback;
+}
+
+float JsonFloat(const nlohmann::json& j, const char* key, float fallback) {
+    auto it = j.find(key);
+    if (it == j.end() || !it->is_number()) return fallback;
+    const double v = it->get<double>();
+    return std::isfinite(v) ? static_cast<float>(v) : fallback;
+}
+
+std::string JsonString(const nlohmann::json& j, const char* key, const std::string& fallback) {
+    auto it = j.find(key);
+    return (it != j.end() && it->is_string()) ? it->get<std::string>() : fallback;
+}
+
 void CrosshairFromJson(const nlohmann::json& j, CrosshairConfig& ch) {
     if (!j.is_object()) return;
-    ch.enabled = j.value("enabled", ch.enabled);
-    ch.toggle_hotkey_vk = j.value("toggle_hotkey_vk", ch.toggle_hotkey_vk);
-    const int dm = j.value("display_mode", static_cast<int>(ch.display_mode));
+    ch.enabled = JsonBool(j, "enabled", ch.enabled);
+    ch.toggle_hotkey_vk = JsonUint(j, "toggle_hotkey_vk", ch.toggle_hotkey_vk);
+    const int dm = JsonInt(j, "display_mode", static_cast<int>(ch.display_mode));
     if (dm >= 0 && dm <= static_cast<int>(CrosshairDisplayMode::AlwaysInGame)) {
         ch.display_mode = static_cast<CrosshairDisplayMode>(dm);
     }
-    ch.hide_on_mmb_ads = j.value("hide_on_mmb_ads", ch.hide_on_mmb_ads);
-    const int st = j.value("style", static_cast<int>(ch.style));
+    ch.hide_on_mmb_ads = JsonBool(j, "hide_on_mmb_ads", ch.hide_on_mmb_ads);
+    const int st = JsonInt(j, "style", static_cast<int>(ch.style));
     if (st >= 0 && st <= static_cast<int>(CrosshairStyle::TPost)) {
         ch.style = static_cast<CrosshairStyle>(st);
     }
     if (j.contains("color_hex") && j["color_hex"].is_string()) {
         ch.color_hex = SanitizeHexColor(j["color_hex"].get<std::string>(), ch.color_hex);
     }
-    ch.opacity = std::clamp(j.value("opacity", ch.opacity), 0.25f, 1.00f);
-    ch.size_px = std::clamp(j.value("size_px", ch.size_px), 4.0f, 36.0f);
-    ch.thickness_px = std::clamp(j.value("thickness_px", ch.thickness_px), 1.0f, 5.0f);
-    ch.gap_px = std::clamp(j.value("gap_px", ch.gap_px), 0.0f, 14.0f);
-    ch.dot_radius_px = std::clamp(j.value("dot_radius_px", ch.dot_radius_px), 1.0f, 6.0f);
-    ch.outline = j.value("outline", ch.outline);
-    ch.offset_x = std::clamp(j.value("offset_x", ch.offset_x), -15, 15);
-    ch.offset_y = std::clamp(j.value("offset_y", ch.offset_y), -15, 15);
+    ch.opacity = std::clamp(JsonFloat(j, "opacity", ch.opacity), 0.25f, 1.00f);
+    ch.size_px = std::clamp(JsonFloat(j, "size_px", ch.size_px), 4.0f, 36.0f);
+    ch.thickness_px = std::clamp(JsonFloat(j, "thickness_px", ch.thickness_px), 1.0f, 5.0f);
+    ch.gap_px = std::clamp(JsonFloat(j, "gap_px", ch.gap_px), 0.0f, 14.0f);
+    ch.dot_radius_px = std::clamp(JsonFloat(j, "dot_radius_px", ch.dot_radius_px), 1.0f, 6.0f);
+    ch.outline = JsonBool(j, "outline", ch.outline);
+    ch.offset_x = std::clamp(JsonInt(j, "offset_x", ch.offset_x), -15, 15);
+    ch.offset_y = std::clamp(JsonInt(j, "offset_y", ch.offset_y), -15, 15);
 }
 
 nlohmann::json GamepadToJson(const GamepadConfig& gp) {
@@ -150,15 +189,15 @@ nlohmann::json ProfileToJson(const ConfigProfile& p) {
 ConfigProfile ProfileFromJson(const nlohmann::json& j, const ConfigProfile& fallback) {
     ConfigProfile p = fallback;
     if (!j.is_object()) return p;
-    p.id = j.value("id", p.id);
-    p.name = j.value("name", p.name);
+    p.id = JsonString(j, "id", p.id);
+    p.name = JsonString(j, "name", p.name);
     if (j.contains("wheel_source_mode") && j["wheel_source_mode"].is_string()) {
         const std::string mode_str = j["wheel_source_mode"].get<std::string>();
         p.wheel_source_mode = (mode_str == "loadout_4_plus_6")
                                   ? WheelSourceMode::Loadout4Plus6
                                   : WheelSourceMode::DynamicHud;
     }
-    p.pin_mission_sectors = j.value("pin_mission_sectors", p.pin_mission_sectors);
+    p.pin_mission_sectors = JsonBool(j, "pin_mission_sectors", p.pin_mission_sectors);
     if (j.contains("loadout_slots") && j["loadout_slots"].is_array()) {
         const auto& arr = j["loadout_slots"];
         for (size_t i = 0; i < 4 && i < arr.size(); ++i) {
@@ -169,9 +208,9 @@ ConfigProfile ProfileFromJson(const nlohmann::json& j, const ConfigProfile& fall
         const auto& arr = j["custom_slots"];
         for (size_t i = 0; i < 6 && i < arr.size(); ++i) {
             if (!arr[i].is_object()) continue;
-            p.custom_slots[i].stratagem_id = arr[i].value("stratagem_id", p.custom_slots[i].stratagem_id);
-            p.custom_slots[i].hotkey_vk = arr[i].value("hotkey_vk", p.custom_slots[i].hotkey_vk);
-            p.custom_slots[i].hotkey_enabled = arr[i].value("hotkey_enabled", p.custom_slots[i].hotkey_enabled);
+            p.custom_slots[i].stratagem_id = JsonString(arr[i], "stratagem_id", p.custom_slots[i].stratagem_id);
+            p.custom_slots[i].hotkey_vk = JsonUint(arr[i], "hotkey_vk", p.custom_slots[i].hotkey_vk);
+            p.custom_slots[i].hotkey_enabled = JsonBool(arr[i], "hotkey_enabled", p.custom_slots[i].hotkey_enabled);
         }
     }
     if (j.contains("crosshair") && j["crosshair"].is_object()) {
@@ -235,8 +274,8 @@ nlohmann::json LoadoutPresetToJson(const LoadoutPreset& lp) {
 LoadoutPreset LoadoutPresetFromJson(const nlohmann::json& j) {
     LoadoutPreset lp{};
     if (!j.is_object()) return lp;
-    lp.id = j.value("id", std::string());
-    lp.name = TruncateUtf8Safe(j.value("name", std::string()), 48);
+    lp.id = JsonString(j, "id", std::string());
+    lp.name = TruncateUtf8Safe(JsonString(j, "name", std::string()), 48);
     if (j.contains("slots") && j["slots"].is_array()) {
         const auto& arr = j["slots"];
         for (size_t i = 0; i < 4 && i < arr.size(); ++i) {
@@ -585,6 +624,17 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         j.contains("wheel_source_mode") || j.contains("pin_mission_sectors") ||
         j.contains("loadout_slots") || j.contains("custom_slots") || j.contains("crosshair");
 
+    // If switching active_profile_id without supplying a full profiles array, load the target profile FIRST
+    // so untouched fields from the previous profile never overwrite the target profile when syncing partial overrides.
+    const bool has_profiles_in_j =
+        j.contains("profiles") && j["profiles"].is_array() && !j["profiles"].empty();
+    if (!has_profiles_in_j && j.contains("active_profile_id") && j["active_profile_id"].is_string()) {
+        const std::string early_next_id = j["active_profile_id"].get<std::string>();
+        if (early_next_id != prev_active_id) {
+            SwitchActiveProfile(cfg, early_next_id);
+        }
+    }
+
     if (j.contains("language") && j["language"].is_string()) {
         cfg.language = StringToLanguage(j["language"].get<std::string>());
     }
@@ -596,7 +646,7 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
                                     : WheelSourceMode::DynamicHud;
     }
 
-    cfg.open_key_vk = j.value("open_key_vk", cfg.open_key_vk);
+    cfg.open_key_vk = JsonUint(j, "open_key_vk", cfg.open_key_vk);
     if (cfg.open_key_vk == 0 || cfg.open_key_vk == VK_LBUTTON || cfg.open_key_vk == VK_RBUTTON) {
         cfg.open_key_vk = VK_LCONTROL;
     }
@@ -606,16 +656,16 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         cfg.open_key_behavior = (beh == "toggle") ? OpenKeyBehavior::Toggle : OpenKeyBehavior::Hold;
     }
 
-    const int tm = j.value("trigger_mode", static_cast<int>(cfg.trigger_mode));
+    const int tm = JsonInt(j, "trigger_mode", static_cast<int>(cfg.trigger_mode));
     if (tm >= 0 && tm <= static_cast<int>(TriggerMode::CustomKey)) {
         cfg.trigger_mode = static_cast<TriggerMode>(tm);
     }
-    cfg.trigger_custom_vk = j.value("trigger_custom_vk", cfg.trigger_custom_vk);
+    cfg.trigger_custom_vk = JsonUint(j, "trigger_custom_vk", cfg.trigger_custom_vk);
     if (cfg.trigger_custom_vk == 0 || cfg.trigger_custom_vk == VK_LBUTTON || cfg.trigger_custom_vk == VK_RBUTTON) {
         cfg.trigger_custom_vk = VK_SPACE;
     }
 
-    const int dp = j.value("direction_preset", static_cast<int>(cfg.direction_preset));
+    const int dp = JsonInt(j, "direction_preset", static_cast<int>(cfg.direction_preset));
     if (dp >= 0 && dp <= static_cast<int>(DirectionKeyPreset::Custom)) {
         cfg.direction_preset = static_cast<DirectionKeyPreset>(dp);
     }
@@ -631,36 +681,36 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         cfg.dir_left_vk = 'A';
         cfg.dir_right_vk = 'D';
     } else {
-        cfg.dir_up_vk = j.value("dir_up_vk", cfg.dir_up_vk);
-        cfg.dir_down_vk = j.value("dir_down_vk", cfg.dir_down_vk);
-        cfg.dir_left_vk = j.value("dir_left_vk", cfg.dir_left_vk);
-        cfg.dir_right_vk = j.value("dir_right_vk", cfg.dir_right_vk);
+        cfg.dir_up_vk = JsonUint(j, "dir_up_vk", cfg.dir_up_vk);
+        cfg.dir_down_vk = JsonUint(j, "dir_down_vk", cfg.dir_down_vk);
+        cfg.dir_left_vk = JsonUint(j, "dir_left_vk", cfg.dir_left_vk);
+        cfg.dir_right_vk = JsonUint(j, "dir_right_vk", cfg.dir_right_vk);
     }
 
-    cfg.key_hold_ms = std::clamp(j.value("key_hold_ms", cfg.key_hold_ms), 12, 150);
-    cfg.key_gap_ms = std::clamp(j.value("key_gap_ms", cfg.key_gap_ms), 12, 150);
-    cfg.post_open_delay_ms = std::clamp(j.value("post_open_delay_ms", cfg.post_open_delay_ms), 15, 200);
-    cfg.hud_settle_delay_ms = std::clamp(j.value("hud_settle_delay_ms", cfg.hud_settle_delay_ms), 50, 500);
+    cfg.key_hold_ms = std::clamp(JsonInt(j, "key_hold_ms", cfg.key_hold_ms), 12, 150);
+    cfg.key_gap_ms = std::clamp(JsonInt(j, "key_gap_ms", cfg.key_gap_ms), 12, 150);
+    cfg.post_open_delay_ms = std::clamp(JsonInt(j, "post_open_delay_ms", cfg.post_open_delay_ms), 15, 200);
+    cfg.hud_settle_delay_ms = std::clamp(JsonInt(j, "hud_settle_delay_ms", cfg.hud_settle_delay_ms), 50, 500);
 
-    cfg.only_in_game = j.value("only_in_game", cfg.only_in_game);
-    cfg.hud_always_visible_poll = j.value("hud_always_visible_poll", cfg.hud_always_visible_poll);
-    cfg.pin_mission_sectors = j.value("pin_mission_sectors", cfg.pin_mission_sectors);
-    cfg.auto_sync_wiki_on_start = j.value("auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
-    cfg.auto_check_updates_on_start = j.value("auto_check_updates_on_start", cfg.auto_check_updates_on_start);
-    cfg.debug_save_hud_captures = j.value("debug_save_hud_captures", cfg.debug_save_hud_captures);
-    cfg.enable_file_logging = j.value("enable_file_logging", cfg.enable_file_logging);
+    cfg.only_in_game = JsonBool(j, "only_in_game", cfg.only_in_game);
+    cfg.hud_always_visible_poll = JsonBool(j, "hud_always_visible_poll", cfg.hud_always_visible_poll);
+    cfg.pin_mission_sectors = JsonBool(j, "pin_mission_sectors", cfg.pin_mission_sectors);
+    cfg.auto_sync_wiki_on_start = JsonBool(j, "auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
+    cfg.auto_check_updates_on_start = JsonBool(j, "auto_check_updates_on_start", cfg.auto_check_updates_on_start);
+    cfg.debug_save_hud_captures = JsonBool(j, "debug_save_hud_captures", cfg.debug_save_hud_captures);
+    cfg.enable_file_logging = JsonBool(j, "enable_file_logging", cfg.enable_file_logging);
     if (j.contains("capture_backend") && j["capture_backend"].is_string()) {
         cfg.capture_backend = StringToCaptureBackend(j["capture_backend"].get<std::string>());
     }
 
-    cfg.wheel_deadzone_px = std::clamp(j.value("wheel_deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
-    cfg.wheel_max_radius_px = std::clamp(j.value("wheel_max_radius_px", cfg.wheel_max_radius_px),
+    cfg.wheel_deadzone_px = std::clamp(JsonFloat(j, "wheel_deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
+    cfg.wheel_max_radius_px = std::clamp(JsonFloat(j, "wheel_max_radius_px", cfg.wheel_max_radius_px),
                                          cfg.wheel_deadzone_px + 20.0f, 280.0f);
-    cfg.wheel_mouse_sensitivity = std::clamp(j.value("wheel_mouse_sensitivity", cfg.wheel_mouse_sensitivity), 0.20f, 2.00f);
-    cfg.wheel_scale = std::clamp(j.value("wheel_scale", cfg.wheel_scale), 0.65f, 1.60f);
-    cfg.wheel_opacity = std::clamp(j.value("wheel_opacity", cfg.wheel_opacity), 0.35f, 1.00f);
+    cfg.wheel_mouse_sensitivity = std::clamp(JsonFloat(j, "wheel_mouse_sensitivity", cfg.wheel_mouse_sensitivity), 0.20f, 2.00f);
+    cfg.wheel_scale = std::clamp(JsonFloat(j, "wheel_scale", cfg.wheel_scale), 0.65f, 1.60f);
+    cfg.wheel_opacity = std::clamp(JsonFloat(j, "wheel_opacity", cfg.wheel_opacity), 0.35f, 1.00f);
 
-    cfg.repeat_last_hotkey_vk = j.value("repeat_last_hotkey_vk", cfg.repeat_last_hotkey_vk);
+    cfg.repeat_last_hotkey_vk = JsonUint(j, "repeat_last_hotkey_vk", cfg.repeat_last_hotkey_vk);
     if (j.contains("crosshair") && j["crosshair"].is_object()) {
         CrosshairFromJson(j["crosshair"], cfg.crosshair);
     }
@@ -679,13 +729,13 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         const auto& arr = j["custom_slots"];
         for (size_t i = 0; i < 6 && i < arr.size(); ++i) {
             if (!arr[i].is_object()) continue;
-            cfg.custom_slots[i].stratagem_id = arr[i].value("stratagem_id", cfg.custom_slots[i].stratagem_id);
-            cfg.custom_slots[i].hotkey_vk = arr[i].value("hotkey_vk", cfg.custom_slots[i].hotkey_vk);
-            cfg.custom_slots[i].hotkey_enabled = arr[i].value("hotkey_enabled", cfg.custom_slots[i].hotkey_enabled);
+            cfg.custom_slots[i].stratagem_id = JsonString(arr[i], "stratagem_id", cfg.custom_slots[i].stratagem_id);
+            cfg.custom_slots[i].hotkey_vk = JsonUint(arr[i], "hotkey_vk", cfg.custom_slots[i].hotkey_vk);
+            cfg.custom_slots[i].hotkey_enabled = JsonBool(arr[i], "hotkey_enabled", cfg.custom_slots[i].hotkey_enabled);
         }
     }
 
-    cfg.loadout_scan_hotkey_vk = j.value("loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
+    cfg.loadout_scan_hotkey_vk = JsonUint(j, "loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
     if (j.contains("loadout_equip_hotkey_vk") && j["loadout_equip_hotkey_vk"].is_number_integer()) {
         const int64_t vk = j["loadout_equip_hotkey_vk"].get<int64_t>();
         if (vk >= 0 && vk <= 0xFF) {
@@ -724,12 +774,12 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     EnsureLoadoutPresetsInitialized(cfg);
     if (j.contains("loadout_anchor_rect") && j["loadout_anchor_rect"].is_object()) {
         const auto& r = j["loadout_anchor_rect"];
-        cfg.loadout_anchor_rect.x = r.value("x", 0);
-        cfg.loadout_anchor_rect.y = r.value("y", 0);
-        cfg.loadout_anchor_rect.w = r.value("w", 0);
-        cfg.loadout_anchor_rect.h = r.value("h", 0);
-        cfg.loadout_anchor_rect.ref_w = r.value("ref_w", 0);
-        cfg.loadout_anchor_rect.ref_h = r.value("ref_h", 0);
+        cfg.loadout_anchor_rect.x = JsonInt(r, "x", 0);
+        cfg.loadout_anchor_rect.y = JsonInt(r, "y", 0);
+        cfg.loadout_anchor_rect.w = JsonInt(r, "w", 0);
+        cfg.loadout_anchor_rect.h = JsonInt(r, "h", 0);
+        cfg.loadout_anchor_rect.ref_w = JsonInt(r, "ref_w", 0);
+        cfg.loadout_anchor_rect.ref_h = JsonInt(r, "ref_h", 0);
     }
 
     bool has_profiles_array = false;

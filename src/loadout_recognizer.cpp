@@ -183,7 +183,9 @@ int LoadoutRecognizer::LoadIconCache(FastScreenCapturer& capturer, const std::fi
             IconFeature feat;
             feat.feat = BuildFeature(img);
             feat.img = std::move(img);
-            feat.quality = 1.0f;
+            // Use 0.85f (not 1.0f) for disk-loaded cache without quality metadata so a previously
+            // glare-washed capture can still be upgraded on a future crisp (>= 0.93f) HUD frame.
+            feat.quality = 0.85f;
             icon_cache_[id] = std::move(feat);
             ++count;
         }

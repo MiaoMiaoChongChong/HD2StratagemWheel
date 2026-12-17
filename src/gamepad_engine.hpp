@@ -16,6 +16,7 @@ namespace hd2 {
 
 struct GamepadCallbacks {
     std::function<void(bool down)> on_open_button_edge;
+    std::function<void()> on_cancel_wheel;
     std::function<void(float norm_x, float norm_y)> on_stick_vector;  // Screen coords: +X right, -Y up; (0,0) inside deadzone
     std::function<void()> on_confirm_button;
     std::function<void()> on_repeat_last_button;
@@ -49,6 +50,7 @@ public:
     // Outputs screen-oriented normalized vector in [-1, 1] (+X right, -Y up).
     static void NormalizeStick(int16_t raw_x, int16_t raw_y, float deadzone, float& out_nx, float& out_ny);
     static bool IsButtonPressed(uint16_t buttons, uint8_t left_trigger, uint8_t right_trigger, GamepadButton btn);
+    static bool CanCoalesceStickVectors(float prev_nx, float prev_ny, float next_nx, float next_ny) noexcept;
 
 private:
     struct XInputGamepad;
@@ -62,6 +64,7 @@ private:
         RepeatLastButton = 3,
         LtAimEdge = 4,
         ConnectionChanged = 5,
+        CancelWheel = 6,
     };
 
     struct Event {

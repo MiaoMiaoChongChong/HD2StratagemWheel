@@ -300,6 +300,27 @@ struct WheelItem {
     std::string LocalizedName(UiLanguage lang) const;
 };
 
+inline bool IsPinnableMissionStratagem(const WheelItem& it) {
+    if (!it.db_verified || it.fuzzy_repaired || it.unknown_new || it.stratagem_id.empty()) return false;
+    // Pin all carried/free Red, Blue, Green stratagems + core permanent mission Yellows (Reinforce & Resupply).
+    // One-shot / area-contextual Yellow mission stratagems (Hellbomb, Drills, SEAF, Eagle Rearm, SOS, SSSD, etc.)
+    // remain purely dynamic so they never linger as greyed-out ghosts occupying wheel space!
+    if (it.color != StratagemColor::Yellow) return true;
+    return it.stratagem_id == "reinforce" || it.stratagem_id == "resupply";
+}
+
+// Decides whether newly observed non-Yellow carried stratagems indicate a new mission loadout
+// rather than previously-on-cooldown stratagems reappearing in the same mission.
+inline bool ShouldResetMissionPins(int existing_non_yellow,
+                                   int live_non_yellow,
+                                   int overlap,
+                                   int brand_new) noexcept {
+    if (existing_non_yellow < 2 || brand_new < 2) return false;
+    const int missing_existing = existing_non_yellow - overlap;
+    return (overlap * 2 < live_non_yellow) ||
+           (missing_existing >= 2 && overlap * 2 <= live_non_yellow);
+}
+
 struct WheelMathResult {
     float vec_x = 0.0f;
     float vec_y = 0.0f;

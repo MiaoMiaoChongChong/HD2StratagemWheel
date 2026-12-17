@@ -29,7 +29,9 @@ constexpr uint64_t kFgFailureCacheTtlMs = 500u;
 
 struct HighResTimerScope {
     bool active = false;
-    HighResTimerScope() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+    explicit HighResTimerScope(bool enable = true) {
+        if (enable) active = (timeBeginPeriod(1) == TIMERR_NOERROR);
+    }
     ~HighResTimerScope() {
         if (active) timeEndPeriod(1);
     }
@@ -37,17 +39,19 @@ struct HighResTimerScope {
     HighResTimerScope& operator=(const HighResTimerScope&) = delete;
 };
 
-HANDLE CreateHighResWaitTimer() {
+HANDLE CreateHighResWaitTimer(bool& out_high_res) {
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
     constexpr DWORD kHighResFlag = 0x00000002;
 #else
     constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
 #endif
     HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_MODIFY_STATE | SYNCHRONIZE);
-    if (!h) {
-        h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (h) {
+        out_high_res = true;
+        return h;
     }
-    return h;
+    out_high_res = false;
+    return CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_MODIFY_STATE | SYNCHRONIZE);
 }
 
 // Interruptible high-resolution wait. Returns false immediately if stop_event is signaled.
@@ -474,11 +478,37 @@ bool InputEngine::ShouldAcceptMacroJob(const MacroJob& job) noexcept {
 
 void InputEngine::EnqueueMacro(MacroJob job) {
     if (!ShouldAcceptMacroJob(job)) return;
+    const bool next_use_hold_guard =
+        (job.open_action == MacroOpenAction::NoneMenuAlreadyOpen) && job.guard_open_key_release;
+    bool dropped_guard_job = false;
+    UINT dropped_open_vk = 0;
     {
         std::lock_guard<std::mutex> lk(job_mtx_);
         // Drop stale queued jobs if user rapidly double-triggered; keep at most 1 pending job.
-        while (!job_queue_.empty()) job_queue_.pop();
+        while (!job_queue_.empty()) {
+            const auto& old_job = job_queue_.front();
+            if (old_job.open_action == MacroOpenAction::NoneMenuAlreadyOpen &&
+                old_job.guard_open_key_release) {
+                dropped_guard_job = true;
+                dropped_open_vk = old_job.open_key_vk;
+            }
+            job_queue_.pop();
+        }
+        if (next_use_hold_guard) {
+            // Pre-arm HoldGuard immediately at enqueue time so an ultra-fast physical release
+            // during the 5-25ms worker wakeup window never leaks to the game and cuts off the macro.
+            hold_guard_state_.fetch_or(kHoldGuardActive, std::memory_order_acq_rel);
+        }
         job_queue_.push(std::move(job));
+    }
+    if (dropped_guard_job && !next_use_hold_guard) {
+        const uint32_t prev_st = hold_guard_state_.exchange(0, std::memory_order_acq_rel);
+        if ((prev_st & kHoldGuardSwallowedUp) != 0 && !open_key_down_.load(std::memory_order_acquire)) {
+            DWORD ignored = 0;
+            const HardwareScanKey hk =
+                IsBindableMouseButtonVk(dropped_open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(dropped_open_vk);
+            SendOpenKey(dropped_open_vk, hk, true, ignored);
+        }
     }
     job_cv_.notify_one();
 }
@@ -536,12 +566,12 @@ LRESULT CALLBACK InputEngine::MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 }
 
 void InputEngine::HandleRawInput(HRAWINPUT hraw) {
-    UINT size = 0;
-    if (GetRawInputData(hraw, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0 || size > 1024) {
+    alignas(RAWINPUT) uint8_t buf[1024];
+    UINT size = sizeof(buf);
+    const UINT got = GetRawInputData(hraw, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER));
+    if (got == static_cast<UINT>(-1) || got < sizeof(RAWINPUTHEADER)) {
         return;
     }
-    alignas(RAWINPUT) uint8_t buf[1024];
-    if (GetRawInputData(hraw, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) != size) return;
 
     const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
     if (raw->header.dwType != RIM_TYPEMOUSE) return;
@@ -659,6 +689,10 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
 }
 
 LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) {
+    // Fast-path pass-through for high-polling-rate (1K-8KHz) mouse movement packets.
+    if (wp == WM_MOUSEMOVE) {
+        return CallNextHookEx(nullptr, code, wp, lp);
+    }
     InputEngine* self = g_self_.load(std::memory_order_acquire);
     if (code == HC_ACTION && self && lp != 0) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
@@ -935,7 +969,8 @@ bool InputEngine::SendOpenKey(UINT open_vk, const HardwareScanKey& open_hk, bool
 
 void InputEngine::WorkerLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    HANDLE wait_timer = CreateHighResWaitTimer();
+    bool timer_is_high_res = false;
+    HANDLE wait_timer = CreateHighResWaitTimer(timer_is_high_res);
 
     while (!worker_stop_.load(std::memory_order_acquire)) {
         MacroJob job;
@@ -949,7 +984,8 @@ void InputEngine::WorkerLoop() {
             job_queue_.pop();
         }
 
-        HighResTimerScope hi_res;
+        // Only raise global OS timer resolution when Win10 1803+ high-res waitable timers are unavailable.
+        HighResTimerScope hi_res(!timer_is_high_res);
         const auto t0 = std::chrono::steady_clock::now();
         const HardwareScanKey open_hk =
             IsBindableMouseButtonVk(job.open_key_vk) ? HardwareScanKey{} : VkToHardwareScanKey(job.open_key_vk);
@@ -997,7 +1033,8 @@ void InputEngine::WorkerLoop() {
 
         {
             if (use_hold_guard) {
-                hold_guard_state_.store(kHoldGuardActive, std::memory_order_release);
+                // Preserve any kHoldGuardSwallowedUp bit already set after EnqueueMacro pre-armed the guard.
+                hold_guard_state_.fetch_or(kHoldGuardActive, std::memory_order_acq_rel);
             }
 
             struct HoldGuardCleanup {

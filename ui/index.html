@@ -1546,7 +1546,7 @@
         <div class="row">
           <div class="row-label"><div class="name"><span data-i18n="chOpacityPrefix">不透明度：</span><span id="lblChOpacity">92</span>% · <span data-i18n="chOutlineLabel">HDR 黑色描边</span></div></div>
           <div style="display:flex;gap:14px;align-items:center;">
-            <input id="rngChOpacity" type="range" min="0.25" max="1.0" step="0.03" style="width:120px" oninput="document.getElementById('lblChOpacity').textContent=Math.round(this.value*100);drawCrosshairPreview();markDirty()" />
+            <input id="rngChOpacity" type="range" min="0.25" max="1.0" step="0.01" style="width:120px" oninput="document.getElementById('lblChOpacity').textContent=Math.round(this.value*100);drawCrosshairPreview();markDirty()" />
             <input id="chkChOutline" type="checkbox" checked onchange="drawCrosshairPreview();markDirty()" />
           </div>
         </div>
@@ -2173,6 +2173,7 @@ const I18N = {
     },
     recordingKey: "请按键 (Esc取消)",
     toastImeHint: "检测到中文输入法拦截按键，请切换英文输入法后再录制",
+    toastUnsupportedKey: "该系统按键（Win / Pause 等）不支持绑定，请换用其他按键",
     toastRecorded: (k) => `已录入按键：${k}（记得点保存）`,
     toastKeyCleared: "已清空快捷键（记得点保存）",
     toastDiscoveredSaved: (name) => `已收录到本地战备库：${name}`,
@@ -2566,6 +2567,7 @@ const I18N = {
     },
     recordingKey: "Press key (Esc)",
     toastImeHint: "IME intercepted this key; switch to English input mode and try again",
+    toastUnsupportedKey: "System keys (Win / Pause, etc.) cannot be bound; please choose another key",
     toastRecorded: (k) => `Bound key: ${k} (remember to Save)`,
     toastKeyCleared: "Hotkey cleared (remember to Save)",
     toastDiscoveredSaved: (name) => `Saved to library: ${name}`,
@@ -2595,7 +2597,7 @@ let wikiIconsCancelling = false;
 let updateBannerDismissedTag = "";
 let isDirty = false;
 let pendingForceSync = false;
-let pendingPresetSync = false;
+let pendingPresetSyncCount = 0;
 let pendingSync46 = false;
 let deleteProfileArmed = false;
 let deleteProfileTimer = null;
@@ -2711,6 +2713,7 @@ function postNative(obj) {
   }
 }
 function switchTab(id, btn) {
+  cancelRecordKey();
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
   document.getElementById("tab-" + id).classList.add("active");
@@ -3029,6 +3032,7 @@ function applyLanguageUi() {
 }
 
 function setLanguage(lang) {
+  cancelRecordKey();
   const next = normalizeLang(lang);
   if (next === currentLang) {
     applyLanguageUi();
@@ -3036,9 +3040,13 @@ function setLanguage(lang) {
   }
   currentLang = next;
   if (state.config) state.config.language = currentLang;
-  pendingForceSync = true;
+  const selLang = document.getElementById("selLanguage");
+  if (selLang) selLang.value = currentLang;
   applyLanguageUi();
-  renderConfigForm();
+  // Preserve unsaved form edits if isDirty; only re-render config inputs when clean.
+  if (!isDirty) {
+    renderConfigForm();
+  }
   renderSlots();
   renderAutoEquip();
   renderDbTable();
@@ -3071,6 +3079,23 @@ function restoreRecordingBtn(t) {
   const vk = getTargetCurrentVk(t);
   t.btn.textContent = (vk !== null) ? vkLabel(vk) : (t.prevText || "");
 }
+
+function cancelRecordKey() {
+  if (!recordingTarget) return;
+  const t = recordingTarget;
+  recordingTarget = null;
+  restoreRecordingBtn(t);
+}
+
+window.addEventListener("blur", () => {
+  cancelRecordKey();
+});
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+});
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+});
 
 function startRecordKey(field, btnEl, slotIdx = -1, allowMouse = false) {
   if (recordingTarget) {
@@ -3144,6 +3169,11 @@ window.addEventListener("keydown", (e) => {
   }
   if (!vk || vk === 229) {
     showToast(dict().toastImeHint);
+    return;
+  }
+  // Reject non-bindable system keys (LWin/RWin/Apps/Pause/PrintScreen) that lack reliable scan codes or hijack focus.
+  if (vk === 19 || vk === 44 || vk === 91 || vk === 92 || vk === 93) {
+    showToast(dict().toastUnsupportedKey);
     return;
   }
   finishRecord(vk);
@@ -3835,7 +3865,7 @@ function selectLoadoutPreset(id) {
   if (active && active.id === id) return;
   resetDeleteLoadoutPresetArm();
   state.config.active_loadout_preset_id = id;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   renderAutoEquip();
   postNative({ type: "select_loadout_preset", id });
 }
@@ -3847,7 +3877,7 @@ function createLoadoutPreset() {
   const active = getActiveLoadoutPreset();
   const slots = active ? normalizeFourSlots(active.slots) : ["", "", "", ""];
   resetDeleteLoadoutPresetArm();
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   postNative({ type: "create_loadout_preset", name, slots });
   if (inp) inp.value = "";
 }
@@ -3865,7 +3895,7 @@ function renameActiveLoadoutPreset() {
   }
   resetDeleteLoadoutPresetArm();
   active.name = name;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   renderAutoEquip();
   postNative({ type: "rename_loadout_preset", id: active.id, name });
   if (inp) inp.value = "";
@@ -3891,21 +3921,21 @@ function deleteActiveLoadoutPreset() {
   }
   resetDeleteLoadoutPresetArm();
   aePickerSlot = -1;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   postNative({ type: "delete_loadout_preset", id: active.id });
 }
 
 function importHudToLoadoutPreset() {
   const active = getActiveLoadoutPreset();
   if (!active) return;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   postNative({ type: "import_hud_to_loadout_preset", id: active.id });
 }
 
 function syncLoadoutPresetTo46() {
   const active = getActiveLoadoutPreset();
   if (!active) return;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   pendingSync46 = true;
   postNative({ type: "sync_loadout_preset_to_46", id: active.id });
 }
@@ -3953,7 +3983,7 @@ function clearAeSlot(slotIdx) {
   if (!slots[slotIdx]) return;
   slots[slotIdx] = "";
   active.slots = slots;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   renderAutoEquip();
   postNative({ type: "update_loadout_preset_slots", id: active.id, slots });
 }
@@ -3973,7 +4003,7 @@ function pickAeStratagem(stratagemId) {
     slots[aePickerSlot] = stratagemId;
   }
   active.slots = slots;
-  pendingPresetSync = true;
+  pendingPresetSyncCount++;
   postNative({ type: "update_loadout_preset_slots", id: active.id, slots });
 
   let nextEmpty = -1;
@@ -4758,19 +4788,34 @@ if (window.chrome && window.chrome.webview) {
     if (!msg) return;
     if (msg.type === "state") {
       const preserveUnsaved = isDirty && !pendingForceSync;
+      const hadPresetPending = pendingPresetSyncCount > 0;
+      const morePresetRepliesPending = pendingPresetSyncCount > 1;
+      if (pendingPresetSyncCount > 0) {
+        pendingPresetSyncCount--;
+      }
       let synced46 = false;
       if (!preserveUnsaved) {
+        const prevPresets = (morePresetRepliesPending && !pendingForceSync && state.config)
+          ? state.config.loadout_presets : null;
+        const prevActivePresetId = (morePresetRepliesPending && !pendingForceSync && state.config)
+          ? state.config.active_loadout_preset_id : null;
         state.config = msg.config || state.config;
+        if (prevPresets && state.config) {
+          state.config.loadout_presets = prevPresets;
+          state.config.active_loadout_preset_id = prevActivePresetId;
+        }
         if (state.config) {
           currentLang = normalizeLang(state.config.language);
         }
         if (pendingForceSync) {
           pendingForceSync = false;
+          pendingPresetSyncCount = 0;
           setDirty(false);
         }
-        pendingPresetSync = false;
-        pendingSync46 = false;
-      } else if (pendingPresetSync && msg.config && state.config) {
+        if (pendingPresetSyncCount === 0) {
+          pendingSync46 = false;
+        }
+      } else if (hadPresetPending && !morePresetRepliesPending && msg.config && state.config) {
         if (Array.isArray(msg.config.loadout_presets)) {
           state.config.loadout_presets = msg.config.loadout_presets;
         }
@@ -4781,7 +4826,6 @@ if (window.chrome && window.chrome.webview) {
           state.config.loadout_slots = msg.config.loadout_slots;
           synced46 = true;
         }
-        pendingPresetSync = false;
         pendingSync46 = false;
       }
       state.stratagems = msg.stratagems || state.stratagems;
@@ -4812,6 +4856,8 @@ if (window.chrome && window.chrome.webview) {
       if (Array.isArray(msg.logs)) state.logs = msg.logs;
       renderOverview();
       updateWikiIconsProgressUi();
+    } else if (msg.type === "sync_loadout_noop") {
+      pendingForceSync = false;
     } else if (msg.type === "config_saved") {
       if (msg.ok) {
         setDirty(false);

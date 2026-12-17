@@ -1201,6 +1201,178 @@ void TestUpdater(const std::filesystem::path& repo) {
     std::filesystem::remove_all(root_tmp, ec);
 }
 
+void TestLowRiskReliabilityFixes() {
+    std::cout << "--- TestLowRiskReliabilityFixes ---\n";
+
+    // 1. ConfigFromJson null & mismatched-type resilience
+    {
+        hd2::AppConfig cfg = hd2::DefaultConfig();
+        nlohmann::json dirty = {
+            {"open_key_vk", nullptr},
+            {"key_hold_ms", "not_a_number"},
+            {"only_in_game", nullptr},
+            {"wheel_scale", nullptr},
+            {"pin_mission_sectors", 123},
+            {"crosshair", {{"enabled", nullptr}, {"opacity", "bad"}, {"offset_x", nullptr}}},
+            {"custom_slots", nlohmann::json::array({{{"stratagem_id", nullptr}, {"hotkey_vk", nullptr}, {"hotkey_enabled", "yes"}}})},
+            {"loadout_anchor_rect", {{"x", nullptr}, {"y", "bad"}, {"w", 64}, {"h", 64}}},
+            {"loadout_presets", nlohmann::json::array({{{"id", nullptr}, {"name", nullptr}}})},
+        };
+        bool threw = false;
+        try {
+            hd2::ConfigFromJson(dirty, cfg);
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw, "ConfigFromJson survives null and mismatched-type JSON fields without throwing");
+        CHECK(cfg.open_key_vk == VK_LCONTROL, "ConfigFromJson keeps default open_key_vk on null");
+        CHECK(cfg.only_in_game == true, "ConfigFromJson keeps default only_in_game on null");
+        CHECK(cfg.loadout_anchor_rect.w == 64 && cfg.loadout_anchor_rect.x == 0,
+              "ConfigFromJson parses valid sibling fields alongside nulls");
+    }
+
+    // 2. ConfigFromJson active_profile_id switch + partial profile-scoped field does not clobber target profile
+    {
+        hd2::AppConfig cfg = hd2::DefaultConfig();
+        cfg.wheel_source_mode = hd2::WheelSourceMode::DynamicHud;
+        cfg.pin_mission_sectors = false;
+        cfg.loadout_slots = {"eagle_500kg_bomb", "", "", ""};
+        hd2::SyncActiveFieldsToProfile(cfg);
+        const std::string p1 = cfg.active_profile_id;
+
+        const std::string p2 = hd2::CreateProfileFromActive(cfg, "Bots");
+        cfg.wheel_source_mode = hd2::WheelSourceMode::Loadout4Plus6;
+        cfg.pin_mission_sectors = false;
+        cfg.loadout_slots = {"orbital_laser", "", "", ""};
+        hd2::SyncActiveFieldsToProfile(cfg);
+
+        CHECK(hd2::SwitchActiveProfile(cfg, p1), "SwitchActiveProfile back to p1 succeeds");
+        nlohmann::json partial_switch = {
+            {"active_profile_id", p2},
+            {"pin_mission_sectors", true},
+        };
+        hd2::ConfigFromJson(partial_switch, cfg);
+        CHECK(cfg.active_profile_id == p2, "Partial switch updates active_profile_id to p2");
+        CHECK(cfg.pin_mission_sectors == true, "Partial switch applies explicit pin_mission_sectors override");
+        CHECK(cfg.wheel_source_mode == hd2::WheelSourceMode::Loadout4Plus6,
+              "Partial switch preserves target profile wheel_source_mode (not clobbered by p1)");
+        CHECK(cfg.loadout_slots[0] == "orbital_laser",
+              "Partial switch preserves target profile loadout_slots (not clobbered by p1)");
+    }
+
+    // 3. MergeWikiCargoJson survives null fields in Cargo rows
+    {
+        nlohmann::json rows = nlohmann::json::array();
+        for (int i = 0; i < 22; ++i) {
+            rows.push_back({
+                {"title", {
+                    {"title", "Test Stratagem " + std::to_string(i)},
+                    {"_pageName", nullptr},
+                    {"stratagem code", "<img alt=\"Stratagem Arrow Up\"/><img alt=\"Stratagem Arrow Down\"/><img alt=\"Stratagem Arrow Left\"/><img alt=\"Stratagem Arrow Right\"/>"},
+                    {"stratagem type", (i % 2 == 0) ? nlohmann::json(nullptr) : nlohmann::json("Orbital")},
+                    {"permit type", nullptr},
+                    {"base cooldown", nullptr},
+                    {"image", nullptr},
+                }}
+            });
+        }
+        hd2::StratagemDatabase test_db;
+        const auto mres = test_db.MergeWikiCargoJson(nlohmann::json{{"cargoquery", std::move(rows)}}.dump());
+        CHECK(mres.ok, "MergeWikiCargoJson succeeds when optional Cargo fields are null");
+        CHECK(mres.added_count == 22, "MergeWikiCargoJson parses all 22 rows with null optional fields");
+    }
+
+    // 4. Gamepad stick coalescing preserves zero <-> non-zero flick transitions
+    {
+        CHECK(!hd2::GamepadEngine::CanCoalesceStickVectors(0.0f, -0.95f, 0.0f, 0.0f),
+              "Stick coalescing never lets (0,0) overwrite a pending non-zero flick");
+        CHECK(!hd2::GamepadEngine::CanCoalesceStickVectors(0.0f, 0.0f, 0.0f, -0.95f),
+              "Stick coalescing preserves zero -> non-zero transition");
+        CHECK(hd2::GamepadEngine::CanCoalesceStickVectors(0.2f, -0.8f, 0.3f, -0.9f),
+              "Stick coalescing still merges consecutive non-zero motion samples");
+        CHECK(hd2::GamepadEngine::CanCoalesceStickVectors(0.0f, 0.0f, 0.0f, 0.0f),
+              "Stick coalescing merges consecutive zero samples");
+    }
+
+    // 5. Mission pinned-sector rules (fuzzy_repaired excluded; ABCD->ABEF resets; AB->ABCD does NOT reset)
+    {
+        hd2::WheelItem clean_red{};
+        clean_red.stratagem_id = "eagle_500kg_bomb";
+        clean_red.color = hd2::StratagemColor::Red;
+        clean_red.db_verified = true;
+        CHECK(hd2::IsPinnableMissionStratagem(clean_red), "Clean DB-verified Red stratagem is pinnable");
+
+        hd2::WheelItem fuzzy_red = clean_red;
+        fuzzy_red.fuzzy_repaired = true;
+        CHECK(!hd2::IsPinnableMissionStratagem(fuzzy_red),
+              "Fuzzy-repaired guess is excluded from permanent mission pinning");
+
+        hd2::WheelItem hellbomb{};
+        hellbomb.stratagem_id = "hellbomb";
+        hellbomb.color = hd2::StratagemColor::Yellow;
+        hellbomb.db_verified = true;
+        CHECK(!hd2::IsPinnableMissionStratagem(hellbomb), "Contextual Yellow Hellbomb is not pinned");
+
+        CHECK(!hd2::ShouldResetMissionPins(/*existing=*/2, /*live=*/4, /*overlap=*/2, /*brand_new=*/2),
+              "Same-mission CD recovery (AB -> ABCD) does NOT falsely reset pins");
+        CHECK(!hd2::ShouldResetMissionPins(/*existing=*/3, /*live=*/5, /*overlap=*/3, /*brand_new=*/2),
+              "Same-mission bonus free stratagem (ABC -> ABCDE) does NOT falsely reset pins");
+        CHECK(hd2::ShouldResetMissionPins(/*existing=*/4, /*live=*/4, /*overlap=*/2, /*brand_new=*/2),
+              "New mission 2-stratagem swap (ABCD -> ABEF) resets mission pins");
+        CHECK(hd2::ShouldResetMissionPins(/*existing=*/4, /*live=*/4, /*overlap=*/0, /*brand_new=*/4),
+              "New mission full loadout swap (ABCD -> EFGH) resets mission pins");
+    }
+
+    // 6. SVG rasterizer rejects blank SVGs and scales percentage width/height SVGs with viewBox
+    {
+        hd2::BgraImage blank_out;
+        const std::string blank_svg =
+            "<svg viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        CHECK(!hd2::WikiIconFetcher::RasterizeSvgToBgra(blank_svg, 96, blank_out),
+              "RasterizeSvgToBgra rejects completely empty/blank SVG");
+
+        hd2::BgraImage pct_out;
+        const std::string pct_svg =
+            "<svg width=\"100%\" height=\"100%\" viewBox=\"0 0 64 64\" xmlns=\"http://www.w3.org/2000/svg\">"
+            "<circle cx=\"32\" cy=\"32\" r=\"20\" fill=\"#facc15\"/></svg>";
+        CHECK(hd2::WikiIconFetcher::RasterizeSvgToBgra(pct_svg, 96, pct_out) && pct_out.width == 96,
+              "RasterizeSvgToBgra renders percentage width/height SVG with viewBox cleanly");
+    }
+
+    // 7. Disk-loaded icon cache allows crisp quality upgrade (not locked at 1.0f) while blocking glare downgrades
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() / L"hd2_test_icon_quality";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        hd2::BgraImage dummy;
+        dummy.width = 32;
+        dummy.height = 32;
+        dummy.bgra.assign(32u * 32u * 4u, 0);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                const size_t o = (static_cast<size_t>(y) * 32u + static_cast<size_t>(x)) * 4u;
+                dummy.bgra[o + 0] = static_cast<uint8_t>((x * 7) & 0xFF);
+                dummy.bgra[o + 1] = static_cast<uint8_t>((y * 7) & 0xFF);
+                dummy.bgra[o + 2] = 200;
+                dummy.bgra[o + 3] = 255;
+            }
+        }
+        hd2::FastScreenCapturer cap;
+        std::string serr;
+        CHECK(cap.SavePng(dummy, tmp_dir / L"eagle_500kg_bomb.png", serr), "Saved test icon PNG");
+
+        hd2::LoadoutRecognizer rec;
+        CHECK(rec.LoadIconCache(cap, tmp_dir) == 1, "LoadIconCache loaded 1 test icon");
+        CHECK(!rec.RegisterInGameIcon("eagle_500kg_bomb", dummy, 0.75f),
+              "Glare-quality capture (0.75) does not overwrite disk-loaded icon");
+        CHECK(rec.RegisterInGameIcon("eagle_500kg_bomb", dummy, 0.96f),
+              "Crisp capture (0.96) upgrades disk-loaded icon instead of being locked at 1.0f");
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1224,6 +1396,7 @@ int main(int argc, char** argv) {
     TestLoadoutAutoEquipLocator(db);
     TestMouseOpenKeySupport();
     TestUpdater(repo);
+    TestLowRiskReliabilityFixes();
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

@@ -98,6 +98,11 @@ std::string NormalizeCooldown(std::string s) {
     return s;
 }
 
+std::string SafeJsonString(const nlohmann::json& j, const char* key, const char* fallback = "") {
+    auto it = j.find(key);
+    return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string(fallback);
+}
+
 int EntryRichnessScore(const StratagemEntry& e) {
     int s = 0;
     if (!e.category.empty()) s += 4;
@@ -416,15 +421,15 @@ bool StratagemDatabase::LoadFromFile(const std::filesystem::path& path, std::str
         for (const auto& item : j["stratagems"]) {
             if (!item.is_object()) continue;
             StratagemEntry e;
-            e.id = item.value("id", "");
-            e.name_en = item.value("name_en", "");
-            e.name_zh = item.value("name_zh", "");
-            e.code = StringToCode(item.value("code", ""));
-            e.color = StringToColor(item.value("color", "yellow"));
-            e.category = item.value("category", "");
-            e.cooldown = item.value("cooldown", "");
-            e.wiki_image = item.value("wiki_image", "");
-            e.source = item.value("source", "wiki");
+            e.id = SafeJsonString(item, "id");
+            e.name_en = SafeJsonString(item, "name_en");
+            e.name_zh = SafeJsonString(item, "name_zh");
+            e.code = StringToCode(SafeJsonString(item, "code"));
+            e.color = StringToColor(SafeJsonString(item, "color", "yellow"));
+            e.category = SafeJsonString(item, "category");
+            e.cooldown = SafeJsonString(item, "cooldown");
+            e.wiki_image = SafeJsonString(item, "wiki_image");
+            e.source = SafeJsonString(item, "source", "wiki");
             if (e.id.empty() && !e.name_en.empty()) e.id = SlugifyId(e.name_en);
             if (e.name_zh.empty()) {
                 e.name_zh = LookupBuiltinZh(e.name_en, e.id);
@@ -440,8 +445,8 @@ bool StratagemDatabase::LoadFromFile(const std::filesystem::path& path, std::str
             }
         }
         entries_ = std::move(loaded);
-        synced_at_utc_ = j.value("synced_at_utc", "");
-        source_url_ = j.value("source_url", "https://helldivers.wiki.gg/api.php");
+        synced_at_utc_ = SafeJsonString(j, "synced_at_utc");
+        source_url_ = SafeJsonString(j, "source_url", "https://helldivers.wiki.gg/api.php");
         RebuildIndex();
         return true;
     } catch (const std::exception& ex) {
@@ -815,11 +820,11 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
             if (!row.is_object() || !row.contains("title") || !row["title"].is_object()) continue;
             const auto& t = row["title"];
 
-            std::string name_en = TrimAscii(DecodeHtmlEntities(t.value("title", "")));
+            std::string name_en = TrimAscii(DecodeHtmlEntities(SafeJsonString(t, "title")));
             if (name_en.empty()) {
-                name_en = TrimAscii(DecodeHtmlEntities(t.value("_pageName", "")));
+                name_en = TrimAscii(DecodeHtmlEntities(SafeJsonString(t, "_pageName")));
             }
-            const std::string code_html = t.value("stratagem code", "");
+            const std::string code_html = SafeJsonString(t, "stratagem code");
             const auto code = ParseWikiCodeHtml(code_html);
             if (name_en.empty() || code.size() < 2 || code.size() > 12) continue;
 
@@ -827,9 +832,9 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
             if (id.empty()) continue;
             ++parsed_rows;
 
-            const std::string category = TrimAscii(DecodeHtmlEntities(t.value("stratagem type", "")));
+            const std::string category = TrimAscii(DecodeHtmlEntities(SafeJsonString(t, "stratagem type")));
             const std::string cat_low = LowerAscii(category);
-            const std::string permit = LowerAscii(DecodeHtmlEntities(t.value("permit type", "")));
+            const std::string permit = LowerAscii(DecodeHtmlEntities(SafeJsonString(t, "permit type")));
 
             // Ship / Objective / Mission stratagems are always Yellow (even if Wiki mislabels
             // permit_type as Supply on SOS Beacon, drills, Dark Fluid Vessel, etc.).
@@ -855,8 +860,8 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
             fresh.code = code;
             fresh.color = color;
             fresh.category = category;
-            fresh.cooldown = NormalizeCooldown(DecodeHtmlEntities(t.value("base cooldown", "")));
-            fresh.wiki_image = TrimAscii(DecodeHtmlEntities(t.value("image", "")));
+            fresh.cooldown = NormalizeCooldown(DecodeHtmlEntities(SafeJsonString(t, "base cooldown")));
+            fresh.wiki_image = TrimAscii(DecodeHtmlEntities(SafeJsonString(t, "image")));
             fresh.source = "wiki";
             fresh.name_zh = LookupBuiltinZh(fresh.name_en, fresh.id);
 

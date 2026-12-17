@@ -223,6 +223,11 @@ void GamepadEngine::DrainEvents() {
                     cb_.on_connection_changed(ev.flag, ev.int_val);
                 }
                 break;
+            case EventType::CancelWheel:
+                if (cb_.on_cancel_wheel) {
+                    cb_.on_cancel_wheel();
+                }
+                break;
         }
     }
 }
@@ -307,6 +312,13 @@ bool GamepadEngine::IsButtonPressed(uint16_t buttons, uint8_t left_trigger, uint
     return false;
 }
 
+bool GamepadEngine::CanCoalesceStickVectors(float prev_nx, float prev_ny, float next_nx, float next_ny) noexcept {
+    const bool prev_zero = (prev_nx == 0.0f && prev_ny == 0.0f);
+    const bool next_zero = (next_nx == 0.0f && next_ny == 0.0f);
+    // Preserve zero <-> non-zero transitions so rapid flick-then-release never drops the flick timestamp.
+    return prev_zero == next_zero;
+}
+
 bool GamepadEngine::EvalButtonWithHysteresis(const XInputGamepad& gp, GamepadButton btn, bool prev_down) {
     if (btn == GamepadButton::LT) {
         return prev_down ? (gp.bLeftTrigger >= kTriggerReleaseThreshold)
@@ -357,9 +369,14 @@ void GamepadEngine::UnloadXInput() {
 void GamepadEngine::PushEvent(const Event& ev) {
     {
         std::lock_guard<std::mutex> lk(event_mtx_);
-        if (!event_queue_.empty() &&
-            ((ev.type == EventType::StickVector && event_queue_.back().type == EventType::StickVector) ||
-             (ev.type == EventType::ConnectionChanged && event_queue_.back().type == EventType::ConnectionChanged))) {
+        const bool can_coalesce =
+            !event_queue_.empty() &&
+            ((ev.type == EventType::StickVector &&
+              event_queue_.back().type == EventType::StickVector &&
+              CanCoalesceStickVectors(event_queue_.back().nx, event_queue_.back().ny, ev.nx, ev.ny)) ||
+             (ev.type == EventType::ConnectionChanged &&
+              event_queue_.back().type == EventType::ConnectionChanged));
+        if (can_coalesce) {
             event_queue_.back() = ev;
         } else {
             if (event_queue_.size() >= kMaxQueuedEvents) {
@@ -400,6 +417,9 @@ void GamepadEngine::PollThreadLoop() {
     uint64_t seen_reset_gen = 0;
     GamepadConfig prev_cfg{};
     bool prev_active_game_mode = false;
+    bool prev_wheel_open = false;
+    bool has_last_packet = false;
+    DWORD last_packet_number = 0;
 
     bool open_down = false;
     bool confirm_down = false;
@@ -413,6 +433,11 @@ void GamepadEngine::PollThreadLoop() {
         Event ev{};
         ev.type = EventType::OpenButtonEdge;
         ev.flag = down;
+        PushEvent(ev);
+    };
+    auto emit_cancel_wheel = [&]() {
+        Event ev{};
+        ev.type = EventType::CancelWheel;
         PushEvent(ev);
     };
     auto emit_stick = [&](float nx, float ny) {
@@ -439,11 +464,13 @@ void GamepadEngine::PollThreadLoop() {
         PushEvent(ev);
     };
 
-    auto clear_transient_local = [&](bool emit_releases) {
-        if (emit_releases) {
-            if (open_down) {
+    auto clear_transient_local = [&](bool emit_cancel, bool current_wheel_open) {
+        if (emit_cancel) {
+            // Emit explicit CancelWheel (never OpenButtonEdge(false)) so disconnect / slot switch /
+            // config disable never commits a stratagem on the current sector!
+            if (open_down || current_wheel_open) {
                 open_down = false;
-                emit_open_edge(false);
+                emit_cancel_wheel();
             }
             if (lt_aim_down) {
                 lt_aim_down = false;
@@ -464,6 +491,7 @@ void GamepadEngine::PollThreadLoop() {
         }
         confirm_down = false;
         repeat_down = false;
+        has_last_packet = false;
     };
 
     for (;;) {
@@ -495,26 +523,31 @@ void GamepadEngine::PollThreadLoop() {
 
         if (reset_gen != seen_reset_gen) {
             seen_reset_gen = reset_gen;
-            clear_transient_local(false);
+            clear_transient_local(false, wheel_open);
         }
 
         const bool active_game_mode = (cfg.enabled && game_fg);
 
         if (!active_game_mode) {
             if (prev_active_game_mode) {
-                // If user disabled gamepad while still in-game, release held open/aim states cleanly.
-                clear_transient_local(game_fg);
+                // If user disabled gamepad while still in-game, cancel any open wheel & release aim cleanly.
+                clear_transient_local(game_fg, wheel_open);
                 prev_active_game_mode = false;
             }
+            has_last_packet = false;
+            prev_wheel_open = wheel_open;
             prev_cfg = cfg;
             if (!settings_visible) {
                 continue;
             }
         } else {
+            if (!prev_active_game_mode || cfg != prev_cfg || wheel_open != prev_wheel_open) {
+                has_last_packet = false;
+            }
             if (prev_active_game_mode) {
                 if (cfg.open_button != prev_cfg.open_button && open_down) {
                     open_down = false;
-                    emit_open_edge(false);
+                    emit_cancel_wheel();
                 }
                 if (cfg.confirm_button != prev_cfg.confirm_button) {
                     confirm_down = false;
@@ -522,13 +555,16 @@ void GamepadEngine::PollThreadLoop() {
                 if (cfg.repeat_last_button != prev_cfg.repeat_last_button) {
                     repeat_down = false;
                 }
-                const bool lt_allowed = cfg.aim_crosshair_on_lt && cfg.open_button != GamepadButton::LT;
+                const bool lt_allowed = cfg.aim_crosshair_on_lt &&
+                                        cfg.open_button != GamepadButton::LT &&
+                                        !(wheel_open && cfg.confirm_button == GamepadButton::LT);
                 if (!lt_allowed && lt_aim_down) {
                     lt_aim_down = false;
                     emit_lt_aim(false);
                 }
             }
             prev_active_game_mode = true;
+            prev_wheel_open = wheel_open;
             prev_cfg = cfg;
         }
 
@@ -559,9 +595,11 @@ void GamepadEngine::PollThreadLoop() {
                 }
 
                 if (!got_state) {
-                    clear_transient_local(active_game_mode);
+                    clear_transient_local(active_game_mode, wheel_open);
                     UpdateConnectionState(false, -1);
                 } else {
+                    // Active controller switched to a different slot: drop stale held states cleanly first.
+                    clear_transient_local(active_game_mode, wheel_open);
                     UpdateConnectionState(true, active_idx);
                 }
             }
@@ -578,12 +616,16 @@ void GamepadEngine::PollThreadLoop() {
                     }
                 }
                 if (got_state) {
+                    has_last_packet = false;
                     UpdateConnectionState(true, active_idx);
                 }
             }
         }
 
-        if (active_game_mode && got_state) {
+        if (active_game_mode && got_state &&
+            (!has_last_packet || xstate.dwPacketNumber != last_packet_number)) {
+            has_last_packet = true;
+            last_packet_number = xstate.dwPacketNumber;
             const XInputGamepad& gp = xstate.Gamepad;
 
             // 1. Open button rising/falling edge.
@@ -615,9 +657,10 @@ void GamepadEngine::PollThreadLoop() {
                 last_stick_was_zero = true;
             }
 
-            // 3. Confirm button rising edge (only while wheel is open).
+            // 3. Confirm button rising edge (only while wheel is open, and distinct from open_button).
             const bool confirm_now = EvalButtonWithHysteresis(gp, cfg.confirm_button, confirm_down);
-            if (confirm_now && !confirm_down && cfg.confirm_button != GamepadButton::None && wheel_open) {
+            if (confirm_now && !confirm_down && cfg.confirm_button != GamepadButton::None &&
+                cfg.confirm_button != cfg.open_button && wheel_open) {
                 emit_confirm();
             }
             confirm_down = confirm_now;
@@ -629,8 +672,9 @@ void GamepadEngine::PollThreadLoop() {
             }
             repeat_down = repeat_now;
 
-            // 5. LT aim crosshair rising/falling edge (when enabled and LT is not open_button).
-            if (cfg.aim_crosshair_on_lt && cfg.open_button != GamepadButton::LT) {
+            // 5. LT aim crosshair rising/falling edge (suppressed when LT is open_button or active wheel confirm).
+            if (cfg.aim_crosshair_on_lt && cfg.open_button != GamepadButton::LT &&
+                !(wheel_open && cfg.confirm_button == GamepadButton::LT)) {
                 const bool lt_now = lt_aim_down ? (gp.bLeftTrigger >= kTriggerReleaseThreshold)
                                                 : (gp.bLeftTrigger >= kTriggerPressThreshold);
                 if (lt_now != lt_aim_down) {

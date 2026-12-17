@@ -112,6 +112,11 @@ std::string UrlEncodeComponent(std::string_view s) {
     return out;
 }
 
+std::string SafeJsonString(const nlohmann::json& j, const char* key, const char* fallback = "") {
+    auto it = j.find(key);
+    return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string(fallback);
+}
+
 bool HttpGetBytes(HINTERNET connect, const std::wstring& path_and_query, bool secure,
                   std::string& out_body, DWORD& status_out, std::string& err_out,
                   const std::atomic<bool>* cancel_flag = nullptr,
@@ -208,6 +213,13 @@ bool DecodeRasterImageBytes(IWICImagingFactory* wic, const std::string& bytes, i
     UINT src_w = 0;
     UINT src_h = 0;
     if (FAILED(frame->GetSize(&src_w, &src_h)) || src_w == 0 || src_h == 0) return false;
+    // Guard against malformed/decompression-bomb raster dimensions.
+    constexpr UINT kMaxDecodeDim = 8192u;
+    constexpr uint64_t kMaxDecodePixels = 33554432ull;  // 32 MP cap
+    if (src_w > kMaxDecodeDim || src_h > kMaxDecodeDim ||
+        static_cast<uint64_t>(src_w) * static_cast<uint64_t>(src_h) > kMaxDecodePixels) {
+        return false;
+    }
 
     // Preserve aspect ratio with centered letterboxing onto a square dst_size x dst_size canvas.
     const double scale = std::min(static_cast<double>(dst_size) / static_cast<double>(src_w),
@@ -349,6 +361,8 @@ public:
         doc->GetRoot(&root);
         if (root) {
             const bool has_vb = root->IsAttributeSpecified(L"viewBox") != FALSE;
+            const bool has_w_attr = root->IsAttributeSpecified(L"width") != FALSE;
+            const bool has_h_attr = root->IsAttributeSpecified(L"height") != FALSE;
             D2D1_SVG_LENGTH w_len{};
             D2D1_SVG_LENGTH h_len{};
             const bool has_w = SUCCEEDED(root->GetAttributeValue(L"width", &w_len)) &&
@@ -356,8 +370,9 @@ public:
             const bool has_h = SUCCEEDED(root->GetAttributeValue(L"height", &h_len)) &&
                                h_len.value > 0.0f && h_len.units != D2D1_SVG_LENGTH_UNITS_PERCENTAGE;
             if (has_vb) {
-                if (has_w) root->RemoveAttribute(L"width");
-                if (has_h) root->RemoveAttribute(L"height");
+                // Remove both pixel and percentage width/height attributes so viewBox scales cleanly to viewport.
+                if (has_w_attr) root->RemoveAttribute(L"width");
+                if (has_h_attr) root->RemoveAttribute(L"height");
                 D2D1_SVG_PRESERVE_ASPECT_RATIO par{};
                 par.defer = FALSE;
                 par.align = D2D1_SVG_ASPECT_ALIGN_X_MID_Y_MID;
@@ -387,15 +402,27 @@ public:
         out_img.height = size_;
         out_img.bgra.resize(static_cast<size_t>(size_) * static_cast<size_t>(size_) * 4u);
         const size_t row_bytes = static_cast<size_t>(size_) * 4u;
+        int non_bg_pixels = 0;
         for (int y = 0; y < size_; ++y) {
             uint8_t* dst = out_img.bgra.data() + static_cast<size_t>(y) * row_bytes;
             const uint8_t* src = mapped.bits + static_cast<size_t>(y) * mapped.pitch;
             std::memcpy(dst, src, row_bytes);
             for (int x = 0; x < size_; ++x) {
+                const int db = std::abs(static_cast<int>(dst[x * 4 + 0]) - 20);
+                const int dg = std::abs(static_cast<int>(dst[x * 4 + 1]) - 14);
+                const int dr = std::abs(static_cast<int>(dst[x * 4 + 2]) - 11);
+                if (db > 3 || dg > 3 || dr > 3) {
+                    ++non_bg_pixels;
+                }
                 dst[x * 4 + 3] = 255;
             }
         }
         cpu_bmp_->Unmap();
+        if (non_bg_pixels == 0) {
+            // Empty or unsupported SVG produced a completely blank canvas; reject so it never poisons disk cache.
+            out_img = {};
+            return false;
+        }
         return true;
     }
 
@@ -432,6 +459,7 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
     WikiIconFetchResult res{};
     if (cancel_flag.load(std::memory_order_acquire)) {
         res.ok = false;
+        res.cancelled = true;
         res.error = "Cancelled";
         return res;
     }
@@ -448,7 +476,7 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
         if (e.id.empty() || e.wiki_image.empty()) continue;
         if (!seen_ids.insert(e.id).second) continue;
 
-        const auto wiki_png = wiki_icons_dir / (e.id + ".png");
+        const auto wiki_png = wiki_icons_dir / Utf8ToWide(e.id + ".png");
         if (std::filesystem::exists(wiki_png, ec) && !ec) {
             ++res.skipped_count;
             continue;
@@ -504,6 +532,7 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
     for (size_t start = 0; start < targets.size(); start += kBatchSize) {
         if (cancel_flag.load(std::memory_order_acquire)) {
             res.ok = false;
+            res.cancelled = true;
             res.error = "Cancelled";
             return res;
         }
@@ -523,6 +552,7 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
         if (!HttpGetBytes(wiki_conn, Utf8ToWide(api_path), true, json_body, status, err, &cancel_flag)) {
             if (cancel_flag.load(std::memory_order_acquire)) {
                 res.ok = false;
+                res.cancelled = true;
                 res.error = "Cancelled";
                 return res;
             }
@@ -543,8 +573,8 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
                 if (!q.contains(field) || !q[field].is_array()) return;
                 for (const auto& m : q[field]) {
                     if (!m.is_object()) continue;
-                    const std::string from = m.value("from", "");
-                    const std::string to = m.value("to", "");
+                    const std::string from = SafeJsonString(m, "from");
+                    const std::string to = SafeJsonString(m, "to");
                     if (from.empty() || to.empty()) continue;
                     const std::string nf = NormalizeFileKey(from);
                     const std::string nt = NormalizeFileKey(to);
@@ -560,14 +590,14 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
                 for (const auto& [page_id, page] : q["pages"].items()) {
                     (void)page_id;
                     if (!page.is_object()) continue;
-                    const std::string title = page.value("title", "");
+                    const std::string title = SafeJsonString(page, "title");
                     if (!page.contains("imageinfo") || !page["imageinfo"].is_array() ||
                         page["imageinfo"].empty()) {
                         continue;
                     }
                     const auto& ii = page["imageinfo"][0];
                     if (!ii.is_object()) continue;
-                    const std::string img_url = ii.value("url", "");
+                    const std::string img_url = SafeJsonString(ii, "url");
                     if (!title.empty() && !img_url.empty()) {
                         url_by_norm[NormalizeFileKey(title)] = img_url;
                     }
@@ -678,7 +708,7 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
 
         if (icon_ok && !img.Empty()) {
             std::string save_err;
-            if (png_saver.SavePng(img, wiki_icons_dir / (t.id + ".png"), save_err)) {
+            if (png_saver.SavePng(img, wiki_icons_dir / Utf8ToWide(t.id + ".png"), save_err)) {
                 res.fetched_icons.emplace_back(t.id, std::move(img));
                 ++res.downloaded_count;
             } else {
@@ -694,6 +724,7 @@ WikiIconFetchResult WikiIconFetcher::FetchMissingIcons(
 
     if (cancelled || cancel_flag.load(std::memory_order_acquire)) {
         res.ok = false;
+        res.cancelled = true;
         res.error = "Cancelled";
         return res;
     }

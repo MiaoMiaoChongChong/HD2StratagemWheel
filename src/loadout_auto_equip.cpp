@@ -1346,7 +1346,8 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
                                        AutomationGuard& guard,
                                        CaptureFn&& capture_frame,
                                        int step_delay_ms,
-                                       std::string& last_cap_err) {
+                                       std::string& last_cap_err,
+                                       bool allow_category_fallback = true) {
     ScrollStepOutcome out{};
     if (frame.Empty() || !layout.grid_roi.Valid()) {
         out.ok = false;
@@ -1465,18 +1466,22 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
             return out;
         }
 
-        // Fallback Tier 3: On-screen [C] / [Z] category jump button
-        float cat_mad = 0.0f;
-        if (!try_category_btn(cat_mad)) {
-            out.ok = false;
-            return out;
-        }
-        out.mad = std::max(out.mad, cat_mad);
-        if (cat_mad >= kScrollMadThreshold) {
-            st.strategy = ScrollStrategy::CategoryButtons;
-            out.scrolled = true;
-            out.mad = cat_mad;
-            return out;
+        // Fallback Tier 3: On-screen [C] / [Z] category jump button.
+        // Only fall back to category jumping after we have also probed the opposite scroll direction
+        // (so starting at the bottom of the list reverses to WheelAtGrid instead of locking CategoryButtons).
+        if (allow_category_fallback) {
+            float cat_mad = 0.0f;
+            if (!try_category_btn(cat_mad)) {
+                out.ok = false;
+                return out;
+            }
+            out.mad = std::max(out.mad, cat_mad);
+            if (cat_mad >= kScrollMadThreshold) {
+                st.strategy = ScrollStrategy::CategoryButtons;
+                out.scrolled = true;
+                out.mad = cat_mad;
+                return out;
+            }
         }
 
         out.scrolled = false;
@@ -2658,7 +2663,8 @@ AutoEquipResult LoadoutAutoEquipper::Run(
 
                 const ScrollStepOutcome step = ScrollPickerVerified(
                     down, frame, cli_x, cli_y, layout, scroll_state, guard,
-                    capture_frame, step_delay_ms, last_cap_err);
+                    capture_frame, step_delay_ms, last_cap_err,
+                    /*allow_category_fallback=*/(dir_pass > 0));
                 if (!step.ok) {
                     sweep_fatal_error = true;
                     break;

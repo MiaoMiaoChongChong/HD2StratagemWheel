@@ -372,10 +372,21 @@ bool WheelOverlay::OverlapsHudRoi(HWND ref_wnd, float width_ratio, float height_
     if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
 
     RECT base = mi.rcMonitor;
-    RECT wnd_rect{};
-    if (ref_wnd && IsWindow(ref_wnd) && GetWindowRect(ref_wnd, &wnd_rect)) {
-        RECT inter{};
-        if (IntersectRect(&inter, &wnd_rect, &mi.rcMonitor)) base = inter;
+    if (ref_wnd && IsWindow(ref_wnd)) {
+        RECT cli{};
+        POINT tl{0, 0};
+        if (GetClientRect(ref_wnd, &cli) && cli.right > cli.left && cli.bottom > cli.top &&
+            ClientToScreen(ref_wnd, &tl)) {
+            RECT cli_screen{tl.x, tl.y, tl.x + (cli.right - cli.left), tl.y + (cli.bottom - cli.top)};
+            RECT inter{};
+            if (IntersectRect(&inter, &cli_screen, &mi.rcMonitor)) base = inter;
+        } else {
+            RECT wnd_rect{};
+            if (GetWindowRect(ref_wnd, &wnd_rect)) {
+                RECT inter{};
+                if (IntersectRect(&inter, &wnd_rect, &mi.rcMonitor)) base = inter;
+            }
+        }
     }
     const int base_w = std::max<int>(1, static_cast<int>(base.right - base.left));
     const int base_h = std::max<int>(1, static_cast<int>(base.bottom - base.top));
@@ -632,10 +643,12 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     const auto rrc = D2D1::RoundedRect(icon_rc, 6.0f, 6.0f);
                     rt_->FillRoundedRectangle(rrc, br_fill_.Get());
                     rt_->DrawRoundedRectangle(rrc, br_cat_.Get(), (!cd && i == active) ? 2.6f : 1.6f);
-                    wchar_t num_buf[8];
-                    std::swprintf(num_buf, 8, L"#%d", i + 1);
-                    rt_->DrawTextW(num_buf, static_cast<UINT32>(wcslen(num_buf)), font_center_title_.Get(),
-                                   icon_rc, cd ? br_sub_.Get() : br_text_.Get());
+                    if (!cd) {
+                        wchar_t num_buf[8];
+                        std::swprintf(num_buf, 8, L"#%d", i + 1);
+                        rt_->DrawTextW(num_buf, static_cast<UINT32>(wcslen(num_buf)), font_center_title_.Get(),
+                                       icon_rc, br_text_.Get());
+                    }
                 }
 
                 if (cd) {
@@ -706,7 +719,8 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                 rt_->DrawTextW(name_w.c_str(), static_cast<UINT32>(name_w.size()), center_title_fmt,
                                title_rc, br_sub_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 const wchar_t* cd_msg = is_en ? L"On Cooldown" : L"冷却中 / 不可用";
-                rt_->DrawTextW(cd_msg, static_cast<UINT32>(wcslen(cd_msg)), font_sector_.Get(),
+                rt_->DrawTextW(cd_msg, static_cast<UINT32>(wcslen(cd_msg)),
+                               is_en ? font_sector_en_.Get() : font_sector_.Get(),
                                D2D1::RectF(cx - 84.0f, cy - 4.0f, cx + 84.0f, cy + 28.0f), br_sub_.Get(),
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 const wchar_t* cd_sub = is_en ? L"Slot pinned" : L"固定扇区占位";

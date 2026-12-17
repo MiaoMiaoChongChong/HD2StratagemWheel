@@ -67,6 +67,8 @@ private:
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     EventRegistrationToken web_msg_token_{};
     EventRegistrationToken nav_completed_token_{};
+    EventRegistrationToken process_failed_token_{};
+    uint64_t last_process_recovery_tick_ = 0;
     bool webview_ready_ = false;
     bool navigation_completed_ = false;
     std::vector<std::string> pending_json_queue_;

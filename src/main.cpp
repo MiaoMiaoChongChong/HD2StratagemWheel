@@ -204,14 +204,21 @@ struct IconSaveJob {
     uint64_t cache_gen = 0;
 };
 
-bool IsPinnableMissionStratagem(const hd2::WheelItem& it) {
-    if (!it.db_verified || it.unknown_new || it.stratagem_id.empty()) return false;
-    // Pin all carried/free Red, Blue, Green stratagems + core permanent mission Yellows (Reinforce & Resupply).
-    // One-shot / area-contextual Yellow mission stratagems (Hellbomb, Drills, SEAF, Eagle Rearm, SOS, SSSD, etc.)
-    // remain purely dynamic so they never linger as greyed-out ghosts occupying wheel space!
-    if (it.color != hd2::StratagemColor::Yellow) return true;
-    return it.stratagem_id == "reinforce" || it.stratagem_id == "resupply";
+std::string SafeJsonString(const nlohmann::json& j, const char* key, const std::string& fallback = "") {
+    if (!j.is_object()) return fallback;
+    auto it = j.find(key);
+    return (it != j.end() && it->is_string()) ? it->get<std::string>() : fallback;
 }
+
+float SafeJsonFloat(const nlohmann::json& j, const char* key, float fallback) {
+    if (!j.is_object()) return fallback;
+    auto it = j.find(key);
+    if (it == j.end() || !it->is_number()) return fallback;
+    const double v = it->get<double>();
+    return std::isfinite(v) ? static_cast<float>(v) : fallback;
+}
+
+constexpr uint64_t kMinBitBltGapMs = 260;
 
 struct DiscoveredUnknown {
     std::string code;
@@ -224,6 +231,7 @@ struct HudScanRequest {
     HWND fg_wnd = nullptr;
     hd2::CaptureBackend backend = hd2::CaptureBackend::GdiSafe;
     bool from_wheel_open = false;
+    int attempt_num = 0;
     bool save_debug_capture = false;
     bool force_disruptor_mode = false;
     float roi_w = 0.26f;
@@ -235,6 +243,7 @@ struct HudScanRequest {
 struct HudScanResponse {
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
+    int attempt_num = 0;
     bool used_dxgi = false;
     bool cap_ok = false;
     double cap_elapsed_ms = 0.0;
@@ -344,8 +353,10 @@ public:
     bool loadout_scan_in_flight = false;
     bool wheel_hidden_for_scan = false;
     int hud_scan_attempts = 0;
+    int bg_poll_drop_streak = 0;
     uint64_t next_hud_scan_tick = 0;
     uint64_t last_hud_dispatch_tick = 0;
+    bool last_hud_dispatch_from_wheel = false;
     uint64_t disruptor_active_until_tick = 0;
     bool dirty_render = false;
     bool force_render = false;
@@ -630,9 +641,11 @@ public:
 
         // Enforce a calm cooldown between consecutive desktop readbacks so rapid Ctrl taps
         // never spam DWM/GDI BitBlt over a 4K HDR DX12 borderless game.
-        constexpr uint64_t kMinBitBltGapMs = 260;
+        // Exempt the player's FIRST wheel-open scan from a preceding background HUD poll so
+        // pressing Ctrl right after a background poll refreshes immediately instead of waiting 260ms.
         const uint64_t now = GetTickCount64();
-        if (last_hud_dispatch_tick > 0 && (now - last_hud_dispatch_tick) < kMinBitBltGapMs) {
+        const bool exempt_from_poll_gap = from_wheel_open && (hud_scan_attempts == 0) && !last_hud_dispatch_from_wheel;
+        if (!exempt_from_poll_gap && last_hud_dispatch_tick > 0 && (now - last_hud_dispatch_tick) < kMinBitBltGapMs) {
             if (from_wheel_open) {
                 next_hud_scan_tick = last_hud_dispatch_tick + kMinBitBltGapMs;
             }
@@ -661,6 +674,7 @@ public:
         req.fg_wnd = fg_wnd;
         req.backend = cfg.capture_backend;
         req.from_wheel_open = from_wheel_open;
+        req.attempt_num = from_wheel_open ? (hud_scan_attempts + 1) : 0;
         req.save_debug_capture = cfg.debug_save_hud_captures;
         req.force_disruptor_mode = (now < disruptor_active_until_tick);
         req.roi_w = roi_w;
@@ -670,6 +684,7 @@ public:
 
         if (from_wheel_open) ++hud_scan_attempts;
         last_hud_dispatch_tick = now;
+        last_hud_dispatch_from_wheel = from_wheel_open;
         hud_scan_in_flight = true;
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
@@ -756,6 +771,7 @@ public:
             HudScanResponse resp{};
             resp.wheel_session_id = req.wheel_session_id;
             resp.from_wheel_open = req.from_wheel_open;
+            resp.attempt_num = req.attempt_num;
             resp.used_dxgi = cap.used_dxgi;
             resp.cap_ok = cap.ok && !cap.image.Empty();
             resp.cap_elapsed_ms = cap.elapsed_ms;
@@ -996,14 +1012,17 @@ public:
                 if (wheel_active) dirty_render = true;
             }
 
+            const uint64_t next_retry_tick = std::max<uint64_t>(now + 200u, last_hud_dispatch_tick + kMinBitBltGapMs);
+            const int max_wheel_attempts = active_items.empty() ? 3 : 2;
+
             if (!resp.cap_ok) {
                 AppendDiskLog(std::string("HUD capture failed [") + (resp.used_dxgi ? "dxgi" : "gdi") + "]: " + resp.cap_error);
                 if (cfg.debug_save_hud_captures && resp.from_wheel_open) {
                     AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + resp.cap_error);
                 }
                 if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                    if (hud_scan_attempts < 2) {
-                        next_hud_scan_tick = now + 220;
+                    if (hud_scan_attempts < max_wheel_attempts) {
+                        next_hud_scan_tick = next_retry_tick;
                     } else {
                         pending_hud_refresh = false;
                     }
@@ -1019,7 +1038,7 @@ public:
                 std::snprintf(diag, sizeof(diag),
                               "HUD scan [%s] attempt=%d items=%zu blobs=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
                               resp.used_dxgi ? "dxgi" : "gdi",
-                              hud_scan_attempts,
+                              resp.attempt_num,
                               resp.rec.items.size(),
                               resp.rec.detected_arrow_blobs,
                               resp.cap_elapsed_ms,
@@ -1032,9 +1051,9 @@ public:
             const bool scan_ok = resp.rec.ok && !resp.rec.items.empty();
             if (!scan_ok) {
                 if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                    // Cap retries to 1 calm confirmation scan (+220ms) instead of hammering DWM 4x/370ms.
-                    if (hud_scan_attempts < 2) {
-                        next_hud_scan_tick = now + 220;
+                    // Align calm retries with kMinBitBltGapMs; allow a 3rd recovery scan only if wheel is still empty.
+                    if (hud_scan_attempts < max_wheel_attempts) {
+                        next_hud_scan_tick = next_retry_tick;
                     } else {
                         pending_hud_refresh = false;
                     }
@@ -1064,21 +1083,39 @@ public:
             }
             const bool in_disruptor = resp.rec.disruptor_detected || (now < disruptor_active_until_tick);
 
-            const size_t prev_cached_count = cached_hud_items.size();
-            const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
-
-            // If item count suddenly plunges >50% on attempt 1 within 15s (e.g. brief explosion/flash over HUD),
-            // preserve the valid recent cache and schedule 1 calm confirmation rescan before overwriting wheel sectors!
-            const bool suspicious_drop = !in_disruptor && resp.from_wheel_open &&
-                                         (hud_scan_attempts == 1) && prev_cache_recent &&
-                                         (prev_cached_count >= 4) &&
-                                         (resp.rec.items.size() * 2 < prev_cached_count);
-            if (suspicious_drop && wheel_active && resp.wheel_session_id == wheel_session_id) {
-                AppendDiskLog("HUD suspicious drop deferred for confirmation rescan (" +
-                              std::to_string(prev_cached_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
-                next_hud_scan_tick = now + 200;
-                continue;
+            // Count currently-ready (non-cooldown) items in recent cache so pinned CD ghosts never skew drop checks.
+            size_t prev_ready_count = 0;
+            for (const auto& it : cached_hud_items) {
+                if (!it.on_cooldown) ++prev_ready_count;
             }
+            const bool prev_cache_recent = (cached_hud_tick > 0) && ((now - cached_hud_tick) < 15000);
+            const bool is_sharp_drop = !in_disruptor && prev_cache_recent &&
+                                       (prev_ready_count >= 4) &&
+                                       (resp.rec.items.size() * 2 < prev_ready_count);
+
+            // Protect against sudden >50% count plunges (e.g. brief explosion/flash over HUD):
+            // - Wheel-open attempt 1 (even if wheel closed before this in-flight frame returned): never overwrite cache!
+            // - Background HUD poll: require 2 consecutive matching polls before accepting a >50% plunge.
+            if (is_sharp_drop) {
+                if (resp.from_wheel_open && resp.attempt_num == 1) {
+                    if (wheel_active && resp.wheel_session_id == wheel_session_id) {
+                        AppendDiskLog("HUD suspicious drop deferred for confirmation rescan (" +
+                                      std::to_string(prev_ready_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
+                        next_hud_scan_tick = next_retry_tick;
+                    } else {
+                        AppendDiskLog("HUD suspicious drop from closed wheel session discarded (" +
+                                      std::to_string(prev_ready_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
+                    }
+                    continue;
+                }
+                if (!resp.from_wheel_open && bg_poll_drop_streak < 1) {
+                    ++bg_poll_drop_streak;
+                    AppendDiskLog("HUD background poll suspicious drop deferred (" +
+                                  std::to_string(prev_ready_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
+                    continue;
+                }
+            }
+            bg_poll_drop_streak = 0;
 
             bool added_any_icon = false;
             const float frame_glare_factor = (resp.rec.p90_lum >= 245) ? 0.75f : 1.0f;
@@ -1089,7 +1126,7 @@ public:
                     if (loadout_rec.RegisterInGameIcon(it.stratagem_id, it.icon, quality)) {
                         cached_icon_count = loadout_rec.InGameIconCount();
                         added_any_icon = true;
-                        EnqueueIconSaveJob(icon_cache_dir / (it.stratagem_id + ".png"), it.icon);
+                        EnqueueIconSaveJob(icon_cache_dir / hd2::Utf8ToWide(it.stratagem_id + ".png"), it.icon);
                     }
                 }
                 if (it.unknown_new && !in_disruptor) {
@@ -1142,6 +1179,16 @@ public:
         mission_pinned_tick = 0;
     }
 
+    void StripCooldownPlaceholdersFromCache() {
+        cached_hud_items.erase(
+            std::remove_if(cached_hud_items.begin(), cached_hud_items.end(),
+                           [](const hd2::WheelItem& it) { return it.on_cooldown; }),
+            cached_hud_items.end());
+        if (cached_hud_items.empty()) {
+            cached_hud_tick = 0;
+        }
+    }
+
     std::vector<hd2::WheelItem> MergePinnedMissionItems(const std::vector<hd2::WheelItem>& live_items, uint64_t now) {
         // Auto-reset mission pins if idle > 8 minutes or if a new mission's carried loadout (non-Yellow) changed.
         if (!mission_pinned_items.empty()) {
@@ -1156,14 +1203,14 @@ public:
                 int overlap = 0;
                 int brand_new = 0;
                 for (const auto& it : live_items) {
-                    if (!IsPinnableMissionStratagem(it) || it.color == hd2::StratagemColor::Yellow) continue;
+                    if (!hd2::IsPinnableMissionStratagem(it) || it.color == hd2::StratagemColor::Yellow) continue;
                     ++live_non_yellow;
                     const bool found = std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
                                                    [&](const hd2::WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
                     if (found) ++overlap;
                     else ++brand_new;
                 }
-                if (existing_non_yellow >= 2 && brand_new >= 2 && overlap * 2 < live_non_yellow) {
+                if (hd2::ShouldResetMissionPins(existing_non_yellow, live_non_yellow, overlap, brand_new)) {
                     ResetMissionPins();
                 }
             }
@@ -1188,7 +1235,7 @@ public:
 
         // Append newly seen pinnable stratagems (e.g., an item that was on cooldown during our first scan).
         for (const auto& it : live_items) {
-            if (!IsPinnableMissionStratagem(it)) continue;
+            if (!hd2::IsPinnableMissionStratagem(it)) continue;
             const bool exists = std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
                                             [&](const hd2::WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
             if (!exists && mission_pinned_items.size() < 12) {
@@ -1203,7 +1250,11 @@ public:
         // yellow mission stratagems (Hellbomb, Eagle Rearm, Drills, SEAF, etc.) — they vanish once used!
         std::vector<hd2::WheelItem> merged = mission_pinned_items;
         for (const auto& it : live_items) {
-            if (IsPinnableMissionStratagem(it)) continue;
+            if (hd2::IsPinnableMissionStratagem(it)) continue;
+            const bool already_pinned = std::any_of(
+                mission_pinned_items.begin(), mission_pinned_items.end(),
+                [&](const hd2::WheelItem& p) { return !p.stratagem_id.empty() && p.stratagem_id == it.stratagem_id; });
+            if (already_pinned) continue;
             merged.push_back(it);
         }
         return merged;
@@ -1346,6 +1397,7 @@ public:
     void SwitchProfileAndApply(const std::string& profile_id) {
         if (!hd2::SwitchActiveProfile(cfg, profile_id)) return;
         ResetMissionPins();
+        StripCooldownPlaceholdersFromCache();
         aim_rmb_held = false;
         aim_mmb_suppressed = false;
         std::string err;
@@ -1497,6 +1549,7 @@ public:
     }
 
     void OpenWheel(bool by_gamepad = false) {
+        if (auto_equip_busy.load(std::memory_order_acquire)) return;
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
 
@@ -1513,13 +1566,16 @@ public:
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
             // Instant 0ms display if we already have a recent HUD cache (< 120s old; < 2s under Cognitive Disruptor),
-            // plus silent async live refresh after HUD animation settles!
+            // plus silent async live refresh after HUD animation settles (0ms wait when in-game HUD is Always Visible).
             const uint64_t max_age_ms = (wheel_opened_tick < disruptor_active_until_tick) ? 2000u : 120000u;
             const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < max_age_ms);
             active_items = cache_fresh ? cached_hud_items : std::vector<hd2::WheelItem>{};
             pending_hud_refresh = true;
             hud_scan_attempts = 0;
-            next_hud_scan_tick = wheel_opened_tick + static_cast<uint64_t>(cfg.hud_settle_delay_ms);
+            const uint64_t settle_ms = cfg.hud_always_visible_poll
+                                           ? 0u
+                                           : static_cast<uint64_t>(cfg.hud_settle_delay_ms);
+            next_hud_scan_tick = wheel_opened_tick + settle_ms;
         } else {
             active_items = BuildLoadout4Plus6Items();
             pending_hud_refresh = false;
@@ -1661,7 +1717,7 @@ public:
 
     void FireDirectCustomSlot(int slot_idx) {
         if (slot_idx < 0 || slot_idx >= 6) return;
-        if (wheel_active) return;
+        if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
         if (!IsGameAllowed()) return;
 
         const auto& cs = cfg.custom_slots[slot_idx];
@@ -1687,7 +1743,7 @@ public:
 
     void FireRepeatLastStratagem(bool ignore_kbd_bind = false) {
         if (!ignore_kbd_bind && cfg.repeat_last_hotkey_vk == 0) return;
-        if (wheel_active) return;
+        if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
         if (!IsGameAllowed()) return;
         if (last_called_code.empty()) return;
 
@@ -1704,7 +1760,7 @@ public:
     }
 
     void RunLoadoutScanHotkey() {
-        if (loadout_scan_in_flight) return;
+        if (loadout_scan_in_flight || auto_equip_busy.load(std::memory_order_acquire)) return;
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
         if (!db_snapshot) RefreshDbSnapshot();
@@ -2107,6 +2163,10 @@ public:
                 AddLog("Wiki 图标拉取完成: 新增 " + std::to_string(res.downloaded_count) +
                        " 张" + (res.failed_count > 0 ? ("，失败 " + std::to_string(res.failed_count) + " 张") : ""));
             }
+        } else if (res.cancelled) {
+            AddLog(IsEn()
+                       ? ("Wiki icon download cancelled (" + std::to_string(res.downloaded_count) + " saved)")
+                       : ("已取消 Wiki 图标拉取（本次已保存 " + std::to_string(res.downloaded_count) + " 张）"));
         } else {
             AddLog(std::string(Tr("Wiki 图标拉取失败: ", "Wiki icon download failed: ")) + res.error);
         }
@@ -2114,6 +2174,7 @@ public:
         nlohmann::json msg = {
             {"type", "wiki_icons_done"},
             {"ok", res.ok},
+            {"cancelled", res.cancelled},
             {"requested", res.requested_count},
             {"downloaded", res.downloaded_count},
             {"failed", res.failed_count},
@@ -2598,7 +2659,8 @@ public:
     void HandleWebMessage(const std::string& raw_json) {
         try {
             const auto msg = nlohmann::json::parse(raw_json);
-            const std::string type = msg.value("type", "");
+            if (!msg.is_object()) return;
+            const std::string type = SafeJsonString(msg, "type");
             if (type == "init") {
                 PushStateToUi();
                 if (!post_update_toast.empty()) {
@@ -2628,6 +2690,7 @@ public:
                 }
                 if (was_pin && !cfg.pin_mission_sectors) {
                     ResetMissionPins();
+                    StripCooldownPlaceholdersFromCache();
                 }
                 if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
                     RequestWorkerReleaseDxgi();
@@ -2655,7 +2718,7 @@ public:
                 }.dump());
                 PushStateToUi();
             } else if (type == "switch_profile") {
-                const std::string pid = msg.value("id", "");
+                const std::string pid = SafeJsonString(msg, "id");
                 if (!pid.empty()) {
                     SwitchProfileAndApply(pid);
                     settings_wnd.PostJsonToUi(nlohmann::json{
@@ -2664,7 +2727,7 @@ public:
                     }.dump());
                 }
             } else if (type == "create_profile") {
-                const std::string pname = msg.value("name", "");
+                const std::string pname = SafeJsonString(msg, "name");
                 const std::string new_id = hd2::CreateProfileFromActive(cfg, pname);
                 std::string err;
                 SaveConfigChecked(err);
@@ -2676,8 +2739,8 @@ public:
                 }.dump());
                 PushStateToUi();
             } else if (type == "rename_profile") {
-                const std::string pid = msg.value("id", "");
-                const std::string pname = msg.value("name", "");
+                const std::string pid = SafeJsonString(msg, "id");
+                const std::string pname = SafeJsonString(msg, "name");
                 if (hd2::RenameProfile(cfg, pid, pname)) {
                     std::string err;
                     SaveConfigChecked(err);
@@ -2689,9 +2752,13 @@ public:
                     PushStateToUi();
                 }
             } else if (type == "delete_profile") {
-                const std::string pid = msg.value("id", "");
+                const std::string pid = SafeJsonString(msg, "id");
+                const bool deleting_active = (pid == cfg.active_profile_id);
                 if (hd2::DeleteProfile(cfg, pid)) {
-                    ResetMissionPins();
+                    if (deleting_active) {
+                        ResetMissionPins();
+                        StripCooldownPlaceholdersFromCache();
+                    }
                     std::string err;
                     SaveConfigChecked(err);
                     input.ApplyConfig(cfg);
@@ -2723,7 +2790,7 @@ public:
             } else if (type == "cancel_loadout_equip") {
                 CancelLoadoutAutoEquip();
             } else if (type == "select_loadout_preset") {
-                const std::string pid = msg.value("id", "");
+                const std::string pid = SafeJsonString(msg, "id");
                 if (!pid.empty() && hd2::SwitchActiveLoadoutPreset(cfg, pid)) {
                     std::string err;
                     SaveConfigChecked(err);
@@ -2738,7 +2805,7 @@ public:
                 }
                 PushStateToUi();
             } else if (type == "create_loadout_preset") {
-                const std::string pname = msg.value("name", "");
+                const std::string pname = SafeJsonString(msg, "name");
                 std::array<std::string, 4> slots{};
                 if (const hd2::LoadoutPreset* cur = hd2::GetActiveLoadoutPreset(cfg)) {
                     slots = cur->slots;
@@ -2765,8 +2832,8 @@ public:
                 }.dump());
                 PushStateToUi();
             } else if (type == "rename_loadout_preset") {
-                const std::string pid = msg.value("id", "");
-                const std::string pname = msg.value("name", "");
+                const std::string pid = SafeJsonString(msg, "id");
+                const std::string pname = SafeJsonString(msg, "name");
                 if (!pid.empty() && hd2::RenameLoadoutPreset(cfg, pid, pname)) {
                     std::string err;
                     SaveConfigChecked(err);
@@ -2779,7 +2846,7 @@ public:
                 }
                 PushStateToUi();
             } else if (type == "delete_loadout_preset") {
-                const std::string pid = msg.value("id", "");
+                const std::string pid = SafeJsonString(msg, "id");
                 if (!pid.empty() && hd2::DeleteLoadoutPreset(cfg, pid)) {
                     std::string err;
                     SaveConfigChecked(err);
@@ -2791,7 +2858,7 @@ public:
                 }
                 PushStateToUi();
             } else if (type == "update_loadout_preset_slots") {
-                const std::string pid = msg.value("id", cfg.active_loadout_preset_id);
+                const std::string pid = SafeJsonString(msg, "id", cfg.active_loadout_preset_id);
                 std::array<std::string, 4> slots{};
                 if (msg.contains("slots") && msg["slots"].is_array()) {
                     for (size_t i = 0; i < 4 && i < msg["slots"].size(); ++i) {
@@ -2806,7 +2873,7 @@ public:
                 }
                 PushStateToUi();
             } else if (type == "import_hud_to_loadout_preset") {
-                const std::string pid = msg.value("id", cfg.active_loadout_preset_id);
+                const std::string pid = SafeJsonString(msg, "id", cfg.active_loadout_preset_id);
                 std::array<std::string, 4> slots{};
                 int filled = 0;
                 for (const auto& it : cached_hud_items) {
@@ -2834,7 +2901,7 @@ public:
                 }
                 PushStateToUi();
             } else if (type == "sync_loadout_preset_to_46") {
-                const std::string pid = msg.value("id", cfg.active_loadout_preset_id);
+                const std::string pid = SafeJsonString(msg, "id", cfg.active_loadout_preset_id);
                 const hd2::LoadoutPreset* found = nullptr;
                 for (const auto& p : cfg.loadout_presets) {
                     if (p.id == pid) {
@@ -2877,21 +2944,21 @@ public:
             } else if (type == "cancel_update") {
                 CancelUpdateDownload();
             } else if (type == "open_release_page") {
-                std::string target_url = msg.value("url", "");
+                std::string target_url = SafeJsonString(msg, "url");
                 if (target_url.empty()) target_url = latest_release.html_url;
                 if (!hd2::IsTrustedGitHubUrl(target_url)) {
                     target_url = HD2_GITHUB_RELEASES_URL;
                 }
                 ShellExecuteW(nullptr, L"open", hd2::Utf8ToWide(target_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            } else if (type == "add_custom_stratagem" && msg.contains("entry")) {
+            } else if (type == "add_custom_stratagem" && msg.contains("entry") && msg["entry"].is_object()) {
                 const auto& j = msg["entry"];
                 hd2::StratagemEntry e;
-                e.name_zh = j.value("name_zh", "");
-                e.name_en = j.value("name_en", "");
+                e.name_zh = SafeJsonString(j, "name_zh");
+                e.name_en = SafeJsonString(j, "name_en");
                 if (e.name_en.empty()) e.name_en = e.name_zh;
-                e.code = hd2::StringToCode(j.value("code", ""));
-                e.color = hd2::StringToColor(j.value("color", "yellow"));
-                e.source = j.value("source", "custom");
+                e.code = hd2::StringToCode(SafeJsonString(j, "code"));
+                e.color = hd2::StringToColor(SafeJsonString(j, "color", "yellow"));
+                e.source = SafeJsonString(j, "source", "custom");
                 if (e.code.size() >= 2) {
                     db.UpsertCustom(e);
                     RefreshDbSnapshot();
@@ -2908,7 +2975,7 @@ public:
                     PushStateToUi();
                 }
             } else if (type == "delete_custom_stratagem") {
-                const std::string id = msg.value("id", "");
+                const std::string id = SafeJsonString(msg, "id");
                 if (db.DeleteCustom(id)) {
                     RefreshDbSnapshot();
                     std::string err;
@@ -2939,6 +3006,7 @@ public:
                 } else {
                     const char* toast = Tr("暂无战局识别记录，请先进战局按一次 Ctrl",
                                            "No HUD scan recorded yet. Open your stratagem list in-mission first.");
+                    settings_wnd.PostJsonToUi(nlohmann::json{{"type", "sync_loadout_noop"}}.dump());
                     settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                 }
             } else if (type == "clear_loadout_calibration") {
@@ -3015,9 +3083,9 @@ public:
                 settings_wnd.PostJsonToUi(nlohmann::json{{"type", "toast"}, {"message", toast}}.dump());
                 PushStatusToUi();
             } else if (type == "preview_wheel") {
-                preview_wheel_scale = std::clamp(msg.value("scale", cfg.wheel_scale), 0.65f, 1.60f);
-                preview_wheel_opacity = std::clamp(msg.value("opacity", cfg.wheel_opacity), 0.35f, 1.00f);
-                preview_wheel_deadzone = std::clamp(msg.value("deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
+                preview_wheel_scale = std::clamp(SafeJsonFloat(msg, "scale", cfg.wheel_scale), 0.65f, 1.60f);
+                preview_wheel_opacity = std::clamp(SafeJsonFloat(msg, "opacity", cfg.wheel_opacity), 0.35f, 1.00f);
+                preview_wheel_deadzone = std::clamp(SafeJsonFloat(msg, "deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
                 preview_wheel_mode = cfg.wheel_source_mode;
                 if (msg.contains("wheel_source_mode") && msg["wheel_source_mode"].is_string()) {
                     const std::string ms = msg["wheel_source_mode"].get<std::string>();
@@ -3165,6 +3233,14 @@ public:
                 CloseWheel(false, false);
                 return;
             }
+            // Keep wheel visibility strictly aligned with InputEngine's 12s confirm swallow-gate timeout
+            // so a click after timeout never passes through to fire a weapon in-game.
+            if (!wheel_opened_by_gamepad && cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey &&
+                wheel_opened_tick > 0 && (now - wheel_opened_tick) >= 12000u) {
+                AppendDiskLog("Wheel confirm gate reached 12s safety timeout -> auto-closing wheel");
+                CloseWheel(false, false);
+                return;
+            }
 
             if (pending_hud_refresh && !hud_scan_in_flight && now >= next_hud_scan_tick) {
                 DispatchHudScanAsync(fg, true);
@@ -3187,7 +3263,10 @@ public:
     }
 
     void OnHudPollTimer() {
-        if (!cfg.hud_always_visible_poll || wheel_active || hud_scan_in_flight) return;
+        if (!cfg.hud_always_visible_poll || wheel_active || hud_scan_in_flight ||
+            auto_equip_busy.load(std::memory_order_acquire)) {
+            return;
+        }
         if (cfg.wheel_source_mode != hd2::WheelSourceMode::DynamicHud) return;
         HWND fg = nullptr;
         if (!hd2::InputEngine::IsForegroundHelldivers2(&fg)) return;
@@ -3554,7 +3633,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
                 if (!app.wheel_active) {
                     app.OpenWheel(true);
                 } else {
-                    const bool commit = (app.cfg.gamepad.confirm_button == hd2::GamepadButton::None);
+                    const bool commit = (app.cfg.gamepad.confirm_button == hd2::GamepadButton::None) ||
+                                        (app.cfg.gamepad.confirm_button == app.cfg.gamepad.open_button);
                     app.CloseWheel(commit, true);
                 }
             }
@@ -3567,6 +3647,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
                     app.CloseWheel(commit, true);
                 }
             }
+        }
+    };
+    gcb.on_cancel_wheel = [&]() {
+        if (app.wheel_active && !app.wheel_preview_mode && app.wheel_opened_by_gamepad) {
+            app.CloseWheel(false, false);
         }
     };
     gcb.on_stick_vector = [&](float nx, float ny) {

@@ -13,6 +13,7 @@ namespace hd2 {
 
 struct WikiIconFetchResult {
     bool ok = false;
+    bool cancelled = false;
     int requested_count = 0;
     int downloaded_count = 0;
     int failed_count = 0;

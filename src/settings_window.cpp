@@ -118,6 +118,31 @@ private:
     Fn fn_;
 };
 
+template <typename Fn>
+class ProcessFailedHandler final : public ICoreWebView2ProcessFailedEventHandler {
+public:
+    explicit ProcessFailedHandler(Fn fn) : fn_(std::move(fn)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(--ref_);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2ProcessFailedEventHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) override {
+        return fn_(sender, args);
+    }
+private:
+    std::atomic<long> ref_{1};
+    Fn fn_;
+};
+
 constexpr size_t kMaxPendingJsonQueue = 16;
 
 bool IsStateJsonPayload(const std::string& json_utf8) {
@@ -424,6 +449,12 @@ void SettingsWindow::InitWebView2() {
                     ctrl2->put_DefaultBackgroundColor(bg);
                 }
 
+                // Prevent external file drag-and-drop from navigating away from the embedded settings SPA.
+                Microsoft::WRL::ComPtr<ICoreWebView2Controller4> ctrl4;
+                if (SUCCEEDED(controller_.As(&ctrl4)) && ctrl4) {
+                    ctrl4->put_AllowExternalDrop(FALSE);
+                }
+
                 auto* msg_handler = new WebMsgHandler(
                     [this, alive](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                         if (!alive->load(std::memory_order_acquire)) return S_OK;
@@ -447,6 +478,49 @@ void SettingsWindow::InitWebView2() {
                     });
                 webview_->add_NavigationCompleted(nav_handler, &nav_completed_token_);
                 nav_handler->Release();
+
+                auto* pf_handler = new ProcessFailedHandler(
+                    [this, alive](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                        if (!alive->load(std::memory_order_acquire) || !hwnd_) return S_OK;
+                        COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                        if (args) args->get_ProcessFailedKind(&kind);
+                        const uint64_t now = GetTickCount64();
+                        if (last_process_recovery_tick_ != 0 && (now - last_process_recovery_tick_) < 3000u) {
+                            return S_OK;
+                        }
+                        last_process_recovery_tick_ = now;
+                        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                            if (webview_) {
+                                if (web_msg_token_.value != 0) {
+                                    webview_->remove_WebMessageReceived(web_msg_token_);
+                                    web_msg_token_.value = 0;
+                                }
+                                if (nav_completed_token_.value != 0) {
+                                    webview_->remove_NavigationCompleted(nav_completed_token_);
+                                    nav_completed_token_.value = 0;
+                                }
+                                if (process_failed_token_.value != 0) {
+                                    webview_->remove_ProcessFailed(process_failed_token_);
+                                    process_failed_token_.value = 0;
+                                }
+                            }
+                            if (controller_) {
+                                controller_->Close();
+                                controller_.Reset();
+                            }
+                            webview_.Reset();
+                            env_.Reset();
+                            webview_ready_ = false;
+                            navigation_completed_ = false;
+                            InitWebView2();
+                        } else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+                                   kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED) {
+                            LoadHtmlIntoWebView();
+                        }
+                        return S_OK;
+                    });
+                webview_->add_ProcessFailed(pf_handler, &process_failed_token_);
+                pf_handler->Release();
 
                 webview_ready_ = true;
                 navigation_completed_ = false;
@@ -569,6 +643,10 @@ void SettingsWindow::Shutdown() {
         if (nav_completed_token_.value != 0) {
             webview_->remove_NavigationCompleted(nav_completed_token_);
             nav_completed_token_.value = 0;
+        }
+        if (process_failed_token_.value != 0) {
+            webview_->remove_ProcessFailed(process_failed_token_);
+            process_failed_token_.value = 0;
         }
     }
     if (controller_) {
