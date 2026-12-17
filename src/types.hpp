@@ -253,6 +253,7 @@ struct AppConfig {
     bool hud_always_visible_poll = false;
     bool pin_mission_sectors = false;
     bool auto_sync_wiki_on_start = true;
+    bool auto_check_updates_on_start = true;
     bool debug_save_hud_captures = false;
     bool enable_file_logging = false;
     CaptureBackend capture_backend = CaptureBackend::GdiSafe;

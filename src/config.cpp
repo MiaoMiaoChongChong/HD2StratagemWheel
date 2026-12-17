@@ -544,6 +544,7 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"hud_always_visible_poll", synced.hud_always_visible_poll},
         {"pin_mission_sectors", synced.pin_mission_sectors},
         {"auto_sync_wiki_on_start", synced.auto_sync_wiki_on_start},
+        {"auto_check_updates_on_start", synced.auto_check_updates_on_start},
         {"debug_save_hud_captures", synced.debug_save_hud_captures},
         {"enable_file_logging", synced.enable_file_logging},
         {"capture_backend", CaptureBackendToString(synced.capture_backend)},
@@ -645,6 +646,7 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     cfg.hud_always_visible_poll = j.value("hud_always_visible_poll", cfg.hud_always_visible_poll);
     cfg.pin_mission_sectors = j.value("pin_mission_sectors", cfg.pin_mission_sectors);
     cfg.auto_sync_wiki_on_start = j.value("auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
+    cfg.auto_check_updates_on_start = j.value("auto_check_updates_on_start", cfg.auto_check_updates_on_start);
     cfg.debug_save_hud_captures = j.value("debug_save_hud_captures", cfg.debug_save_hud_captures);
     cfg.enable_file_logging = j.value("enable_file_logging", cfg.enable_file_logging);
     if (j.contains("capture_backend") && j["capture_backend"].is_string()) {

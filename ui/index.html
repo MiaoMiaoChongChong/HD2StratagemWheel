@@ -49,6 +49,72 @@
     border-bottom: 1px solid var(--border);
     margin-bottom: 8px;
   }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .ver-badge {
+    font-family: Consolas, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.14s;
+  }
+  .ver-badge:hover {
+    color: var(--gold);
+    border-color: rgba(250, 204, 21, 0.55);
+  }
+  .ver-badge.has-update {
+    color: #0b0e14;
+    background: var(--gold);
+    border-color: var(--gold);
+    box-shadow: 0 0 10px rgba(250, 204, 21, 0.35);
+  }
+  .update-card {
+    border-color: rgba(250, 204, 21, 0.68);
+    background: linear-gradient(135deg, rgba(250, 204, 21, 0.09), rgba(20, 25, 35, 0.96));
+  }
+  .update-notes-box {
+    background: #090c11;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    color: #cbd5e1;
+    max-height: 155px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
+    user-select: text;
+    margin: 8px 0 10px;
+  }
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .update-error-line {
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    background: rgba(242, 87, 71, 0.11);
+    border: 1px solid rgba(242, 87, 71, 0.4);
+    color: #fca5a5;
+    font-size: 12px;
+    line-height: 1.45;
+    user-select: text;
+  }
   .brand h1 {
     margin: 0;
     font-size: 15.5px;
@@ -873,7 +939,10 @@
 <body>
   <aside>
     <div class="brand">
-      <h1 data-i18n="brandTitle">HD2 战备轮盘</h1>
+      <div class="brand-row">
+        <h1 data-i18n="brandTitle">HD2 战备轮盘</h1>
+        <button id="btnVerBadge" type="button" class="ver-badge" onclick="jumpToUpdateSection()">v...</button>
+      </div>
       <p data-i18n="brandSub">实时 HUD 双向校验 · 免维护库</p>
     </div>
     <div class="profile-bar">
@@ -907,6 +976,31 @@
       <div id="hd2WarningCard" class="card warning-card" style="display:none;">
         <h3 id="hd2WarningTitle" style="margin-bottom:8px;"></h3>
         <div id="hd2WarningBody" class="warning-list"></div>
+      </div>
+
+      <div id="updateAvailableCard" class="card update-card" style="display:none;">
+        <h3>
+          <span id="updateBannerTitle">发现新版本</span>
+          <span id="updateVersionMeta" class="info-chip"></span>
+        </h3>
+        <div id="updateReleaseHeadline" style="font-weight:600;font-size:13px;color:var(--text);margin-bottom:4px;display:none;"></div>
+        <div id="updateNotesBox" class="update-notes-box" style="display:none;"></div>
+        <div id="updateProgressWrap" class="progress-wrap" style="display:none;">
+          <div class="progress-meta">
+            <span id="updateProgressText"></span>
+            <span id="updateProgressPct" style="font-family:Consolas,monospace;color:var(--gold);">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="updateProgressBar" class="progress-fill" style="width:0%;"></div>
+          </div>
+        </div>
+        <div id="updateErrorInline" class="update-error-line" style="display:none;"></div>
+        <div class="update-actions">
+          <button id="btnOneClickUpdate" class="btn primary" onclick="startOneClickUpdate()" data-i18n="btnOneClickUpdate">一键更新并重启</button>
+          <button id="btnCancelUpdate" class="btn danger" style="display:none;" onclick="cancelUpdateDownload()" data-i18n="btnCancel">取消</button>
+          <button id="btnOpenReleasePage" class="btn" onclick="openReleasePage()" data-i18n="btnOpenReleasePage">前往 GitHub Release</button>
+          <button id="btnDismissUpdate" class="btn" style="margin-left:auto;" onclick="dismissUpdateBanner()" data-i18n="btnDismissUpdate">稍后提醒</button>
+        </div>
       </div>
 
       <div class="card">
@@ -954,6 +1048,24 @@
           <div id="ovMode46" class="mode-card" onclick="setWheelMode('loadout_4_plus_6')">
             <div class="title" data-i18n="mode46Title">备战 4 自己携带 + 6 自定义孔位</div>
             <div class="desc" data-i18n="mode46Desc">固定将 4 个携带战备 + 6 个自定义孔位填进轮盘，可在空投舱选装界面按扫描热键识别 4 槽或从战局一键同步；6 个自定义槽同时支持独立快捷键一键直搓。</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="updateSettingsCard" class="card">
+        <h3>
+          <span data-i18n="updateCardTitle">软件版本与一键更新（GitHub Release）</span>
+          <span id="updateStatusChip" class="info-chip">v...</span>
+        </h3>
+        <div class="row" style="padding-top:0;padding-bottom:0;">
+          <div class="row-label">
+            <div class="name" data-i18n="autoCheckUpdateName">启动时自动检查 GitHub Release 新版本</div>
+            <div id="updateStatusSub" class="sub" data-i18n="autoCheckUpdateSub">一键下载校验 SHA-256 并自动重启替换；完整保留 config.json、自定义战备与全部图标缓存</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+            <button id="btnCheckUpdate" class="btn" onclick="triggerUpdateCheck()" data-i18n="btnCheckUpdate">检查更新</button>
+            <button class="btn" onclick="openReleasePage()" data-i18n="btnOpenGitHubReleases">发布页</button>
+            <input id="chkAutoCheckUpdate" type="checkbox" checked onchange="saveConfig()" />
           </div>
         </div>
       </div>
@@ -1736,6 +1848,38 @@ const I18N = {
     logCardTitle: "运行日志",
     logConnecting: "正在连接原生引擎...",
 
+    updateCardTitle: "软件版本与一键更新（GitHub Release）",
+    autoCheckUpdateName: "启动时自动检查 GitHub Release 新版本",
+    autoCheckUpdateSub: "一键下载校验 SHA-256 并自动重启替换；完整保留 config.json、自定义战备与全部图标缓存",
+    btnCheckUpdate: "检查更新",
+    btnCheckingUpdate: "正在检查...",
+    btnOpenGitHubReleases: "发布页",
+    btnOneClickUpdate: "一键更新并重启",
+    btnUpdatingNow: "正在更新...",
+    btnOpenReleasePage: "前往 GitHub Release",
+    btnDismissUpdate: "稍后提醒",
+    updateBannerTitle: (ver) => `发现新版本 v${ver}`,
+    updateMetaText: (cur, next, sz, hasSha) => `v${cur} → v${next}${sz ? ` · ${sz}` : ""}${hasSha ? " · SHA-256" : ""}`,
+    updateChipChecking: "检查更新中...",
+    updateChipAvailable: (ver) => `可更新 v${ver}`,
+    updateChipUpToDate: (ver) => `已是最新 v${ver}`,
+    updateChipFailed: "检查失败",
+    updateChipCurrent: (ver) => `当前 v${ver}`,
+    updateBadgeHasUpdate: (ver) => `更新 v${ver}`,
+    updateSubAvailable: (cur, next) => `当前 v${cur}，检测到最新正式版 v${next}，点击上方「一键更新并重启」即可自动升级`,
+    updateSubUpToDate: (cur) => `当前 v${cur} 已是 GitHub 最新版本；一键更新会自动校验 SHA-256 并保留全部配置与缓存`,
+    updateSubFailed: (err) => `无法连接 GitHub：${err}（请检查网络/代理设置，或点击右侧「发布页」手动查看）`,
+    updatePhaseDownloading: (done, total) => total ? `正在下载更新包 (${done} / ${total})...` : `正在下载更新包 (${done})...`,
+    updatePhaseVerifying: "正在校验更新包 SHA-256 完整性...",
+    updatePhaseExtracting: "正在安全解压并校验程序文件...",
+    updatePhasePreparing: "正在保留自定义战备并准备自动重启替换...",
+    updatePhaseCancelling: "正在取消更新下载...",
+    toastUpdateUpToDate: (ver) => `当前已是最新版本 (v${ver})`,
+    toastUpdateAvailable: (ver) => `发现新版本 v${ver}，可点击一键更新！`,
+    toastUpdateCheckFail: (err) => `检查更新失败：${err}`,
+    toastUpdateCancelled: "已取消更新",
+    toastUpdateStageFail: (err) => `更新失败：${err}`,
+
     wheelTabTitle: "轮盘与操作习惯设置",
     saveNowBtn: "保存并立即生效",
     langRowName: "显示语言 (Display Language)",
@@ -2096,6 +2240,38 @@ const I18N = {
     logCardTitle: "Activity Log",
     logConnecting: "Connecting to native engine...",
 
+    updateCardTitle: "App Version & One-Click Update (GitHub Releases)",
+    autoCheckUpdateName: "Auto-check GitHub Releases on startup",
+    autoCheckUpdateSub: "Downloads, verifies SHA-256, and restarts automatically while preserving config.json, custom stratagems, and icon caches",
+    btnCheckUpdate: "Check for Updates",
+    btnCheckingUpdate: "Checking...",
+    btnOpenGitHubReleases: "Releases",
+    btnOneClickUpdate: "One-Click Update & Restart",
+    btnUpdatingNow: "Updating...",
+    btnOpenReleasePage: "Open GitHub Release",
+    btnDismissUpdate: "Later",
+    updateBannerTitle: (ver) => `New Version Available: v${ver}`,
+    updateMetaText: (cur, next, sz, hasSha) => `v${cur} → v${next}${sz ? ` · ${sz}` : ""}${hasSha ? " · SHA-256" : ""}`,
+    updateChipChecking: "Checking...",
+    updateChipAvailable: (ver) => `Update v${ver}`,
+    updateChipUpToDate: (ver) => `Up to date v${ver}`,
+    updateChipFailed: "Check failed",
+    updateChipCurrent: (ver) => `v${ver}`,
+    updateBadgeHasUpdate: (ver) => `New v${ver}`,
+    updateSubAvailable: (cur, next) => `Current v${cur} — latest release v${next} is ready. Click One-Click Update & Restart above to upgrade automatically.`,
+    updateSubUpToDate: (cur) => `You are running the latest version (v${cur}). One-click updates verify SHA-256 and preserve all settings and icon caches.`,
+    updateSubFailed: (err) => `Could not reach GitHub: ${err} (check your network/proxy, or open Releases manually)`,
+    updatePhaseDownloading: (done, total) => total ? `Downloading release archive (${done} / ${total})...` : `Downloading release archive (${done})...`,
+    updatePhaseVerifying: "Verifying SHA-256 checksum...",
+    updatePhaseExtracting: "Safely extracting and validating files...",
+    updatePhasePreparing: "Preserving custom stratagems & preparing restart...",
+    updatePhaseCancelling: "Cancelling update download...",
+    toastUpdateUpToDate: (ver) => `Already up to date (v${ver})`,
+    toastUpdateAvailable: (ver) => `New version v${ver} is available!`,
+    toastUpdateCheckFail: (err) => `Update check failed: ${err}`,
+    toastUpdateCancelled: "Update cancelled",
+    toastUpdateStageFail: (err) => `Update failed: ${err}`,
+
     wheelTabTitle: "Wheel & Control Settings",
     saveNowBtn: "Save & Apply",
     langRowName: "Display Language",
@@ -2402,6 +2578,7 @@ let currentLang = "zh-CN";
 let wikiSyncing = false;
 let wikiIconsFetching = false;
 let wikiIconsCancelling = false;
+let updateBannerDismissedTag = "";
 let isDirty = false;
 let pendingForceSync = false;
 let pendingPresetSync = false;
@@ -2814,6 +2991,7 @@ function applyLanguageUi() {
 
   updateWikiIconsProgressUi();
   renderAutoEquipIconBadge();
+  renderUpdateUi();
 
   document.getElementById("lblNewCode").textContent = newCodeStr ? codeToArrows(newCodeStr) : d.codeEmpty;
   if (recordingTarget && recordingTarget.btn) {
@@ -3302,6 +3480,8 @@ function renderConfigForm() {
   document.getElementById("chkDebugHudCapture").checked = !!c.debug_save_hud_captures;
   document.getElementById("chkEnableFileLog").checked = !!c.enable_file_logging;
   document.getElementById("chkAutoWiki").checked = !!c.auto_sync_wiki_on_start;
+  const chkAutoUpd = document.getElementById("chkAutoCheckUpdate");
+  if (chkAutoUpd) chkAutoUpd.checked = c.auto_check_updates_on_start !== false;
 
   document.getElementById("rngDeadzone").value = c.wheel_deadzone_px;
   document.getElementById("lblDeadzone").textContent = Math.round(c.wheel_deadzone_px);
@@ -4177,6 +4357,250 @@ function renderOverview() {
 
   renderAutoEquipIconBadge();
   renderGamepadStatus();
+  renderUpdateUi();
+}
+
+function formatBytesUi(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function extractLocalizedReleaseNotes(rawBody) {
+  const text = String(rawBody || "").replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+  const zhMarker = "### 更新内容";
+  const enMarker = "### What's New";
+  const zhIdx = text.indexOf(zhMarker);
+  const enIdx = text.indexOf(enMarker);
+  if (zhIdx >= 0 && enIdx > zhIdx) {
+    if (!isEn()) {
+      const slice = text.slice(zhIdx, enIdx).replace(/\n---\s*$/, "").trim();
+      if (slice) return slice;
+    } else {
+      const endMarkers = ["### 使用方式", "### 文件校验", "### Checksum"];
+      let endIdx = text.length;
+      for (const m of endMarkers) {
+        const idx = text.indexOf(m, enIdx);
+        if (idx > enIdx && idx < endIdx) endIdx = idx;
+      }
+      const slice = text.slice(enIdx, endIdx).trim();
+      if (slice) return slice;
+    }
+  }
+  return text.length > 2600 ? (text.slice(0, 2600) + "\n...") : text;
+}
+
+function triggerUpdateCheck() {
+  updateBannerDismissedTag = "";
+  postNative({ type: "check_update" });
+}
+
+function startOneClickUpdate() {
+  updateBannerDismissedTag = "";
+  postNative({ type: "start_update" });
+}
+
+function cancelUpdateDownload() {
+  postNative({ type: "cancel_update" });
+}
+
+function openReleasePage() {
+  const u = (state.status && state.status.update) ? state.status.update : {};
+  const url = u.release_url || (state.status && state.status.github_releases_url) || "";
+  postNative({ type: "open_release_page", url });
+}
+
+function dismissUpdateBanner() {
+  const u = (state.status && state.status.update) ? state.status.update : {};
+  updateBannerDismissedTag = u.latest_tag || u.latest_version || "dismissed";
+  renderUpdateUi();
+}
+
+function jumpToUpdateSection() {
+  const navOverview = document.querySelector(".nav-btn");
+  switchTab("overview", navOverview);
+  updateBannerDismissedTag = "";
+  renderUpdateUi();
+  const banner = document.getElementById("updateAvailableCard");
+  const card = document.getElementById("updateSettingsCard");
+  const target = (banner && banner.style.display !== "none") ? banner : card;
+  if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderUpdateUi() {
+  const d = dict();
+  const st = state.status || {};
+  const curVer = String(st.app_version || "1.3.3");
+  const u = st.update || {};
+  const checking = !!u.checking;
+  const downloading = !!u.downloading;
+  const cancelling = !!u.cancelling;
+  const available = !!u.update_available;
+  const latestVer = String(u.latest_version || "");
+  const latestTag = String(u.latest_tag || "");
+  const errStr = String(u.error || "");
+
+  // Sidebar version pill
+  const verBadge = document.getElementById("btnVerBadge");
+  if (verBadge) {
+    verBadge.classList.toggle("has-update", available);
+    verBadge.textContent = (available && latestVer) ? d.updateBadgeHasUpdate(latestVer) : `v${curVer}`;
+    verBadge.title = available && latestVer ? d.updateBannerTitle(latestVer) : `v${curVer}`;
+  }
+
+  // Compact update card status chip, subtitle & check button
+  const chip = document.getElementById("updateStatusChip");
+  const sub = document.getElementById("updateStatusSub");
+  const checkBtn = document.getElementById("btnCheckUpdate");
+  if (chip) {
+    chip.classList.remove("ok", "warn");
+    if (checking) {
+      chip.textContent = d.updateChipChecking;
+    } else if (available && latestVer) {
+      chip.classList.add("ok");
+      chip.textContent = d.updateChipAvailable(latestVer);
+    } else if (u.checked_once && u.last_check_ok) {
+      chip.classList.add("ok");
+      chip.textContent = d.updateChipUpToDate(curVer);
+    } else if (u.checked_once && !u.last_check_ok && errStr) {
+      chip.classList.add("warn");
+      chip.textContent = d.updateChipFailed;
+    } else {
+      chip.textContent = d.updateChipCurrent(curVer);
+    }
+  }
+  if (sub) {
+    if (available && latestVer) {
+      sub.textContent = d.updateSubAvailable(curVer, latestVer);
+    } else if (u.checked_once && !u.last_check_ok && errStr) {
+      sub.textContent = d.updateSubFailed(errStr);
+    } else if (u.checked_once && u.last_check_ok) {
+      sub.textContent = d.updateSubUpToDate(curVer);
+    } else {
+      sub.textContent = d.autoCheckUpdateSub;
+    }
+  }
+  if (checkBtn) {
+    checkBtn.disabled = checking || downloading;
+    checkBtn.textContent = checking ? d.btnCheckingUpdate : d.btnCheckUpdate;
+  }
+
+  // Prominent Update Available Banner at top of Overview
+  const card = document.getElementById("updateAvailableCard");
+  if (!card) return;
+  const dismissed = !downloading && updateBannerDismissedTag &&
+                    (updateBannerDismissedTag === latestTag || updateBannerDismissedTag === latestVer);
+  const showBanner = (available || downloading) && !dismissed;
+  card.style.display = showBanner ? "block" : "none";
+  if (!showBanner) return;
+
+  const titleEl = document.getElementById("updateBannerTitle");
+  const metaEl = document.getElementById("updateVersionMeta");
+  const headEl = document.getElementById("updateReleaseHeadline");
+  const notesEl = document.getElementById("updateNotesBox");
+  const progWrap = document.getElementById("updateProgressWrap");
+  const progText = document.getElementById("updateProgressText");
+  const progPct = document.getElementById("updateProgressPct");
+  const progBar = document.getElementById("updateProgressBar");
+  const errEl = document.getElementById("updateErrorInline");
+  const updBtn = document.getElementById("btnOneClickUpdate");
+  const cancelBtn = document.getElementById("btnCancelUpdate");
+  const dismissBtn = document.getElementById("btnDismissUpdate");
+
+  if (titleEl) titleEl.textContent = d.updateBannerTitle(latestVer || latestTag);
+  if (metaEl) {
+    metaEl.textContent = d.updateMetaText(curVer, latestVer || latestTag, formatBytesUi(u.asset_size), !!u.has_sha256);
+  }
+  if (headEl) {
+    const headline = String(u.release_title || "").trim();
+    if (headline && headline !== latestTag) {
+      headEl.style.display = "block";
+      headEl.textContent = headline;
+    } else {
+      headEl.style.display = "none";
+    }
+  }
+  if (notesEl) {
+    const notes = extractLocalizedReleaseNotes(u.release_notes);
+    if (notes) {
+      notesEl.style.display = "block";
+      if (notesEl.textContent !== notes) notesEl.textContent = notes;
+    } else {
+      notesEl.style.display = "none";
+    }
+  }
+
+  if (progWrap && progText && progPct && progBar) {
+    if (downloading) {
+      progWrap.style.display = "block";
+      const phase = Number(u.phase || 1);
+      const done = Number(u.downloaded_bytes || 0);
+      const total = Number(u.total_bytes || 0);
+      if (cancelling) {
+        progText.textContent = d.updatePhaseCancelling;
+        progPct.textContent = "...";
+        progBar.classList.add("indeterminate");
+        progBar.style.width = "100%";
+      } else if (phase === 1) {
+        progText.textContent = d.updatePhaseDownloading(formatBytesUi(done) || "0 B", formatBytesUi(total));
+        if (total > 0) {
+          const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+          progPct.textContent = `${pct}%`;
+          progBar.classList.remove("indeterminate");
+          progBar.style.width = `${pct}%`;
+        } else {
+          progPct.textContent = "...";
+          progBar.classList.add("indeterminate");
+          progBar.style.width = "100%";
+        }
+      } else if (phase === 2) {
+        progText.textContent = d.updatePhaseVerifying;
+        progPct.textContent = "100%";
+        progBar.classList.add("indeterminate");
+        progBar.style.width = "100%";
+      } else if (phase === 3) {
+        progText.textContent = d.updatePhaseExtracting;
+        progPct.textContent = "100%";
+        progBar.classList.add("indeterminate");
+        progBar.style.width = "100%";
+      } else {
+        progText.textContent = d.updatePhasePreparing;
+        progPct.textContent = "100%";
+        progBar.classList.add("indeterminate");
+        progBar.style.width = "100%";
+      }
+    } else {
+      progWrap.style.display = "none";
+      progBar.classList.remove("indeterminate");
+      progBar.style.width = "0%";
+    }
+  }
+
+  if (errEl) {
+    if (!downloading && errStr) {
+      errEl.style.display = "block";
+      errEl.textContent = errStr;
+    } else {
+      errEl.style.display = "none";
+      errEl.textContent = "";
+    }
+  }
+
+  if (updBtn) {
+    updBtn.disabled = downloading || !u.has_download_url;
+    updBtn.textContent = downloading ? d.btnUpdatingNow : d.btnOneClickUpdate;
+  }
+  if (cancelBtn) {
+    cancelBtn.style.display = downloading ? "inline-block" : "none";
+    cancelBtn.disabled = !downloading || cancelling;
+    cancelBtn.textContent = cancelling ? d.cancellingBtn : d.btnCancel;
+  }
+  if (dismissBtn) {
+    dismissBtn.style.display = downloading ? "none" : "inline-block";
+  }
 }
 
 function saveDiscovered(idx, code, color) {
@@ -4209,6 +4633,8 @@ function saveConfig() {
   c.debug_save_hud_captures = document.getElementById("chkDebugHudCapture").checked;
   c.enable_file_logging = document.getElementById("chkEnableFileLog").checked;
   c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
+  const chkAutoUpd = document.getElementById("chkAutoCheckUpdate");
+  if (chkAutoUpd) c.auto_check_updates_on_start = chkAutoUpd.checked;
   c.wheel_deadzone_px = numVal("rngDeadzone", 30);
   c.wheel_mouse_sensitivity = numVal("rngWheelSens", 1.0);
   c.wheel_scale = numVal("rngScale", 1.0);
@@ -4371,6 +4797,25 @@ if (window.chrome && window.chrome.webview) {
       } else {
         const d = dict();
         showToast(msg.cancelled ? d.toastAutoEquipCancelled : (msg.ok ? d.toastAutoEquipOk : d.toastAutoEquipFail));
+      }
+    } else if (msg.type === "update_check_done") {
+      if (msg.manual) {
+        const d = dict();
+        if (!msg.ok) {
+          showToast(d.toastUpdateCheckFail(msg.error || ""));
+        } else if (msg.update_available) {
+          updateBannerDismissedTag = "";
+          showToast(d.toastUpdateAvailable(msg.latest_version || msg.latest_tag || ""));
+        } else {
+          showToast(d.toastUpdateUpToDate((state.status && state.status.app_version) || "1.3.3"));
+        }
+      }
+    } else if (msg.type === "update_stage_done") {
+      const d = dict();
+      if (msg.cancelled) {
+        showToast(d.toastUpdateCancelled);
+      } else if (!msg.ok) {
+        showToast(d.toastUpdateStageFail(msg.error || ""));
       }
     } else if (msg.type === "toast") {
       showToast(msg.message || "");

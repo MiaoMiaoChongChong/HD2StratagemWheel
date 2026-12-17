@@ -208,6 +208,8 @@ void TrayIcon::HandleTrayMessage(LPARAM lp, const TrayMenuState& menu_state) {
 
         AppendMenuW(menu, MF_STRING, kCmdSyncWiki,
                     en ? L"Sync Stratagems from helldivers.wiki.gg" : L"从 helldivers.wiki.gg 同步战备库");
+        AppendMenuW(menu, MF_STRING, kCmdCheckUpdate,
+                    en ? L"Check for Updates (GitHub)" : L"检查软件更新 (GitHub)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdQuit, en ? L"Quit" : L"退出程序");
 
@@ -241,6 +243,9 @@ bool TrayIcon::HandleCommand(UINT cmd_id) {
             return true;
         case kCmdSyncWiki:
             if (cb_.on_sync_wiki) cb_.on_sync_wiki();
+            return true;
+        case kCmdCheckUpdate:
+            if (cb_.on_check_update) cb_.on_check_update();
             return true;
         case kCmdQuit:
             if (cb_.on_quit) cb_.on_quit();

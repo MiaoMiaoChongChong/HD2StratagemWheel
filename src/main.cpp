@@ -12,6 +12,8 @@
 #include "stratagem_db.hpp"
 #include "tray_icon.hpp"
 #include "types.hpp"
+#include "updater.hpp"
+#include "version.hpp"
 #include "wheel_overlay.hpp"
 #include "wiki_icon_fetcher.hpp"
 
@@ -46,6 +48,9 @@ constexpr UINT kWmFgChanged = WM_APP + 66;
 constexpr UINT kWmGamepadEvent = WM_APP + 67;
 constexpr UINT kWmAutoEquipProgress = WM_APP + 68;
 constexpr UINT kWmAutoEquipDone = WM_APP + 69;
+constexpr UINT kWmUpdateCheckDone = WM_APP + 70;
+constexpr UINT kWmUpdateProgress = WM_APP + 71;
+constexpr UINT kWmUpdateStageDone = WM_APP + 72;
 constexpr UINT_PTR kTimerMainTick = 1;
 constexpr UINT_PTR kTimerHudPoll = 2;
 
@@ -165,6 +170,19 @@ struct AutoEquipSharedState {
     hd2::AutoEquipResult res;
 };
 
+struct UpdateSharedState {
+    std::atomic<bool> alive{true};
+    std::atomic<bool> cancel{false};
+    std::atomic<int> phase{0};
+    std::atomic<uint64_t> downloaded_bytes{0};
+    std::atomic<uint64_t> total_bytes{0};
+    std::mutex mtx;
+    bool manual_check = false;
+    bool from_tray = false;
+    hd2::UpdateCheckResult check_res;
+    hd2::UpdateStageResult stage_res;
+};
+
 struct LoadoutScanRequest {
     HWND fg_wnd = nullptr;
     hd2::CaptureBackend backend = hd2::CaptureBackend::GdiSafe;
@@ -272,6 +290,7 @@ struct DebugSaveDoneEvent {
 class Application {
 public:
     std::filesystem::path base_dir;
+    std::filesystem::path exe_path;
     std::filesystem::path config_path;
     std::filesystem::path log_path;
     std::filesystem::path db_path;
@@ -374,6 +393,17 @@ public:
     std::atomic<bool> auto_equip_busy{false};
     std::shared_ptr<AutoEquipSharedState> auto_equip_state = std::make_shared<AutoEquipSharedState>();
     std::thread auto_equip_thread;
+
+    std::atomic<bool> update_checking{false};
+    std::atomic<bool> update_downloading{false};
+    std::shared_ptr<UpdateSharedState> update_state = std::make_shared<UpdateSharedState>();
+    std::thread update_thread;
+    bool update_checked_once = false;
+    bool update_last_check_ok = false;
+    bool update_available = false;
+    std::string update_last_error;
+    hd2::ReleaseInfo latest_release{};
+    std::string post_update_toast;
 
     // Dedicated background HUD + Loadout capture & recognition worker (keeps main UI & hook thread 0-block!)
     std::mutex hud_worker_mtx;
@@ -1807,9 +1837,12 @@ public:
         wiki_icons_state->alive.store(false, std::memory_order_release);
         auto_equip_state->cancel.store(true, std::memory_order_release);
         auto_equip_state->alive.store(false, std::memory_order_release);
+        update_state->cancel.store(true, std::memory_order_release);
+        update_state->alive.store(false, std::memory_order_release);
         if (wiki_sync_thread.joinable()) wiki_sync_thread.join();
         if (wiki_icons_thread.joinable()) wiki_icons_thread.join();
         if (auto_equip_thread.joinable()) auto_equip_thread.join();
+        if (update_thread.joinable()) update_thread.join();
     }
 
     void CancelLoadoutAutoEquip() {
@@ -2163,6 +2196,269 @@ public:
         PushStateToUi();
     }
 
+    void StartUpdateCheckAsync(bool manual, bool from_tray = false) {
+        if (update_downloading.load(std::memory_order_acquire)) {
+            if (manual) {
+                settings_wnd.PostJsonToUi(nlohmann::json{
+                    {"type", "toast"},
+                    {"message", Tr("正在下载更新，请稍候...", "Update download is already in progress...")},
+                }.dump());
+            }
+            return;
+        }
+        if (update_checking.exchange(true)) {
+            if (manual) {
+                settings_wnd.PostJsonToUi(nlohmann::json{
+                    {"type", "toast"},
+                    {"message", Tr("正在检查更新，请稍候...", "Already checking for updates...")},
+                }.dump());
+            }
+            return;
+        }
+        if (update_thread.joinable()) update_thread.join();
+
+        if (manual) {
+            AddLog(Tr("正在检查 GitHub 最新版本...", "Checking GitHub Releases for updates..."));
+        }
+        HWND notify_hwnd = settings_wnd.Handle();
+        auto shared = update_state;
+        shared->cancel.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(shared->mtx);
+            shared->manual_check = manual;
+            shared->from_tray = from_tray;
+        }
+        PushStatusToUi();
+
+        update_thread = std::thread([shared = std::move(shared), notify_hwnd]() {
+            auto res = hd2::CheckForUpdates(HD2_APP_VERSION, &shared->cancel);
+            if (!shared->alive.load(std::memory_order_acquire)) return;
+            {
+                std::lock_guard<std::mutex> lk(shared->mtx);
+                shared->check_res = std::move(res);
+            }
+            if (notify_hwnd && shared->alive.load(std::memory_order_acquire)) {
+                PostMessageW(notify_hwnd, kWmUpdateCheckDone, 0, 0);
+            }
+        });
+    }
+
+    void FinishUpdateCheckOnMainThread() {
+        if (update_thread.joinable()) update_thread.join();
+        hd2::UpdateCheckResult res;
+        bool manual = false;
+        bool from_tray = false;
+        {
+            std::lock_guard<std::mutex> lk(update_state->mtx);
+            res = std::move(update_state->check_res);
+            manual = update_state->manual_check;
+            from_tray = update_state->from_tray;
+        }
+        update_checking.store(false, std::memory_order_release);
+
+        if (res.cancelled) {
+            PushStatusToUi();
+            return;
+        }
+
+        update_checked_once = true;
+        update_last_check_ok = res.ok;
+        if (res.ok) {
+            update_last_error.clear();
+            latest_release = res.release;
+            update_available = res.update_available;
+            if (res.update_available) {
+                const std::string ver_label = "v" + res.release.version;
+                AddLog(IsEn()
+                           ? ("New version available: " + ver_label + " (current v" HD2_APP_VERSION "). Click One-Click Update in Overview.")
+                           : ("发现新版本 " + ver_label + "（当前 v" HD2_APP_VERSION "），可在总览页一键更新并重启"));
+                if (!settings_wnd.IsVisible()) {
+                    tray.ShowBalloon(
+                        TrW(L"HD2 战备轮盘 — 发现新版本", L"HD2 Stratagem Wheel — Update Available"),
+                        IsEn()
+                            ? hd2::Utf8ToWide("New version " + ver_label + " is ready. Open Settings to update with one click.")
+                            : hd2::Utf8ToWide("发现新版本 " + ver_label + "，打开设置面板即可一键更新。"));
+                }
+                if (from_tray) {
+                    settings_wnd.ShowAndFocus();
+                }
+            } else {
+                if (manual) {
+                    AddLog(IsEn()
+                               ? ("Already up to date (v" HD2_APP_VERSION ")")
+                               : ("当前已是最新版本 (v" HD2_APP_VERSION ")"));
+                }
+                if (from_tray && !settings_wnd.IsVisible()) {
+                    tray.ShowBalloon(
+                        TrW(L"HD2 战备轮盘 — 检查更新", L"HD2 Stratagem Wheel — Updates"),
+                        TrW(L"当前已是最新版本 v" HD2_APP_VERSION_W L"。",
+                            L"You are already running the latest version v" HD2_APP_VERSION_W L"."));
+                }
+            }
+        } else {
+            update_last_error = res.error;
+            AddLog(std::string(Tr("检查更新失败: ", "Update check failed: ")) + res.error);
+            if (from_tray && !settings_wnd.IsVisible()) {
+                tray.ShowBalloon(
+                    TrW(L"HD2 战备轮盘 — 检查更新失败", L"HD2 Stratagem Wheel — Update Check Failed"),
+                    hd2::Utf8ToWide(res.error));
+            }
+        }
+
+        nlohmann::json msg = {
+            {"type", "update_check_done"},
+            {"ok", res.ok},
+            {"manual", manual},
+            {"update_available", res.ok && res.update_available},
+            {"latest_version", res.release.version},
+            {"latest_tag", res.release.tag_name},
+            {"error", res.error},
+        };
+        settings_wnd.PostJsonToUi(msg.dump());
+        PushStatusToUi();
+    }
+
+    void StartUpdateDownloadAsync() {
+        if (update_checking.load(std::memory_order_acquire) ||
+            update_downloading.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (auto_equip_busy.load(std::memory_order_acquire)) {
+            settings_wnd.PostJsonToUi(nlohmann::json{
+                {"type", "toast"},
+                {"message", Tr("请等待空投舱自动配装完成后再更新", "Please wait for auto-equip to finish before updating")},
+            }.dump());
+            return;
+        }
+        if (latest_release.download_url.empty()) {
+            settings_wnd.PostJsonToUi(nlohmann::json{
+                {"type", "toast"},
+                {"message", Tr("该版本未提供自动更新 ZIP 资源，请前往 GitHub Release 手动下载",
+                               "No downloadable ZIP asset found for this release. Please open GitHub Releases.")},
+            }.dump());
+            return;
+        }
+
+        if (!update_downloading.exchange(true)) {
+            if (update_thread.joinable()) update_thread.join();
+
+            update_last_error.clear();
+            const std::string ver_label = !latest_release.version.empty()
+                                              ? ("v" + latest_release.version)
+                                              : latest_release.tag_name;
+            AddLog(IsEn()
+                       ? ("Downloading update " + ver_label + " from GitHub Releases...")
+                       : ("开始从 GitHub Release 下载更新 " + ver_label + "..."));
+
+            hd2::ReleaseInfo rel_copy = latest_release;
+            hd2::StratagemDatabase db_copy = db;
+            const auto target_dir = base_dir;
+            const auto cur_exe = exe_path;
+            HWND notify_hwnd = settings_wnd.Handle();
+            auto shared = update_state;
+            shared->cancel.store(false, std::memory_order_release);
+            shared->phase.store(static_cast<int>(hd2::UpdateStagePhase::Downloading), std::memory_order_release);
+            shared->downloaded_bytes.store(0, std::memory_order_release);
+            shared->total_bytes.store(rel_copy.asset_size, std::memory_order_release);
+            PushStatusToUi();
+
+            update_thread = std::thread([shared = std::move(shared),
+                                         rel_copy = std::move(rel_copy),
+                                         db_copy = std::move(db_copy),
+                                         target_dir, cur_exe, notify_hwnd]() mutable {
+                uint64_t last_post = 0;
+                int last_phase = -1;
+                auto res = hd2::DownloadAndStageUpdate(
+                    rel_copy, target_dir, cur_exe, &db_copy, &shared->cancel,
+                    [&](hd2::UpdateStagePhase phase, uint64_t done, uint64_t total) {
+                        const int p = static_cast<int>(phase);
+                        shared->phase.store(p, std::memory_order_release);
+                        shared->downloaded_bytes.store(done, std::memory_order_release);
+                        shared->total_bytes.store(total, std::memory_order_release);
+                        const uint64_t now_tick = GetTickCount64();
+                        if (notify_hwnd && shared->alive.load(std::memory_order_acquire) &&
+                            (p != last_phase || (now_tick - last_post) >= 100u || (total > 0 && done >= total))) {
+                            last_post = now_tick;
+                            last_phase = p;
+                            PostMessageW(notify_hwnd, kWmUpdateProgress, 0, 0);
+                        }
+                    });
+                if (!shared->alive.load(std::memory_order_acquire)) return;
+                {
+                    std::lock_guard<std::mutex> lk(shared->mtx);
+                    shared->stage_res = std::move(res);
+                }
+                if (notify_hwnd && shared->alive.load(std::memory_order_acquire)) {
+                    PostMessageW(notify_hwnd, kWmUpdateStageDone, 0, 0);
+                }
+            });
+        }
+    }
+
+    void CancelUpdateDownload() {
+        if (!update_downloading.load(std::memory_order_acquire)) return;
+        update_state->cancel.store(true, std::memory_order_release);
+        AddLog(Tr("正在取消更新下载...", "Cancelling update download..."));
+        PushStatusToUi();
+    }
+
+    void FinishUpdateStageOnMainThread() {
+        if (update_thread.joinable()) update_thread.join();
+        hd2::UpdateStageResult res;
+        {
+            std::lock_guard<std::mutex> lk(update_state->mtx);
+            res = std::move(update_state->stage_res);
+        }
+        update_downloading.store(false, std::memory_order_release);
+        update_state->phase.store(static_cast<int>(hd2::UpdateStagePhase::Idle), std::memory_order_release);
+
+        if (!res.ok) {
+            if (res.cancelled) {
+                AddLog(Tr("已取消更新下载", "Update download cancelled"));
+            } else {
+                update_last_error = res.error;
+                AddLog(std::string(Tr("更新准备失败: ", "Update preparation failed: ")) + res.error);
+            }
+            settings_wnd.PostJsonToUi(nlohmann::json{
+                {"type", "update_stage_done"},
+                {"ok", false},
+                {"cancelled", res.cancelled},
+                {"error", res.error},
+            }.dump());
+            PushStatusToUi();
+            return;
+        }
+
+        const auto launch = hd2::LaunchStagedUpdater(res, base_dir, settings_wnd.Handle());
+        if (!launch.ok) {
+            std::error_code ec;
+            if (!res.staging_dir.empty()) {
+                std::filesystem::remove_all(res.staging_dir, ec);
+            }
+            if (launch.user_cancelled_uac) {
+                AddLog(Tr("已取消管理员授权，本次更新未执行", "Administrator elevation cancelled; update aborted"));
+            } else {
+                update_last_error = launch.error;
+                AddLog(std::string(Tr("启动更新器失败: ", "Failed to launch updater helper: ")) + launch.error);
+            }
+            settings_wnd.PostJsonToUi(nlohmann::json{
+                {"type", "update_stage_done"},
+                {"ok", false},
+                {"cancelled", launch.user_cancelled_uac},
+                {"error", launch.error},
+            }.dump());
+            PushStatusToUi();
+            return;
+        }
+
+        AddLog(IsEn()
+                   ? ("Update v" + res.new_version + " verified and staged. Restarting to apply...")
+                   : ("新版本 v" + res.new_version + " 校验通过，正在退出并自动替换重启..."));
+        AppendDiskLog("Staged update launched (elevated=" + std::string(launch.used_elevation ? "1" : "0") +
+                      ", sha256=" + res.verified_sha256 + "), exiting for replacement -> v" + res.new_version);
+        PostQuitMessage(0);
+    }
+
     nlohmann::json BuildHudItemsJson() const {
         nlohmann::json hud_arr = nlohmann::json::array();
         for (const auto& it : cached_hud_items) {
@@ -2232,6 +2528,31 @@ public:
             {"last_called_name", last_called_code.empty()
                                      ? std::string()
                                      : (IsEn() ? last_called_name_en : last_called_name_zh)},
+            {"app_version", HD2_APP_VERSION},
+            {"github_releases_url", HD2_GITHUB_RELEASES_URL},
+            {"update", {
+                {"checking", update_checking.load(std::memory_order_acquire)},
+                {"downloading", update_downloading.load(std::memory_order_acquire)},
+                {"cancelling", update_downloading.load(std::memory_order_acquire) &&
+                               update_state->cancel.load(std::memory_order_acquire)},
+                {"phase", update_state->phase.load(std::memory_order_acquire)},
+                {"downloaded_bytes", update_state->downloaded_bytes.load(std::memory_order_acquire)},
+                {"total_bytes", update_state->total_bytes.load(std::memory_order_acquire)},
+                {"checked_once", update_checked_once},
+                {"last_check_ok", update_last_check_ok},
+                {"update_available", update_available},
+                {"error", update_last_error},
+                {"latest_tag", latest_release.tag_name},
+                {"latest_version", latest_release.version},
+                {"release_title", latest_release.title},
+                {"release_notes", latest_release.body},
+                {"release_url", latest_release.html_url},
+                {"published_at", latest_release.published_at},
+                {"asset_name", latest_release.asset_name},
+                {"asset_size", latest_release.asset_size},
+                {"has_download_url", !latest_release.download_url.empty()},
+                {"has_sha256", !latest_release.sha256.empty()},
+            }},
         };
     }
 
@@ -2280,6 +2601,13 @@ public:
             const std::string type = msg.value("type", "");
             if (type == "init") {
                 PushStateToUi();
+                if (!post_update_toast.empty()) {
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", post_update_toast},
+                    }.dump());
+                    post_update_toast.clear();
+                }
             } else if (type == "set_language" && msg.contains("language") && msg["language"].is_string()) {
                 const hd2::UiLanguage next_lang = hd2::StringToLanguage(msg["language"].get<std::string>());
                 if (next_lang != cfg.language) {
@@ -2542,6 +2870,19 @@ public:
                 UpdateTimerCadence();
             } else if (type == "sync_wiki") {
                 StartWikiSyncAsync();
+            } else if (type == "check_update") {
+                StartUpdateCheckAsync(true, false);
+            } else if (type == "start_update") {
+                StartUpdateDownloadAsync();
+            } else if (type == "cancel_update") {
+                CancelUpdateDownload();
+            } else if (type == "open_release_page") {
+                std::string target_url = msg.value("url", "");
+                if (target_url.empty()) target_url = latest_release.html_url;
+                if (!hd2::IsTrustedGitHubUrl(target_url)) {
+                    target_url = HD2_GITHUB_RELEASES_URL;
+                }
+                ShellExecuteW(nullptr, L"open", hd2::Utf8ToWide(target_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (type == "add_custom_stratagem" && msg.contains("entry")) {
                 const auto& j = msg["entry"];
                 hd2::StratagemEntry e;
@@ -2872,24 +3213,48 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
     const std::wstring cmd(cmd_line ? cmd_line : L"");
     const bool smoke_mode = (cmd.find(L"--smoke") != std::wstring::npos);
+    const bool launched_after_update = (cmd.find(L"--updated") != std::wstring::npos);
+    const bool launched_update_failed = (cmd.find(L"--update-failed") != std::wstring::npos);
 
     HANDLE single_mutex = nullptr;
     if (!smoke_mode) {
-        single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\HD2StratagemWheelSingleInstanceMutex");
-        const DWORD mutex_err = GetLastError();
-        if ((single_mutex && mutex_err == ERROR_ALREADY_EXISTS) ||
-            (!single_mutex && mutex_err == ERROR_ACCESS_DENIED)) {
+        const int max_attempts = (launched_after_update || launched_update_failed) ? 28 : 1;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\HD2StratagemWheelSingleInstanceMutex");
+            const DWORD mutex_err = GetLastError();
+            if (single_mutex && mutex_err != ERROR_ALREADY_EXISTS) {
+                break;
+            }
+            if (single_mutex) {
+                CloseHandle(single_mutex);
+                single_mutex = nullptr;
+            }
+            if (attempt + 1 < max_attempts) {
+                Sleep(150);
+                continue;
+            }
             if (HWND existing = FindWindowW(L"HD2StratagemWheelSettingsHostWnd", nullptr)) {
                 ShowWindow(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
             }
-            if (single_mutex) CloseHandle(single_mutex);
+            return 0;
+        }
+        if (!single_mutex) {
+            if (HWND existing = FindWindowW(L"HD2StratagemWheelSettingsHostWnd", nullptr)) {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
             return 0;
         }
     }
 
     Application app;
     app.is_elevated = hd2::InputEngine::IsProcessElevated();
+    {
+        wchar_t exe_buf[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        app.exe_path = std::filesystem::path(exe_buf);
+    }
     app.base_dir = ResolveBaseDir();
     app.config_path = app.base_dir / L"config.json";
     app.log_path = app.base_dir / L"app.log";
@@ -2923,8 +3288,32 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         wcsncpy_s(g_crash_log_path, app.log_path.c_str(), _TRUNCATE);
         app.SyncFileLoggingFlag();
         SetUnhandledExceptionFilter(&UnhandledCrashFilter);
-        app.AppendDiskLog("=== HD2StratagemWheel starting (pid=" + std::to_string(GetCurrentProcessId()) +
+        app.AppendDiskLog("=== HD2StratagemWheel v" HD2_APP_VERSION " starting (pid=" + std::to_string(GetCurrentProcessId()) +
                           ", elevated=" + (app.is_elevated ? "1" : "0") + ") ===");
+        hd2::CleanupStaleUpdateStagingDirs();
+        if (launched_after_update) {
+            app.post_update_toast = app.IsEn()
+                ? ("Successfully updated to v" HD2_APP_VERSION "!")
+                : ("已成功更新至最新版本 v" HD2_APP_VERSION "！");
+            app.AddLog(app.post_update_toast);
+        } else if (launched_update_failed) {
+            std::string fail_detail;
+            const auto err_log = app.base_dir / L"update_error.log";
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(err_log, ec) && !ec) {
+                std::ifstream ifs(err_log, std::ios::binary);
+                if (ifs) {
+                    std::string line;
+                    std::getline(ifs, line);
+                    fail_detail = line;
+                }
+                std::filesystem::remove(err_log, ec);
+            }
+            app.post_update_toast = app.IsEn()
+                ? ("Auto-update failed and was safely rolled back" + (fail_detail.empty() ? std::string() : (": " + fail_detail)))
+                : ("自动更新替换失败，已安全回滚至原版本" + (fail_detail.empty() ? std::string() : ("：" + fail_detail)));
+            app.AddLog(app.post_update_toast);
+        }
     }
     if (!app.db.LoadFromFile(app.db_path, err)) {
         app.AddLog(app.Tr("初始战备库未找到，将在联网后自动从 Wiki 同步",
@@ -3128,6 +3517,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             if (app.settings_wnd.IsVisible()) app.PushStatusToUi();
         } else if (msg == kWmAutoEquipDone) {
             app.FinishLoadoutAutoEquipOnMainThread();
+        } else if (msg == kWmUpdateCheckDone) {
+            app.FinishUpdateCheckOnMainThread();
+        } else if (msg == kWmUpdateProgress) {
+            if (app.settings_wnd.IsVisible()) app.PushStatusToUi();
+        } else if (msg == kWmUpdateStageDone) {
+            app.FinishUpdateStageOnMainThread();
         } else if (msg != 0 && msg == app.tray.TaskbarCreatedMsg()) {
             app.tray.ReaddAfterExplorerRestart();
         }
@@ -3258,6 +3653,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.SwitchProfileAndApply(pid);
     };
     tcb.on_sync_wiki = [&]() { app.StartWikiSyncAsync(); };
+    tcb.on_check_update = [&]() { app.StartUpdateCheckAsync(true, true); };
     tcb.on_quit = [&]() { PostQuitMessage(0); };
     app.tray.Create(app.settings_wnd.Handle(), std::move(tcb), app.cfg.language);
 
@@ -3273,6 +3669,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
                    : ("系统就绪 (仅 helldivers2.exe 前台生效: " + std::string(app.cfg.only_in_game ? "开" : "关") + ")"));
     if (app.cfg.auto_sync_wiki_on_start) {
         app.StartWikiSyncAsync();
+    }
+    if (app.cfg.auto_check_updates_on_start) {
+        app.StartUpdateCheckAsync(false, false);
     }
 
     app.StartBackgroundWorkers();

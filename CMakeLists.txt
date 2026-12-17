@@ -22,6 +22,7 @@ add_executable(HD2StratagemWheel WIN32
     src/gamepad_engine.cpp
     src/tray_icon.cpp
     src/settings_window.cpp
+    src/updater.cpp
     src/app.rc
 )
 
@@ -58,6 +59,7 @@ target_link_libraries(HD2StratagemWheel PRIVATE
     winhttp
     winmm
     version
+    bcrypt
 )
 
 # Copy ui/ and data/ next to the built executable so build/HD2StratagemWheel.exe runs standalone.
@@ -79,6 +81,7 @@ add_executable(HD2RegressionTests
     src/input_engine.cpp
     src/wiki_icon_fetcher.cpp
     src/gamepad_engine.cpp
+    src/updater.cpp
 )
 
 target_include_directories(HD2RegressionTests PRIVATE
@@ -108,4 +111,5 @@ target_link_libraries(HD2RegressionTests PRIVATE
     windowscodecs
     winhttp
     winmm
+    bcrypt
 )

@@ -8,6 +8,8 @@
 #include "loadout_recognizer.hpp"
 #include "stratagem_db.hpp"
 #include "types.hpp"
+#include "updater.hpp"
+#include "version.hpp"
 #include "wiki_icon_fetcher.hpp"
 
 #include <nlohmann/json.hpp>
@@ -914,9 +916,300 @@ void TestMouseOpenKeySupport() {
     }
 }
 
+void TestUpdater(const std::filesystem::path& repo) {
+    std::cout << "--- TestUpdater ---\n";
+
+    // 1. SemVer parsing & comparison
+    {
+        const auto v132 = hd2::ParseSemVer("v1.3.2");
+        CHECK(v132.valid && v132.major == 1 && v132.minor == 3 && v132.patch == 2 && !v132.prerelease,
+              "ParseSemVer parses v1.3.2");
+        const auto v13 = hd2::ParseSemVer("1.3");
+        CHECK(v13.valid && v13.ToString() == "1.3.0", "ParseSemVer normalizes 2-part 1.3 -> 1.3.0");
+        const auto vrc = hd2::ParseSemVer("v1.4.0-rc1");
+        CHECK(vrc.valid && vrc.prerelease && hd2::CompareSemVer(vrc, hd2::ParseSemVer("1.4.0")) < 0,
+              "Prerelease compares lower than final release");
+        CHECK(!hd2::ParseSemVer("").valid, "Empty string rejected by ParseSemVer");
+        CHECK(!hd2::ParseSemVer("v1.").valid, "Trailing dot rejected by ParseSemVer");
+        CHECK(!hd2::ParseSemVer("not-a-ver").valid, "Garbage string rejected by ParseSemVer");
+
+        CHECK(!hd2::IsNewerVersion("1.3.2", "v1.3.2"), "Same version is not newer");
+        CHECK(!hd2::IsNewerVersion("1.3.2", "v1.3.1"), "Older patch is not newer");
+        CHECK(hd2::IsNewerVersion("1.3.2", "v1.3.3"), "Higher patch is newer");
+        CHECK(hd2::IsNewerVersion("1.3.2", "v1.3.10"), "Multi-digit patch 1.3.10 > 1.3.2");
+        CHECK(hd2::IsNewerVersion("1.3.2", "v1.4.0"), "Higher minor is newer");
+        CHECK(hd2::IsNewerVersion("1.3.2", "v2.0.0"), "Higher major is newer");
+    }
+
+    // 2. Trusted GitHub URL allow-list
+    {
+        CHECK(hd2::IsTrustedGitHubUrl("https://api.github.com/repos/MiaoMiaoChongChong/HD2StratagemWheel/releases/latest"),
+              "Allows api.github.com");
+        CHECK(hd2::IsTrustedGitHubUrl("https://github.com/MiaoMiaoChongChong/HD2StratagemWheel/releases/download/v1.3.2/a.zip"),
+              "Allows github.com");
+        CHECK(hd2::IsTrustedGitHubUrl("https://objects.githubusercontent.com/github-production-release-asset/123"),
+              "Allows objects.githubusercontent.com");
+        CHECK(hd2::IsTrustedGitHubUrl("https://release-assets.githubusercontent.com/foo/bar.zip"),
+              "Allows release-assets.githubusercontent.com");
+        CHECK(hd2::IsTrustedGitHubUrl("https://github.com:443/a/b"),
+              "Allows explicit :443 on github.com");
+        CHECK(!hd2::IsTrustedGitHubUrl("http://github.com/MiaoMiaoChongChong/HD2StratagemWheel"),
+              "Rejects plain HTTP");
+        CHECK(!hd2::IsTrustedGitHubUrl("https://github.com.evil.com/payload.zip"),
+              "Rejects suffix-spoofed domain");
+        CHECK(!hd2::IsTrustedGitHubUrl("https://github.com:pass@evil.com/payload.zip"),
+              "Rejects userinfo@evil.com authority spoofing");
+        CHECK(!hd2::IsTrustedGitHubUrl("https://github.com:8443/payload.zip"),
+              "Rejects non-443 port");
+        CHECK(!hd2::IsTrustedGitHubUrl("file:///C:/Windows/System32/cmd.exe"),
+              "Rejects file:// URI");
+    }
+
+    // 3. GitHub Release JSON parsing & SHA-256 fallback extraction
+    {
+        const std::string sample_json = R"json({
+            "tag_name": "v1.3.3",
+            "name": "HD2StratagemWheel v1.3.3 — Auto Updater",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/MiaoMiaoChongChong/HD2StratagemWheel/releases/tag/v1.3.3",
+            "published_at": "2026-12-18T10:00:00Z",
+            "body": "### Checksum\n- **SHA256**：`AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB`\n",
+            "assets": [
+                {
+                    "name": "notes.txt",
+                    "size": 100,
+                    "browser_download_url": "https://github.com/MiaoMiaoChongChong/HD2StratagemWheel/releases/download/v1.3.3/notes.txt"
+                },
+                {
+                    "name": "HD2StratagemWheel-v1.3.3-win64.zip",
+                    "size": 601234,
+                    "digest": "sha256:5944e8da70ec325d8825cdeb9cf258f22a47db381d6ba4a813e6808a2ec33872",
+                    "browser_download_url": "https://github.com/MiaoMiaoChongChong/HD2StratagemWheel/releases/download/v1.3.3/HD2StratagemWheel-v1.3.3-win64.zip"
+                }
+            ]
+        })json";
+
+        hd2::ReleaseInfo rel{};
+        std::string err;
+        CHECK(hd2::ParseGitHubReleaseJson(sample_json, rel, err), "ParseGitHubReleaseJson succeeds on valid release");
+        CHECK(rel.tag_name == "v1.3.3" && rel.version == "1.3.3", "Release tag & normalized version parsed");
+        CHECK(rel.asset_name == "HD2StratagemWheel-v1.3.3-win64.zip", "Selects win64 ZIP asset");
+        CHECK(rel.asset_size == 601234, "Parses asset size");
+        CHECK(rel.sha256 == "5944e8da70ec325d8825cdeb9cf258f22a47db381d6ba4a813e6808a2ec33872",
+              "Prefers authoritative GitHub asset digest SHA-256");
+
+        // Fallback to SHA-256 in body when asset digest is absent
+        const std::string body_sha = hd2::ExtractSha256FromReleaseBody(rel.body);
+        CHECK(body_sha == "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb",
+              "Extracts fallback SHA-256 from release body markdown");
+
+        // Reject prerelease
+        hd2::ReleaseInfo pre{};
+        CHECK(!hd2::ParseGitHubReleaseJson(R"({"tag_name":"v1.4.0-beta1","prerelease":true,"draft":false})", pre, err),
+              "Rejects prerelease JSON");
+    }
+
+    // 4. Config auto_check_updates_on_start round-trip
+    {
+        hd2::AppConfig def = hd2::DefaultConfig();
+        CHECK(def.auto_check_updates_on_start, "auto_check_updates_on_start defaults to true");
+        def.auto_check_updates_on_start = false;
+        const auto j = hd2::ConfigToJson(def);
+        hd2::AppConfig loaded = hd2::DefaultConfig();
+        hd2::ConfigFromJson(j, loaded);
+        CHECK(!loaded.auto_check_updates_on_start, "auto_check_updates_on_start persists false through JSON");
+    }
+
+    // 5. SHA-256 hashing (known NIST/standard vector + real release zip if present)
+    std::error_code ec;
+    const auto root_tmp = std::filesystem::temp_directory_path(ec) / L"hd2_upd_test_战备更新";
+    std::filesystem::remove_all(root_tmp, ec);
+    std::filesystem::create_directories(root_tmp, ec);
+
+    {
+        const auto vec_file = root_tmp / L"hello.txt";
+        {
+            std::ofstream ofs(vec_file, std::ios::binary | std::ios::trunc);
+            ofs.write("hello world", 11);
+        }
+        std::string hex;
+        std::string err;
+        CHECK(hd2::ComputeFileSha256Hex(vec_file, hex, err), "ComputeFileSha256Hex succeeds on sample file");
+        CHECK(hex == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+              "SHA-256 of 'hello world' matches standard test vector");
+    }
+
+    // 6. End-to-end safe extraction, custom stratagem merge, and atomic apply under Chinese paths
+    const auto real_zip = repo / L"release" / L"HD2StratagemWheel-v1.3.2-win64.zip";
+    if (std::filesystem::is_regular_file(real_zip, ec) && !ec) {
+        std::string zip_sha;
+        std::string err;
+        CHECK(hd2::ComputeFileSha256Hex(real_zip, zip_sha, err), "ComputeFileSha256Hex succeeds on real release zip");
+        CHECK(zip_sha == "5944e8da70ec325d8825cdeb9cf258f22a47db381d6ba4a813e6808a2ec33872",
+              "Real v1.3.2 release zip SHA-256 matches published checksum");
+
+        const auto staging_dir = root_tmp / L"staging_目录";
+        const auto extract_dir = staging_dir / L"extracted";
+        std::filesystem::create_directories(staging_dir, ec);
+
+        CHECK(hd2::ExtractZipSafely(real_zip, extract_dir, nullptr, err),
+              "ExtractZipSafely extracts real release zip into Unicode path");
+
+        std::filesystem::path payload_root;
+        CHECK(hd2::LocateExtractedPayloadRoot(extract_dir, payload_root, err),
+              "LocateExtractedPayloadRoot validates nested HD2StratagemWheel.exe + ui/index.html");
+
+        // Merge user custom stratagem into staged data/stratagems.json
+        hd2::StratagemDatabase user_db;
+        hd2::StratagemEntry custom{};
+        custom.name_zh = "测试自定义战备";
+        custom.name_en = "Test Custom Stratagem";
+        custom.code = {hd2::Direction::Up, hd2::Direction::Left, hd2::Direction::Right, hd2::Direction::Down};
+        custom.color = hd2::StratagemColor::Red;
+        custom.source = "custom";
+        user_db.UpsertCustom(custom);
+
+        hd2::StratagemDatabase staged_db;
+        const auto staged_db_path = payload_root / L"data" / L"stratagems.json";
+        CHECK(staged_db.LoadFromFile(staged_db_path, err), "Staged stratagems.json loads cleanly");
+        staged_db.PreserveCustomEntriesFrom(user_db);
+        CHECK(staged_db.SaveToFile(staged_db_path, err), "Merged stratagems.json saves cleanly");
+
+        // Prepare mock install folder with user config.json & cached icon that must survive replacement
+        const auto install_dir = root_tmp / L"安装目录_HD2";
+        const auto exe_dst = install_dir / L"HD2StratagemWheel.exe";
+        std::filesystem::create_directories(install_dir / L"data" / L"icon_cache", ec);
+        std::filesystem::create_directories(install_dir / L"ui", ec);
+        {
+            std::ofstream ofs(exe_dst, std::ios::binary);
+            ofs << "OLD_EXE_STUB";
+        }
+        {
+            std::ofstream ofs(install_dir / L"ui" / L"index.html", std::ios::binary);
+            ofs << "OLD_UI";
+        }
+        {
+            std::ofstream ofs(install_dir / L"config.json", std::ios::binary);
+            ofs << "{\"sentinel_user_cfg\":true}";
+        }
+        {
+            std::ofstream ofs(install_dir / L"data" / L"icon_cache" / L"eagle.png", std::ios::binary);
+            ofs << "PNG_ICON_CACHE_BYTES";
+        }
+
+        CHECK(hd2::IsDirectoryWritable(install_dir), "IsDirectoryWritable returns true for temp Unicode install dir");
+
+        std::filesystem::path script_path;
+        std::filesystem::path plan_path;
+        CHECK(hd2::WriteApplyUpdateArtifacts(staging_dir, payload_root, install_dir, exe_dst,
+                                             0 /*no pid wait*/, "1.3.2", false /*no relaunch*/,
+                                             script_path, plan_path, err),
+              "WriteApplyUpdateArtifacts generates apply_update.ps1 & update_plan.json");
+
+        // Run generated apply_update.ps1 synchronously and verify atomic replacement + preservation
+        std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                           script_path.wstring() + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        const bool launched = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != FALSE;
+        CHECK(launched, "Generated apply_update.ps1 executes cleanly");
+        if (launched) {
+            WaitForSingleObject(pi.hProcess, 30000);
+            DWORD exit_code = 1;
+            GetExitCodeProcess(pi.hProcess, &exit_code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CHECK(exit_code == 0, "apply_update.ps1 exits with code 0");
+        }
+
+        CHECK(std::filesystem::file_size(exe_dst, ec) > 64u * 1024u,
+              "Updated HD2StratagemWheel.exe replaced old stub in Unicode install path");
+        CHECK(std::filesystem::file_size(install_dir / L"ui" / L"index.html", ec) > 10000u,
+              "Updated ui/index.html replaced old UI");
+
+        // Verify user config.json & icon cache survived untouched
+        {
+            std::ifstream ifs(install_dir / L"config.json", std::ios::binary);
+            std::string cfg_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(cfg_txt == "{\"sentinel_user_cfg\":true}", "User config.json preserved untouched across update");
+        }
+        {
+            std::ifstream ifs(install_dir / L"data" / L"icon_cache" / L"eagle.png", std::ios::binary);
+            std::string ic_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            CHECK(ic_txt == "PNG_ICON_CACHE_BYTES", "User icon cache preserved untouched across update");
+        }
+
+        // Verify custom stratagem survived in updated data/stratagems.json
+        hd2::StratagemDatabase post_db;
+        CHECK(post_db.LoadFromFile(install_dir / L"data" / L"stratagems.json", err),
+              "Post-update stratagems.json loads cleanly");
+        CHECK(post_db.FindById("test_custom_stratagem") != nullptr,
+              "User custom stratagem preserved in updated data/stratagems.json");
+        CHECK(post_db.Entries().size() >= 60,
+              "Updated data/stratagems.json retains full built-in Wiki stratagems");
+    }
+
+    // 7. Zip Slip path traversal defense
+    {
+        const auto slip_dir = root_tmp / L"zipslip_check";
+        const auto slip_zip = slip_dir / L"evil.zip";
+        const auto slip_dest = slip_dir / L"extracted";
+        std::filesystem::create_directories(slip_dir, ec);
+
+        // Create a zip containing "../escaped.txt" via .NET ZipArchive
+        const auto mk_script = slip_dir / L"make_evil_zip.ps1";
+        {
+            std::ofstream ofs(mk_script, std::ios::binary | std::ios::trunc);
+            static constexpr unsigned char kBom[3] = {0xEF, 0xBB, 0xBF};
+            ofs.write(reinterpret_cast<const char*>(kBom), 3);
+            ofs << "Add-Type -AssemblyName System.IO.Compression\r\n"
+                << "Add-Type -AssemblyName System.IO.Compression.FileSystem\r\n"
+                << "$z = [System.IO.Compression.ZipFile]::Open('" << hd2::WideToUtf8(slip_zip.wstring()) << "', [System.IO.Compression.ZipArchiveMode]::Create)\r\n"
+                << "$e = $z.CreateEntry('../escaped.txt')\r\n"
+                << "$w = New-Object System.IO.StreamWriter($e.Open())\r\n"
+                << "$w.Write('pwned')\r\n"
+                << "$w.Dispose()\r\n"
+                << "$z.Dispose()\r\n";
+        }
+        std::wstring mk_cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                              mk_script.wstring() + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, mk_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 15000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+
+        if (std::filesystem::is_regular_file(slip_zip, ec) && !ec) {
+            std::string slip_err;
+            CHECK(!hd2::ExtractZipSafely(slip_zip, slip_dest, nullptr, slip_err),
+                  "ExtractZipSafely rejects Zip Slip path traversal entry");
+            CHECK(!std::filesystem::exists(slip_dir / L"escaped.txt", ec),
+                  "Zip Slip file was never written outside destination directory");
+        }
+    }
+
+    std::filesystem::remove_all(root_tmp, ec);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_live_update = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--live-update") {
+            run_live_update = true;
+        }
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const auto repo = FindRepoRoot();
     std::cout << "Repo root: " << hd2::WideToUtf8(repo.wstring()) << "\n";
@@ -930,6 +1223,32 @@ int main() {
     TestGamepadAndWheelMath();
     TestLoadoutAutoEquipLocator(db);
     TestMouseOpenKeySupport();
+    TestUpdater(repo);
+
+    if (run_live_update) {
+        std::cout << "--- TestUpdaterLiveGitHub ---\n";
+        const auto chk = hd2::CheckForUpdates("1.3.1");
+        CHECK(chk.ok, "Live GitHub CheckForUpdates succeeds");
+        CHECK(chk.update_available, "Live GitHub release is newer than 1.3.1");
+        CHECK(!chk.release.download_url.empty(), "Live GitHub release has downloadable ZIP URL");
+        if (chk.ok && !chk.release.download_url.empty()) {
+            std::cout << "  Live latest: " << chk.release.tag_name
+                      << " (" << chk.release.asset_name << ", " << chk.release.asset_size << " bytes"
+                      << ", sha256=" << (chk.release.sha256.empty() ? "none" : chk.release.sha256.substr(0, 12) + "...") << ")\n";
+            std::error_code ec;
+            const auto dummy_target = std::filesystem::temp_directory_path(ec) / L"hd2_live_upd_dummy";
+            std::filesystem::create_directories(dummy_target, ec);
+            int progress_events = 0;
+            const auto staged = hd2::DownloadAndStageUpdate(
+                chk.release, dummy_target, dummy_target / L"HD2StratagemWheel.exe", &db, nullptr,
+                [&](hd2::UpdateStagePhase, uint64_t, uint64_t) { ++progress_events; });
+            CHECK(staged.ok, "Live DownloadAndStageUpdate downloads, verifies SHA-256, and extracts cleanly");
+            CHECK(progress_events > 0, "Live DownloadAndStageUpdate reports progress callbacks");
+            CHECK(!staged.verified_sha256.empty(), "Live DownloadAndStageUpdate computes verified SHA-256");
+            if (!staged.staging_dir.empty()) std::filesystem::remove_all(staged.staging_dir, ec);
+            std::filesystem::remove_all(dummy_target, ec);
+        }
+    }
 
     CoUninitialize();
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";

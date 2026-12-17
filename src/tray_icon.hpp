@@ -29,6 +29,7 @@ struct TrayCallbacks {
     std::function<void()> on_toggle_crosshair;
     std::function<void(const std::string& profile_id)> on_switch_profile;
     std::function<void()> on_sync_wiki;
+    std::function<void()> on_check_update;
     std::function<void()> on_quit;
 };
 
@@ -40,6 +41,7 @@ public:
     static constexpr UINT kCmdSyncWiki = 1003;
     static constexpr UINT kCmdQuit = 1004;
     static constexpr UINT kCmdToggleCrosshair = 1005;
+    static constexpr UINT kCmdCheckUpdate = 1006;
     static constexpr UINT kCmdProfileBase = 1100;
     static constexpr UINT kCmdProfileMax = 1199;
 
