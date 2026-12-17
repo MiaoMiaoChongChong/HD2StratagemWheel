@@ -1063,11 +1063,23 @@
             <div id="updateStatusSub" class="sub" data-i18n="autoCheckUpdateSub">一键下载校验 SHA-256 并自动重启替换；完整保留 config.json、自定义战备与全部图标缓存</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+            <button id="btnCardOneClickUpdate" class="btn primary" style="display:none;" onclick="startOneClickUpdate()">立即更新</button>
+            <button id="btnCardCancelUpdate" class="btn danger" style="display:none;" onclick="cancelUpdateDownload()" data-i18n="btnCancel">取消</button>
             <button id="btnCheckUpdate" class="btn" onclick="triggerUpdateCheck()" data-i18n="btnCheckUpdate">检查更新</button>
             <button class="btn" onclick="openReleasePage()" data-i18n="btnOpenGitHubReleases">发布页</button>
             <input id="chkAutoCheckUpdate" type="checkbox" checked onchange="saveConfig()" />
           </div>
         </div>
+        <div id="updateCardProgressWrap" class="progress-wrap" style="display:none;margin-top:10px;">
+          <div class="progress-meta">
+            <span id="updateCardProgressText"></span>
+            <span id="updateCardProgressPct" style="font-family:Consolas,monospace;color:var(--gold);">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="updateCardProgressBar" class="progress-fill" style="width:0%;"></div>
+          </div>
+        </div>
+        <div id="updateCardErrorInline" class="update-error-line" style="display:none;"></div>
       </div>
 
       <div class="card">
@@ -1855,6 +1867,7 @@ const I18N = {
     btnCheckingUpdate: "正在检查...",
     btnOpenGitHubReleases: "发布页",
     btnOneClickUpdate: "一键更新并重启",
+    btnCardOneClickUpdate: (ver) => ver ? `立即更新 v${ver}` : "立即更新",
     btnUpdatingNow: "正在更新...",
     btnOpenReleasePage: "前往 GitHub Release",
     btnDismissUpdate: "稍后提醒",
@@ -1866,7 +1879,7 @@ const I18N = {
     updateChipFailed: "检查失败",
     updateChipCurrent: (ver) => `当前 v${ver}`,
     updateBadgeHasUpdate: (ver) => `更新 v${ver}`,
-    updateSubAvailable: (cur, next) => `当前 v${cur}，检测到最新正式版 v${next}，点击上方「一键更新并重启」即可自动升级`,
+    updateSubAvailable: (cur, next) => `当前 v${cur}，检测到最新正式版 v${next}，点击右侧「立即更新」即可自动下载校验并重启升级`,
     updateSubUpToDate: (cur) => `当前 v${cur} 已是 GitHub 最新版本；一键更新会自动校验 SHA-256 并保留全部配置与缓存`,
     updateSubFailed: (err) => `无法连接 GitHub：${err}（请检查网络/代理设置，或点击右侧「发布页」手动查看）`,
     updatePhaseDownloading: (done, total) => total ? `正在下载更新包 (${done} / ${total})...` : `正在下载更新包 (${done})...`,
@@ -2247,6 +2260,7 @@ const I18N = {
     btnCheckingUpdate: "Checking...",
     btnOpenGitHubReleases: "Releases",
     btnOneClickUpdate: "One-Click Update & Restart",
+    btnCardOneClickUpdate: (ver) => ver ? `Update v${ver}` : "Update Now",
     btnUpdatingNow: "Updating...",
     btnOpenReleasePage: "Open GitHub Release",
     btnDismissUpdate: "Later",
@@ -2258,7 +2272,7 @@ const I18N = {
     updateChipFailed: "Check failed",
     updateChipCurrent: (ver) => `v${ver}`,
     updateBadgeHasUpdate: (ver) => `New v${ver}`,
-    updateSubAvailable: (cur, next) => `Current v${cur} — latest release v${next} is ready. Click One-Click Update & Restart above to upgrade automatically.`,
+    updateSubAvailable: (cur, next) => `Current v${cur} — latest release v${next} is ready. Click Update on the right to download, verify, and restart automatically.`,
     updateSubUpToDate: (cur) => `You are running the latest version (v${cur}). One-click updates verify SHA-256 and preserve all settings and icon caches.`,
     updateSubFailed: (err) => `Could not reach GitHub: ${err} (check your network/proxy, or open Releases manually)`,
     updatePhaseDownloading: (done, total) => total ? `Downloading release archive (${done} / ${total})...` : `Downloading release archive (${done})...`,
@@ -4433,7 +4447,7 @@ function jumpToUpdateSection() {
 function renderUpdateUi() {
   const d = dict();
   const st = state.status || {};
-  const curVer = String(st.app_version || "1.3.3");
+  const curVer = String(st.app_version || "1.3.4");
   const u = st.update || {};
   const checking = !!u.checking;
   const downloading = !!u.downloading;
@@ -4488,6 +4502,96 @@ function renderUpdateUi() {
     checkBtn.textContent = checking ? d.btnCheckingUpdate : d.btnCheckUpdate;
   }
 
+  // Compute shared download/verify/extract progress state once for both top banner and bottom update card
+  let progTextStr = "";
+  let progPctStr = "0%";
+  let progWidthStr = "0%";
+  let progIndeterminate = false;
+  if (downloading) {
+    const phase = Number(u.phase || 1);
+    const done = Number(u.downloaded_bytes || 0);
+    const total = Number(u.total_bytes || 0);
+    if (cancelling) {
+      progTextStr = d.updatePhaseCancelling;
+      progPctStr = "...";
+      progWidthStr = "100%";
+      progIndeterminate = true;
+    } else if (phase === 1) {
+      progTextStr = d.updatePhaseDownloading(formatBytesUi(done) || "0 B", formatBytesUi(total));
+      if (total > 0) {
+        const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+        progPctStr = `${pct}%`;
+        progWidthStr = `${pct}%`;
+        progIndeterminate = false;
+      } else {
+        progPctStr = "...";
+        progWidthStr = "100%";
+        progIndeterminate = true;
+      }
+    } else if (phase === 2) {
+      progTextStr = d.updatePhaseVerifying;
+      progPctStr = "100%";
+      progWidthStr = "100%";
+      progIndeterminate = true;
+    } else if (phase === 3) {
+      progTextStr = d.updatePhaseExtracting;
+      progPctStr = "100%";
+      progWidthStr = "100%";
+      progIndeterminate = true;
+    } else {
+      progTextStr = d.updatePhasePreparing;
+      progPctStr = "100%";
+      progWidthStr = "100%";
+      progIndeterminate = true;
+    }
+  }
+
+  const syncProgressGroup = (wrap, textEl, pctEl, barEl) => {
+    if (!wrap || !textEl || !pctEl || !barEl) return;
+    if (downloading) {
+      wrap.style.display = "block";
+      textEl.textContent = progTextStr;
+      pctEl.textContent = progPctStr;
+      barEl.classList.toggle("indeterminate", progIndeterminate);
+      barEl.style.width = progWidthStr;
+    } else {
+      wrap.style.display = "none";
+      barEl.classList.remove("indeterminate");
+      barEl.style.width = "0%";
+    }
+  };
+
+  // In-place update button, cancel button, progress bar & error inside #updateSettingsCard
+  const cardUpdBtn = document.getElementById("btnCardOneClickUpdate");
+  const cardCancelBtn = document.getElementById("btnCardCancelUpdate");
+  const cardErrEl = document.getElementById("updateCardErrorInline");
+  const showInlineUpdate = (available && !!u.has_download_url) || downloading;
+  if (cardUpdBtn) {
+    cardUpdBtn.style.display = showInlineUpdate ? "inline-block" : "none";
+    cardUpdBtn.disabled = downloading || !u.has_download_url;
+    cardUpdBtn.textContent = downloading ? d.btnUpdatingNow : d.btnCardOneClickUpdate(latestVer || latestTag);
+  }
+  if (cardCancelBtn) {
+    cardCancelBtn.style.display = downloading ? "inline-block" : "none";
+    cardCancelBtn.disabled = !downloading || cancelling;
+    cardCancelBtn.textContent = cancelling ? d.cancellingBtn : d.btnCancel;
+  }
+  syncProgressGroup(
+    document.getElementById("updateCardProgressWrap"),
+    document.getElementById("updateCardProgressText"),
+    document.getElementById("updateCardProgressPct"),
+    document.getElementById("updateCardProgressBar")
+  );
+  if (cardErrEl) {
+    if (!downloading && available && errStr) {
+      cardErrEl.style.display = "block";
+      cardErrEl.textContent = errStr;
+    } else {
+      cardErrEl.style.display = "none";
+      cardErrEl.textContent = "";
+    }
+  }
+
   // Prominent Update Available Banner at top of Overview
   const card = document.getElementById("updateAvailableCard");
   if (!card) return;
@@ -4501,10 +4605,6 @@ function renderUpdateUi() {
   const metaEl = document.getElementById("updateVersionMeta");
   const headEl = document.getElementById("updateReleaseHeadline");
   const notesEl = document.getElementById("updateNotesBox");
-  const progWrap = document.getElementById("updateProgressWrap");
-  const progText = document.getElementById("updateProgressText");
-  const progPct = document.getElementById("updateProgressPct");
-  const progBar = document.getElementById("updateProgressBar");
   const errEl = document.getElementById("updateErrorInline");
   const updBtn = document.getElementById("btnOneClickUpdate");
   const cancelBtn = document.getElementById("btnCancelUpdate");
@@ -4533,51 +4633,12 @@ function renderUpdateUi() {
     }
   }
 
-  if (progWrap && progText && progPct && progBar) {
-    if (downloading) {
-      progWrap.style.display = "block";
-      const phase = Number(u.phase || 1);
-      const done = Number(u.downloaded_bytes || 0);
-      const total = Number(u.total_bytes || 0);
-      if (cancelling) {
-        progText.textContent = d.updatePhaseCancelling;
-        progPct.textContent = "...";
-        progBar.classList.add("indeterminate");
-        progBar.style.width = "100%";
-      } else if (phase === 1) {
-        progText.textContent = d.updatePhaseDownloading(formatBytesUi(done) || "0 B", formatBytesUi(total));
-        if (total > 0) {
-          const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
-          progPct.textContent = `${pct}%`;
-          progBar.classList.remove("indeterminate");
-          progBar.style.width = `${pct}%`;
-        } else {
-          progPct.textContent = "...";
-          progBar.classList.add("indeterminate");
-          progBar.style.width = "100%";
-        }
-      } else if (phase === 2) {
-        progText.textContent = d.updatePhaseVerifying;
-        progPct.textContent = "100%";
-        progBar.classList.add("indeterminate");
-        progBar.style.width = "100%";
-      } else if (phase === 3) {
-        progText.textContent = d.updatePhaseExtracting;
-        progPct.textContent = "100%";
-        progBar.classList.add("indeterminate");
-        progBar.style.width = "100%";
-      } else {
-        progText.textContent = d.updatePhasePreparing;
-        progPct.textContent = "100%";
-        progBar.classList.add("indeterminate");
-        progBar.style.width = "100%";
-      }
-    } else {
-      progWrap.style.display = "none";
-      progBar.classList.remove("indeterminate");
-      progBar.style.width = "0%";
-    }
-  }
+  syncProgressGroup(
+    document.getElementById("updateProgressWrap"),
+    document.getElementById("updateProgressText"),
+    document.getElementById("updateProgressPct"),
+    document.getElementById("updateProgressBar")
+  );
 
   if (errEl) {
     if (!downloading && errStr) {
@@ -4807,7 +4868,7 @@ if (window.chrome && window.chrome.webview) {
           updateBannerDismissedTag = "";
           showToast(d.toastUpdateAvailable(msg.latest_version || msg.latest_tag || ""));
         } else {
-          showToast(d.toastUpdateUpToDate((state.status && state.status.app_version) || "1.3.3"));
+          showToast(d.toastUpdateUpToDate((state.status && state.status.app_version) || "1.3.4"));
         }
       }
     } else if (msg.type === "update_stage_done") {
