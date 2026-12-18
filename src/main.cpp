@@ -230,6 +230,9 @@ float SafeJsonFloat(const nlohmann::json& j, const char* key, float fallback) {
 }
 
 constexpr uint64_t kMinBitBltGapMs = 260;
+constexpr uint64_t kSyncPulseDurationMs = 260;
+constexpr uint64_t kUnverifiedRecoveryPollMs = 600;
+constexpr int kMaxUnverifiedRecoveryScans = 15;
 
 struct DiscoveredUnknown {
     std::string code;
@@ -370,6 +373,10 @@ public:
     bool last_hud_dispatch_from_wheel = false;
     hd2::DisruptorRuntimeState disruptor_state{};
     bool active_items_are_disruptor = false;
+    hd2::WheelSyncState wheel_sync_state = hd2::WheelSyncState::StaticReady;
+    uint64_t sync_pulse_start_tick = 0;
+    bool sync_items_changed = false;
+    bool deferred_live_update = false;
     bool dirty_render = false;
     bool force_render = false;
     int last_rendered_sector = -2;
@@ -673,6 +680,11 @@ public:
         // where the centered wheel actually overlaps the top-left HUD region.
         // Schedule one 16ms tick instead of calling Sleep(16) so the hook thread never stalls.
         if (wheel_active && !wheel_hidden_for_scan && overlay.OverlapsHudRoi(fg_wnd, roi_w, roi_h)) {
+            if (wheel_sync_state == hd2::WheelSyncState::Unverified) {
+                // Avoid periodic wheel flicker during calm jammer-recovery polls on narrow aspect ratios.
+                pending_hud_refresh = false;
+                return;
+            }
             // Clear pixels to transparent without SW_HIDE so DWM/MPO state stays steady.
             overlay.ClearToTransparent();
             wheel_hidden_for_scan = true;
@@ -1025,20 +1037,35 @@ public:
             }
 
             const uint64_t next_retry_tick = std::max<uint64_t>(now + 200u, last_hud_dispatch_tick + kMinBitBltGapMs);
-            const int max_wheel_attempts = active_items.empty() ? 3 : 2;
+            const int max_initial_attempts = active_items.empty() ? 3 : 2;
+            const int max_total_attempts = max_initial_attempts + kMaxUnverifiedRecoveryScans;
+            auto handle_wheel_scan_miss = [&]() {
+                if (!(wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id)) return;
+                if (hud_scan_attempts < max_initial_attempts) {
+                    next_hud_scan_tick = next_retry_tick;
+                } else {
+                    if (wheel_sync_state != hd2::WheelSyncState::Unverified) {
+                        wheel_sync_state = hd2::WheelSyncState::Unverified;
+                        sync_pulse_start_tick = 0;
+                        force_render = true;
+                        dirty_render = true;
+                    }
+                    if (hud_scan_attempts < max_total_attempts) {
+                        // Gentle recovery polling while Ctrl remains held (e.g. walking out of Automaton Jammer / flash).
+                        next_hud_scan_tick = std::max<uint64_t>(now + kUnverifiedRecoveryPollMs,
+                                                                last_hud_dispatch_tick + kMinBitBltGapMs);
+                    } else {
+                        pending_hud_refresh = false;
+                    }
+                }
+            };
 
             if (!resp.cap_ok) {
                 AppendDiskLog(std::string("HUD capture failed [") + (resp.used_hdr ? "wgc_hdr" : "gdi") + "]: " + resp.cap_error);
                 if (cfg.debug_save_hud_captures && resp.from_wheel_open) {
                     AddLog(std::string(Tr("调试抓帧失败: ", "Debug HUD capture failed: ")) + resp.cap_error);
                 }
-                if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                    if (hud_scan_attempts < max_wheel_attempts) {
-                        next_hud_scan_tick = next_retry_tick;
-                    } else {
-                        pending_hud_refresh = false;
-                    }
-                }
+                handle_wheel_scan_miss();
                 continue;
             }
 
@@ -1062,14 +1089,7 @@ public:
 
             const bool scan_ok = resp.rec.ok && !resp.rec.items.empty();
             if (!scan_ok) {
-                if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                    // Align calm retries with kMinBitBltGapMs; allow a 3rd recovery scan only if wheel is still empty.
-                    if (hud_scan_attempts < max_wheel_attempts) {
-                        next_hud_scan_tick = next_retry_tick;
-                    } else {
-                        pending_hud_refresh = false;
-                    }
-                }
+                handle_wheel_scan_miss();
                 continue;
             }
 
@@ -1157,8 +1177,10 @@ public:
             disruptor_state.cached_hud_is_disruptor = in_disruptor;
 
             if (wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id) {
-                // Prevent mid-flick bait-and-switch on normal refreshes, EXCEPT on Cognitive Disruptor
-                // transitions or when live Disruptor codes rotated in-place with unchanged sector count.
+                // Prevent mid-flick bait-and-switch when sector layout changes while aiming,
+                // while still updating cooldown/icons in-place when layout angles are unchanged,
+                // and immediately replacing on Cognitive Disruptor transitions or code rotations.
+                const bool prev_was_unverified = (wheel_sync_state == hd2::WheelSyncState::Unverified);
                 const bool user_already_aiming = !active_items.empty() && (tracker.Evaluate().sector >= 0);
                 bool disruptor_codes_rotated = false;
                 if (active_items_are_disruptor && in_disruptor && active_items.size() == cached_hud_items.size()) {
@@ -1169,15 +1191,38 @@ public:
                         }
                     }
                 }
-                if (disruptor_codes_rotated ||
-                    hd2::DisruptorRuntimeState::ShouldReplaceActiveWheelItems(
-                        user_already_aiming, active_items_are_disruptor, in_disruptor)) {
+                const bool same_layout = hd2::HasSameSectorLayout(active_items, cached_hud_items);
+                const bool items_changed = prev_was_unverified ||
+                                           (active_items_are_disruptor != in_disruptor) ||
+                                           hd2::DidWheelItemsChange(active_items, cached_hud_items);
+                const auto decision = hd2::EvaluateWheelLiveSyncDecision(
+                    user_already_aiming,
+                    active_items_are_disruptor,
+                    in_disruptor,
+                    same_layout,
+                    disruptor_codes_rotated);
+
+                if (decision == hd2::WheelLiveSyncDecision::ApplyAndSync ||
+                    decision == hd2::WheelLiveSyncDecision::ApplyInPlaceAndSync) {
                     active_items = cached_hud_items;
                     active_items_are_disruptor = in_disruptor;
-                    tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
-                    force_render = true;
-                    dirty_render = true;
+                    if (decision == hd2::WheelLiveSyncDecision::ApplyAndSync) {
+                        tracker.Configure(static_cast<int>(active_items.size()),
+                                          cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
+                    }
+                    deferred_live_update = false;
+                    wheel_sync_state = hd2::WheelSyncState::Synced;
+                    sync_pulse_start_tick = now;
+                    sync_items_changed = items_changed;
+                } else {
+                    // DeferUntilDeadzone: keep current wheel safe under cursor and prompt user to center.
+                    deferred_live_update = true;
+                    wheel_sync_state = hd2::WheelSyncState::UpdatePending;
+                    sync_pulse_start_tick = 0;
+                    sync_items_changed = true;
                 }
+                force_render = true;
+                dirty_render = true;
                 pending_hud_refresh = false;
             }
         }
@@ -1193,6 +1238,35 @@ public:
     void ResetMissionPins() {
         mission_pinned_items.clear();
         mission_pinned_tick = 0;
+    }
+
+    void ClearMissionHudCache() {
+        ResetMissionPins();
+        cached_hud_items.clear();
+        cached_hud_tick = 0;
+        disruptor_state.cached_hud_is_disruptor = false;
+        disruptor_state.active_until_tick = 0;
+        bg_poll_drop_streak = 0;
+    }
+
+    void ApplyDeferredLiveUpdateIfCentered(uint64_t now) {
+        if (!wheel_active || wheel_preview_mode || !deferred_live_update) return;
+        if (tracker.Evaluate().sector >= 0) return;
+        if (cached_hud_items.empty()) {
+            deferred_live_update = false;
+            return;
+        }
+        active_items = cached_hud_items;
+        active_items_are_disruptor = disruptor_state.cached_hud_is_disruptor;
+        tracker.Configure(static_cast<int>(active_items.size()),
+                          cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
+        gp_last_valid_stick_tick = 0;
+        deferred_live_update = false;
+        wheel_sync_state = hd2::WheelSyncState::Synced;
+        sync_pulse_start_tick = now;
+        sync_items_changed = true;
+        force_render = true;
+        dirty_render = true;
     }
 
     void StripCooldownPlaceholdersFromCache() {
@@ -1325,6 +1399,8 @@ public:
                 hd2::SyncActiveFieldsToProfile(cfg);
                 std::string err;
                 SaveConfigChecked(err);
+                // Player is in the Hellpod loadout screen between missions: drop previous mission HUD cache & pins.
+                ClearMissionHudCache();
             }
             AddLog(lresp.res.message);
             PushStateToUi();
@@ -1583,11 +1659,15 @@ public:
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
             // Instant 0ms display if we already have a recent HUD cache (< 120s old; < 2s if disruptor active or
-            // cached items were produced under Cognitive Disruptor), plus silent async live refresh.
+            // cached items were produced under Cognitive Disruptor), plus visible async live refresh.
             const uint64_t max_age_ms = disruptor_state.CacheMaxAgeMs(wheel_opened_tick);
             const bool cache_fresh = !cached_hud_items.empty() && ((wheel_opened_tick - cached_hud_tick) < max_age_ms);
             active_items = cache_fresh ? cached_hud_items : std::vector<hd2::WheelItem>{};
             active_items_are_disruptor = cache_fresh && disruptor_state.cached_hud_is_disruptor;
+            wheel_sync_state = hd2::WheelSyncState::Scanning;
+            sync_pulse_start_tick = 0;
+            sync_items_changed = false;
+            deferred_live_update = false;
             pending_hud_refresh = true;
             hud_scan_attempts = 0;
             const uint64_t settle_ms = cfg.hud_always_visible_poll
@@ -1597,6 +1677,10 @@ public:
         } else {
             active_items = BuildLoadout4Plus6Items();
             active_items_are_disruptor = false;
+            wheel_sync_state = hd2::WheelSyncState::StaticReady;
+            sync_pulse_start_tick = 0;
+            sync_items_changed = false;
+            deferred_live_update = false;
             pending_hud_refresh = false;
             hud_scan_attempts = 0;
         }
@@ -1653,6 +1737,10 @@ public:
         wheel_preview_mode = false;
         wheel_opened_by_gamepad = false;
         active_items_are_disruptor = false;
+        wheel_sync_state = hd2::WheelSyncState::StaticReady;
+        sync_pulse_start_tick = 0;
+        sync_items_changed = false;
+        deferred_live_update = false;
         gp_last_valid_stick_tick = 0;
         wheel_hidden_for_scan = false;
         pending_hud_refresh = false;
@@ -1815,13 +1903,62 @@ public:
         st.language = cfg.language;
         const uint64_t now = GetTickCount64();
         const auto active_mode = wheel_preview_mode ? preview_wheel_mode : cfg.wheel_source_mode;
+        st.sync_state = wheel_preview_mode ? hd2::WheelSyncState::StaticReady : wheel_sync_state;
+        st.disruptor_active = (active_mode == hd2::WheelSourceMode::DynamicHud) &&
+                              (disruptor_state.IsStickyActive(now) || active_items_are_disruptor);
+        st.sync_items_changed = sync_items_changed;
+        if (st.sync_state == hd2::WheelSyncState::Scanning && wheel_opened_tick > 0 && now >= wheel_opened_tick) {
+            // ~1.85 rev/sec (540ms per revolution) gives crisp unmistakable motion within the ~200ms HUD scan.
+            const double elapsed_ms = static_cast<double>(now - wheel_opened_tick);
+            st.scan_anim_phase = static_cast<float>(std::fmod(elapsed_ms / 540.0, 1.0));
+        }
+        if (st.sync_state == hd2::WheelSyncState::Synced && sync_pulse_start_tick > 0 && now >= sync_pulse_start_tick) {
+            const double p = static_cast<double>(now - sync_pulse_start_tick) / static_cast<double>(kSyncPulseDurationMs);
+            st.sync_pulse_progress = (p < 1.0) ? static_cast<float>(p) : -1.0f;
+        }
+
         if (active_mode == hd2::WheelSourceMode::DynamicHud) {
-            if (disruptor_state.IsStickyActive(now) || active_items_are_disruptor) {
-                st.mode_badge = TrW(L"⚡ 认知干扰模式 · 实时直出", L"⚡ Disruptor Mode · Live");
-            } else if (cfg.pin_mission_sectors) {
-                st.mode_badge = TrW(L"战局实时识别 · 固定扇区", L"Live HUD · Pinned Sectors");
-            } else {
-                st.mode_badge = TrW(L"战局实时识别 · 双向校验", L"Live HUD Scan · Verified");
+            switch (st.sync_state) {
+                case hd2::WheelSyncState::Scanning:
+                    if (st.disruptor_active) {
+                        st.mode_badge = TrW(L"⚡ 认知干扰 · 正在刷新实时码...", L"⚡ Disruptor · Refreshing Live...");
+                    } else if (!active_items.empty()) {
+                        st.mode_badge = TrW(L"正在识别战备栏 · 缓存预览", L"Scanning HUD · Cached Preview");
+                    } else {
+                        st.mode_badge = TrW(L"正在识别战备栏...", L"Scanning HUD...");
+                    }
+                    break;
+                case hd2::WheelSyncState::Synced:
+                    if (st.disruptor_active) {
+                        st.mode_badge = TrW(L"⚡ 认知干扰 · 本轮实时码已更新", L"⚡ Disruptor · Live Codes Updated");
+                    } else if (cfg.pin_mission_sectors) {
+                        st.mode_badge = TrW(L"已同步实时战备 · 固定扇区", L"Live HUD Synced · Pinned");
+                    } else {
+                        st.mode_badge = TrW(L"已同步实时战备 · 双向校验", L"Live HUD Synced · Verified");
+                    }
+                    break;
+                case hd2::WheelSyncState::UpdatePending:
+                    st.mode_badge = TrW(L"↻ 战备已更新 · 回中刷新", L"↻ List Updated · Center to Refresh");
+                    break;
+                case hd2::WheelSyncState::Unverified:
+                    if (!active_items.empty()) {
+                        st.mode_badge = TrW(L"⚠ 未检出可用战备（干扰/冷却）· 仅缓存",
+                                            L"⚠ HUD Unverified (Jammed/CD) · Cache");
+                    } else {
+                        st.mode_badge = TrW(L"⚠ 未检出可用战备（干扰/冷却中）",
+                                            L"⚠ No Callable Stratagems (Jammed/CD)");
+                    }
+                    break;
+                case hd2::WheelSyncState::StaticReady:
+                default:
+                    if (st.disruptor_active) {
+                        st.mode_badge = TrW(L"⚡ 认知干扰模式 · 实时直出", L"⚡ Disruptor Mode · Live");
+                    } else if (cfg.pin_mission_sectors) {
+                        st.mode_badge = TrW(L"战局实时识别 · 固定扇区", L"Live HUD · Pinned Sectors");
+                    } else {
+                        st.mode_badge = TrW(L"战局实时识别 · 双向校验", L"Live HUD Scan · Verified");
+                    }
+                    break;
             }
         } else {
             st.mode_badge = TrW(L"备战 4自带 + 6自定义", L"Loadout 4 + 6 Custom");
@@ -2073,6 +2210,10 @@ public:
         if (cfg.loadout_equip_debug_captures) {
             std::lock_guard<std::mutex> fs_lk(debug_fs_mtx);
             debug_capture_count = CountDebugCaptureFiles();
+        }
+        if (res.ok || res.equipped_count > 0) {
+            // Player just equipped a loadout in the Hellpod: clear previous mission HUD cache & pinned sectors.
+            ClearMissionHudCache();
         }
         for (const auto& line : res.trace_lines) {
             AppendDiskLog(line);
@@ -2796,10 +2937,7 @@ public:
                     PushStateToUi();
                 }
             } else if (type == "reset_mission_pins") {
-                ResetMissionPins();
-                cached_hud_items.clear();
-                cached_hud_tick = 0;
-                disruptor_state.cached_hud_is_disruptor = false;
+                ClearMissionHudCache();
                 AddLog(Tr("已重置本局固定扇区记忆", "Reset mission pinned sectors"));
                 settings_wnd.PostJsonToUi(nlohmann::json{
                     {"type", "toast"},
@@ -3059,10 +3197,7 @@ public:
                 }
                 loadout_snapshot.reset();
                 overlay.ClearBitmapCache();
-                cached_hud_items.clear();
-                cached_hud_tick = 0;
-                disruptor_state.cached_hud_is_disruptor = false;
-                ResetMissionPins();
+                ClearMissionHudCache();
                 const std::string n_str = std::to_string(removed);
                 AddLog(IsEn()
                            ? ("Cleared " + n_str + " cached icon(s). Icons will re-cache automatically during your next HUD scan.")
@@ -3118,6 +3253,10 @@ public:
                 }
                 wheel_active = true;
                 wheel_preview_mode = true;
+                wheel_sync_state = hd2::WheelSyncState::StaticReady;
+                sync_pulse_start_tick = 0;
+                sync_items_changed = false;
+                deferred_live_update = false;
                 preview_end_tick = GetTickCount64() + 2600;
                 if (preview_wheel_mode == hd2::WheelSourceMode::Loadout4Plus6 ||
                     cached_hud_items.empty() || disruptor_state.cached_hud_is_disruptor) {
@@ -3284,15 +3423,35 @@ public:
 
             // Only pause wheel rendering when the wheel itself was temporarily cleared because it overlaps
             // the top-left HUD ROI (narrow 4:3 / 16:10 screens); on 16:9 / 21:9 keep cursor feedback silky smooth!
-            if (dirty_render && !wheel_hidden_for_scan) {
-                const hd2::WheelMathResult m = tracker.Evaluate();
-                const bool sector_changed = (m.sector != last_rendered_sector) ||
-                                            (active_items.size() != last_rendered_item_count);
-                const float move_sq = (m.vec_x - last_rendered_vx) * (m.vec_x - last_rendered_vx) +
-                                      (m.vec_y - last_rendered_vy) * (m.vec_y - last_rendered_vy);
-                const bool pointer_moved_enough = (move_sq >= 9.0f) && ((now - last_render_tick) >= 24);
-                if (force_render || sector_changed || pointer_moved_enough) {
-                    RenderWheel();
+            if (!wheel_hidden_for_scan) {
+                ApplyDeferredLiveUpdateIfCentered(now);
+
+                bool anim_needs_render = false;
+                if (wheel_sync_state == hd2::WheelSyncState::Scanning) {
+                    if ((now - last_render_tick) >= 24u) {
+                        anim_needs_render = true;
+                    }
+                } else if (wheel_sync_state == hd2::WheelSyncState::Synced && sync_pulse_start_tick > 0) {
+                    if ((now - sync_pulse_start_tick) >= kSyncPulseDurationMs) {
+                        // Commit one final crisp static frame after lock-on pulse ends, then drop back to 0Hz idle.
+                        sync_pulse_start_tick = 0;
+                        force_render = true;
+                        dirty_render = true;
+                    } else if ((now - last_render_tick) >= 24u) {
+                        anim_needs_render = true;
+                    }
+                }
+
+                if (dirty_render || anim_needs_render) {
+                    const hd2::WheelMathResult m = tracker.Evaluate();
+                    const bool sector_changed = (m.sector != last_rendered_sector) ||
+                                                (active_items.size() != last_rendered_item_count);
+                    const float move_sq = (m.vec_x - last_rendered_vx) * (m.vec_x - last_rendered_vx) +
+                                          (m.vec_y - last_rendered_vy) * (m.vec_y - last_rendered_vy);
+                    const bool pointer_moved_enough = (move_sq >= 9.0f) && ((now - last_render_tick) >= 24u);
+                    if (force_render || anim_needs_render || sector_changed || pointer_moved_enough) {
+                        RenderWheel();
+                    }
                 }
             }
         }
@@ -3465,6 +3624,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         if (!app.wheel_active || app.wheel_preview_mode) return;
         const float sens = std::clamp(app.cfg.wheel_mouse_sensitivity, 0.20f, 2.00f);
         app.tracker.AddDelta(static_cast<float>(dx) * sens, static_cast<float>(dy) * sens);
+        app.ApplyDeferredLiveUpdateIfCentered(GetTickCount64());
         app.dirty_render = true;
     };
     icb.on_open_key_edge = [&](bool down) {
@@ -3549,9 +3709,25 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         Sleep(80);
         const bool clear_ok = app.overlay.ClearToTransparent() && !app.overlay.IsWheelPainted();
         Sleep(20);
-        // Verify a second render cycle after ClearToTransparent (steady-state UpdateLayeredWindow path).
+        // Verify a second render cycle after ClearToTransparent (steady-state UpdateLayeredWindow path),
+        // plus exercise all DynamicHud sync visual states (Scanning, Synced lock-on pulse, UpdatePending, Unverified).
+        app.wheel_preview_mode = false;
+        app.wheel_opened_tick = GetTickCount64() - 110u;
+        app.wheel_sync_state = hd2::WheelSyncState::Scanning;
         app.RenderWheel();
-        const bool rerender_ok = app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
+        bool rerender_ok = app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
+        app.wheel_sync_state = hd2::WheelSyncState::Synced;
+        app.sync_pulse_start_tick = GetTickCount64() - 80u;
+        app.sync_items_changed = true;
+        app.RenderWheel();
+        rerender_ok = rerender_ok && app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
+        app.wheel_sync_state = hd2::WheelSyncState::UpdatePending;
+        app.RenderWheel();
+        rerender_ok = rerender_ok && app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
+        app.wheel_sync_state = hd2::WheelSyncState::Unverified;
+        app.RenderWheel();
+        rerender_ok = rerender_ok && app.overlay.IsWheelPainted() && (app.overlay.LastUpdateError() == 0);
+        app.wheel_sync_state = hd2::WheelSyncState::StaticReady;
         Sleep(40);
         app.overlay.Hide();
 
@@ -3709,6 +3885,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         } else {
             app.tracker.SetVector(0.0f, 0.0f);
         }
+        app.ApplyDeferredLiveUpdateIfCentered(GetTickCount64());
         app.dirty_render = true;
     };
     gcb.on_confirm_button = [&]() {

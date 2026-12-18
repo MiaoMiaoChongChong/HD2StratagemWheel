@@ -42,6 +42,12 @@ bool WheelOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
         err_out = "D2D1CreateFactory failed";
         return false;
     }
+    {
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND);
+        d2d_factory_->CreateStrokeStyle(sp, nullptr, 0, &stroke_style_round_);
+    }
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf())))) {
         err_out = "DWriteCreateFactory failed";
@@ -137,6 +143,8 @@ bool WheelOverlay::CreateRenderTargetAndBrushes() {
     br_cd_veil_.Reset();
     br_ptr_subtle_.Reset();
     br_ptr_glow_.Reset();
+    br_sync_.Reset();
+    br_sync_glow_.Reset();
     rt_.Reset();
 
     const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
@@ -161,7 +169,9 @@ bool WheelOverlay::CreateRenderTargetAndBrushes() {
         FAILED(rt_->CreateSolidColorBrush(transparent, &br_fill_)) ||
         FAILED(rt_->CreateSolidColorBrush(transparent, &br_cd_veil_)) ||
         FAILED(rt_->CreateSolidColorBrush(transparent, &br_ptr_subtle_)) ||
-        FAILED(rt_->CreateSolidColorBrush(transparent, &br_ptr_glow_))) {
+        FAILED(rt_->CreateSolidColorBrush(transparent, &br_ptr_glow_)) ||
+        FAILED(rt_->CreateSolidColorBrush(transparent, &br_sync_)) ||
+        FAILED(rt_->CreateSolidColorBrush(transparent, &br_sync_glow_))) {
         rt_.Reset();
         return false;
     }
@@ -220,6 +230,30 @@ ID2D1PathGeometry* WheelOverlay::GetOrCreateWedgeGeometry(int n, int active,
     cached_wedge_cx_ = cx;
     cached_wedge_cy_ = cy;
     return cached_wedge_.Get();
+}
+
+void WheelOverlay::DrawArcStroke(float cx, float cy, float radius, float start_rad, float sweep_rad,
+                                 ID2D1Brush* brush, float stroke_width) {
+    if (!d2d_factory_ || !rt_ || !brush || radius <= 1.0f || stroke_width <= 0.0f) return;
+    const float clamped_sweep = std::clamp(sweep_rad, 0.02f, static_cast<float>(2.0 * kPi - 0.02));
+    const float end_rad = start_rad + clamped_sweep;
+    const D2D1_ARC_SIZE arc_sz =
+        (clamped_sweep > static_cast<float>(kPi)) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(d2d_factory_->CreatePathGeometry(&geo))) return;
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink))) return;
+
+    const D2D1_POINT_2F p0{cx + radius * std::cos(start_rad), cy + radius * std::sin(start_rad)};
+    const D2D1_POINT_2F p1{cx + radius * std::cos(end_rad), cy + radius * std::sin(end_rad)};
+    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddArc(D2D1::ArcSegment(p1, D2D1::SizeF(radius, radius), 0.0f,
+                                  D2D1_SWEEP_DIRECTION_CLOCKWISE, arc_sz));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (FAILED(sink->Close())) return;
+
+    rt_->DrawGeometry(geo.Get(), brush, stroke_width, stroke_style_round_.Get());
 }
 
 void WheelOverlay::ClearBitmapCache() {
@@ -524,6 +558,40 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
     const int active = (state.math.sector >= 0 && state.math.sector < n) ? state.math.sector : -1;
     const bool active_on_cd = (active >= 0 && items[active].on_cooldown);
 
+    const bool is_scanning = (state.sync_state == WheelSyncState::Scanning);
+    const bool is_synced = (state.sync_state == WheelSyncState::Synced);
+    const bool is_update_pending = (state.sync_state == WheelSyncState::UpdatePending);
+    const bool is_unverified = (state.sync_state == WheelSyncState::Unverified);
+    const bool is_preview_dim = is_scanning || is_unverified;
+    const float sector_vis = is_scanning ? 0.56f : (is_unverified ? 0.48f : 1.0f);
+    const bool pulse_active = is_synced &&
+                              std::isfinite(state.sync_pulse_progress) &&
+                              state.sync_pulse_progress >= 0.0f &&
+                              state.sync_pulse_progress < 1.0f;
+    const float pulse_t = pulse_active ? std::clamp(state.sync_pulse_progress, 0.0f, 1.0f) : 1.0f;
+    const float pulse_fade = pulse_active ? ((1.0f - pulse_t) * (1.0f - pulse_t)) : 0.0f;
+    const float pulse_ease = pulse_active ? (1.0f - pulse_fade) : 1.0f;
+
+    auto make_sync_color = [&](float a) -> D2D1_COLOR_F {
+        if (is_scanning) {
+            return state.disruptor_active
+                       ? D2D1::ColorF(0.68f, 0.56f, 1.00f, a)   // Violet-cyan: refreshing Disruptor
+                       : D2D1::ColorF(0.22f, 0.88f, 1.00f, a);  // Tactical cyan: scanning HUD
+        }
+        if (is_synced) {
+            return state.disruptor_active
+                       ? D2D1::ColorF(0.76f, 0.48f, 1.00f, a)   // Electric violet: Disruptor live synced
+                       : D2D1::ColorF(0.24f, 0.94f, 0.56f, a);  // Tactical emerald: HUD live synced
+        }
+        if (is_update_pending) {
+            return D2D1::ColorF(1.00f, 0.78f, 0.22f, a);        // Warm gold-amber: center to refresh
+        }
+        if (is_unverified) {
+            return D2D1::ColorF(1.00f, 0.58f, 0.18f, a);        // Warning amber-orange: jammed / 0 HUD items
+        }
+        return D2D1::ColorF(0.75f, 0.80f, 0.88f, a);
+    };
+
     IDWriteTextFormat* center_title_fmt = is_en ? font_center_title_en_.Get() : font_center_title_.Get();
     IDWriteTextFormat* sector_fmt =
         (n >= 9)
@@ -559,11 +627,11 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
 
         br_disc_->SetColor(D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.80f * alpha));
         br_center_->SetColor(D2D1::ColorF(0.04f, 0.05f, 0.08f, 0.92f * alpha));
-        br_line_->SetColor(D2D1::ColorF(0.75f, 0.80f, 0.88f, 0.32f * alpha));
-        br_gold_->SetColor(D2D1::ColorF(1.00f, 0.84f, 0.16f, 0.98f * alpha));
+        br_line_->SetColor(D2D1::ColorF(0.75f, 0.80f, 0.88f, (is_preview_dim ? 0.22f : 0.32f) * alpha));
+        br_gold_->SetColor(D2D1::ColorF(1.00f, 0.84f, 0.16f, (is_preview_dim ? 0.78f : 0.98f) * alpha));
         br_text_->SetColor(D2D1::ColorF(0.96f, 0.98f, 1.00f, 0.98f * alpha));
         br_sub_->SetColor(D2D1::ColorF(0.72f, 0.78f, 0.85f, 0.90f * alpha));
-        br_pill_->SetColor(D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.86f * alpha));
+        br_pill_->SetColor(D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.88f * alpha));
         br_cd_veil_->SetColor(D2D1::ColorF(0.05f, 0.06f, 0.09f, 0.62f * alpha));
 
         // Main outer tactical disc
@@ -572,14 +640,14 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
         if (n > 0) {
             const double span = (2.0 * kPi) / static_cast<double>(n);
 
-            // Highlight active sector wedge (muted grey if hovering a cooldown placeholder)
+            // Highlight active sector wedge (muted grey if hovering a cooldown placeholder; softer during preview dim)
             if (active >= 0) {
                 if (active_on_cd) {
                     br_hi_->SetColor(D2D1::ColorF(0.45f, 0.50f, 0.58f, 0.18f * alpha));
                     br_hi_edge_->SetColor(D2D1::ColorF(0.55f, 0.60f, 0.68f, 0.55f * alpha));
                 } else {
-                    br_hi_->SetColor(CategoryAccent(items[active].color, 0.34f * alpha));
-                    br_hi_edge_->SetColor(CategoryAccent(items[active].color, 0.96f * alpha));
+                    br_hi_->SetColor(CategoryAccent(items[active].color, (is_preview_dim ? 0.22f : 0.34f) * alpha));
+                    br_hi_edge_->SetColor(CategoryAccent(items[active].color, (is_preview_dim ? 0.64f : 0.96f) * alpha));
                 }
 
                 if (n == 1) {
@@ -587,7 +655,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_hi_edge_.Get(), 3.0f);
                 } else if (ID2D1PathGeometry* wedge = GetOrCreateWedgeGeometry(n, active, cx, cy, inner_r, outer_r)) {
                     rt_->FillGeometry(wedge, br_hi_.Get());
-                    rt_->DrawGeometry(wedge, br_hi_edge_.Get(), active_on_cd ? 1.8f : 2.8f);
+                    rt_->DrawGeometry(wedge, br_hi_edge_.Get(), active_on_cd ? 1.8f : (is_preview_dim ? 2.0f : 2.8f));
                 }
             }
 
@@ -618,15 +686,18 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     ix - icon_sz * 0.5f, box_y - icon_sz * 0.5f,
                     ix + icon_sz * 0.5f, box_y + icon_sz * 0.5f);
 
+                const float border_vis = is_preview_dim ? 0.58f : 1.0f;
                 if (cd) {
-                    br_cat_->SetColor(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.42f * alpha));
+                    br_cat_->SetColor(D2D1::ColorF(0.50f, 0.54f, 0.62f, 0.42f * border_vis * alpha));
                 } else {
-                    br_cat_->SetColor(CategoryAccent(item.color, (i == active ? 1.0f : 0.78f) * alpha));
+                    br_cat_->SetColor(CategoryAccent(item.color, (i == active ? 1.0f : 0.78f) * border_vis * alpha));
                 }
 
                 if (!item.icon.Empty()) {
                     if (ID2D1Bitmap* bmp = GetOrCreateIconBitmap(item.stratagem_id, item.icon)) {
-                        const float bmp_alpha = cd ? (0.28f * alpha) : ((i == active) ? 1.0f : (0.90f * alpha));
+                        const float bmp_alpha = cd
+                                                    ? (0.28f * (is_preview_dim ? 0.80f : 1.0f) * alpha)
+                                                    : (((i == active) ? 1.0f : 0.90f) * sector_vis * alpha);
                         rt_->DrawBitmap(bmp, icon_rc, bmp_alpha);
                     }
                     if (cd) {
@@ -638,7 +709,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     if (cd) {
                         br_fill_->SetColor(D2D1::ColorF(0.28f, 0.32f, 0.38f, 0.16f * alpha));
                     } else {
-                        br_fill_->SetColor(CategoryAccent(item.color, 0.22f * alpha));
+                        br_fill_->SetColor(CategoryAccent(item.color, 0.22f * sector_vis * alpha));
                     }
                     const auto rrc = D2D1::RoundedRect(icon_rc, 6.0f, 6.0f);
                     rt_->FillRoundedRectangle(rrc, br_fill_.Get());
@@ -647,7 +718,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                         wchar_t num_buf[8];
                         std::swprintf(num_buf, 8, L"#%d", i + 1);
                         rt_->DrawTextW(num_buf, static_cast<UINT32>(wcslen(num_buf)), font_center_title_.Get(),
-                                       icon_rc, br_text_.Get());
+                                       icon_rc, is_preview_dim ? br_sub_.Get() : br_text_.Get());
                     }
                 }
 
@@ -668,17 +739,81 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                 const float lbl_h = is_en ? ((n >= 9) ? 23.0f : 26.0f) : ((n >= 9) ? 20.0f : 22.0f);
                 const D2D1_RECT_F lbl_rc = D2D1::RectF(ix - lbl_half_w, box_y + icon_sz * 0.5f + 2.0f,
                                                        ix + lbl_half_w, box_y + icon_sz * 0.5f + 2.0f + lbl_h);
-                ID2D1SolidColorBrush* lbl_br = cd ? br_sub_.Get() : ((i == active) ? br_gold_.Get() : br_text_.Get());
+                ID2D1SolidColorBrush* lbl_br =
+                    cd ? br_sub_.Get()
+                       : ((i == active) ? br_gold_.Get()
+                                        : (is_preview_dim ? br_sub_.Get() : br_text_.Get()));
                 rt_->DrawTextW(short_name.c_str(), static_cast<UINT32>(short_name.size()),
                                sector_fmt, lbl_rc, lbl_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
 
-        // Outer & center rings
-        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_line_.Get(), 2.0f);
+        // Outer ring with state-aware peripheral accent
+        if (is_scanning) {
+            br_sync_->SetColor(make_sync_color(0.46f * alpha));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(), 2.0f);
+        } else if (pulse_active) {
+            br_sync_->SetColor(make_sync_color(std::min(1.0f, 0.36f + 0.62f * pulse_fade) * alpha));
+            const float out_w = 2.0f + (state.sync_items_changed ? 2.2f : 1.5f) * pulse_fade;
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(), out_w);
+        } else if (is_update_pending || is_unverified) {
+            br_sync_->SetColor(make_sync_color(0.78f * alpha));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(), 2.4f);
+        } else if (is_synced && state.disruptor_active) {
+            br_sync_->SetColor(make_sync_color(0.54f * alpha));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(), 2.2f);
+        } else {
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_line_.Get(), 2.0f);
+        }
+
+        // Center hub fill + subtle lock-on tint flash on Synced
         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r), br_center_.Get());
-        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r),
-                         (active >= 0 && !active_on_cd) ? br_gold_.Get() : br_line_.Get(), 2.2f);
+        if (pulse_active) {
+            const float hub_tint_a = (state.sync_items_changed ? 0.16f : 0.11f) * pulse_fade * alpha;
+            br_sync_glow_->SetColor(make_sync_color(hub_tint_a));
+            rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r - 1.5f, inner_r - 1.5f),
+                             br_sync_glow_.Get());
+        }
+
+        // Center ring border + scanning radar sweep arc OR lock-on confirmation wave
+        if (is_scanning) {
+            br_sync_->SetColor(make_sync_color(0.34f * alpha));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r), br_sync_.Get(), 2.0f);
+
+            // 2-layer rotating tactical radar sweep arc on the inner ring (focal point of peripheral vision)
+            const float head_rad =
+                state.scan_anim_phase * static_cast<float>(2.0 * kPi) - static_cast<float>(kPi * 0.5);
+            br_sync_glow_->SetColor(make_sync_color(0.26f * alpha));
+            DrawArcStroke(cx, cy, inner_r, head_rad - 2.05f, 2.05f, br_sync_glow_.Get(), 6.8f);
+            br_sync_->SetColor(make_sync_color(0.98f * alpha));
+            DrawArcStroke(cx, cy, inner_r, head_rad - 1.30f, 1.30f, br_sync_.Get(), 3.2f);
+
+            const float hx = cx + inner_r * std::cos(head_rad);
+            const float hy = cy + inner_r * std::sin(head_rad);
+            br_sync_glow_->SetColor(D2D1::ColorF(0.90f, 0.99f, 1.00f, 0.96f * alpha));
+            rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx, hy), 3.3f, 3.3f), br_sync_glow_.Get());
+        } else if (is_update_pending || is_unverified) {
+            br_sync_->SetColor(make_sync_color(0.88f * alpha));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r), br_sync_.Get(), 2.4f);
+        } else {
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r),
+                             (active >= 0 && !active_on_cd) ? br_gold_.Get() : br_line_.Get(), 2.2f);
+            if (pulse_active) {
+                // Crisp inner lock-on flash + subtle outward expanding shockwave ring
+                const float flash_w = 2.6f + (state.sync_items_changed ? 2.4f : 1.6f) * pulse_fade;
+                br_sync_->SetColor(make_sync_color(0.98f * pulse_fade * alpha));
+                rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r),
+                                 br_sync_.Get(), flash_w);
+
+                const float wave_expand = state.sync_items_changed ? 24.0f : 17.0f;
+                const float wave_r = inner_r + wave_expand * pulse_ease;
+                const float wave_a = (state.sync_items_changed ? 0.86f : 0.70f) * pulse_fade * alpha;
+                const float wave_w = 2.5f * (1.0f - 0.45f * pulse_t);
+                br_sync_glow_->SetColor(make_sync_color(wave_a));
+                rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), wave_r, wave_r),
+                                 br_sync_glow_.Get(), wave_w);
+            }
+        }
 
         // Very subtle radial trace drawn UNDERNEATH center text so title & arrows stay 100% crisp.
         if (norm_r > 0.04f) {
@@ -693,21 +828,54 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                           br_ptr_subtle_.Get(), 1.8f);
         }
 
-        // Center content: selected stratagem name + arrows OR cooldown / deadzone / scanning state
+        // Center content: selected stratagem name + arrows OR cooldown / deadzone / scanning / unverified state
         if (n == 0) {
-            const wchar_t* msg = is_en ? L"Scanning\nHUD..." : L"正在识别\n战备栏...";
-            rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), center_title_fmt,
-                           D2D1::RectF(cx - 80.0f, cy - 35.0f, cx + 80.0f, cy + 35.0f), br_sub_.Get(),
-                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (is_unverified) {
+                const wchar_t* msg = is_en
+                                         ? L"No Stratagems\nJammed / Cooldown"
+                                         : L"未检测到可用战备\n可能受干扰或冷却中";
+                br_sync_->SetColor(make_sync_color(0.96f * alpha));
+                rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)),
+                               is_en ? font_sector_en_.Get() : font_sector_.Get(),
+                               D2D1::RectF(cx - 82.0f, cy - 38.0f, cx + 82.0f, cy + 38.0f), br_sync_.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                const wchar_t* msg = is_en ? L"Scanning\nHUD..." : L"正在识别\n战备栏...";
+                ID2D1SolidColorBrush* scan_br = br_sub_.Get();
+                if (is_scanning) {
+                    br_sync_->SetColor(make_sync_color(0.96f * alpha));
+                    scan_br = br_sync_.Get();
+                }
+                rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), center_title_fmt,
+                               D2D1::RectF(cx - 80.0f, cy - 35.0f, cx + 80.0f, cy + 35.0f), scan_br,
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         } else if (active < 0) {
             const wchar_t* default_msg = is_en ? L"Move to select\nRelease to cancel" : L"滑动选择战备\n松手取消";
             const wchar_t* msg = state.deadzone_hint.empty() ? default_msg : state.deadzone_hint.c_str();
             const UINT32 msg_len = state.deadzone_hint.empty()
                                        ? static_cast<UINT32>(wcslen(default_msg))
                                        : static_cast<UINT32>(state.deadzone_hint.size());
+            const bool show_deadzone_sub = is_scanning || is_unverified || is_update_pending;
+            const D2D1_RECT_F dz_rc = show_deadzone_sub
+                                          ? D2D1::RectF(cx - 80.0f, cy - 46.0f, cx + 80.0f, cy + 14.0f)
+                                          : D2D1::RectF(cx - 80.0f, cy - 34.0f, cx + 80.0f, cy + 34.0f);
             rt_->DrawTextW(msg, msg_len, is_en ? badge_fmt : font_sector_.Get(),
-                           D2D1::RectF(cx - 80.0f, cy - 34.0f, cx + 80.0f, cy + 34.0f), br_sub_.Get(),
-                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                           dz_rc, br_sub_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (show_deadzone_sub) {
+                const wchar_t* sub_lbl = nullptr;
+                if (is_scanning) {
+                    sub_lbl = is_en ? L"Scanning HUD..." : L"实时识别中...";
+                } else if (is_unverified) {
+                    sub_lbl = is_en ? L"Cached · Unverified" : L"未检出 · 仅缓存";
+                } else {
+                    sub_lbl = is_en ? L"Refreshing..." : L"正在刷新列表...";
+                }
+                br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                rt_->DrawTextW(sub_lbl, static_cast<UINT32>(wcslen(sub_lbl)), badge_fmt,
+                               D2D1::RectF(cx - 76.0f, cy + 18.0f, cx + 76.0f, cy + 48.0f), br_sync_.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         } else {
             const auto& sel = items[active];
             const std::wstring name_w = TruncateWide(Utf8ToWide(sel.LocalizedName(state.language)), is_en ? 34u : 11u);
@@ -724,8 +892,22 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                                D2D1::RectF(cx - 84.0f, cy - 4.0f, cx + 84.0f, cy + 28.0f), br_sub_.Get(),
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 const wchar_t* cd_sub = is_en ? L"Slot pinned" : L"固定扇区占位";
+                ID2D1SolidColorBrush* sub_br = br_sub_.Get();
+                if (is_scanning) {
+                    cd_sub = is_en ? L"Cached · Scanning" : L"缓存冷却 · 识别中";
+                    br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                    sub_br = br_sync_.Get();
+                } else if (is_update_pending) {
+                    cd_sub = is_en ? L"Updated · Center" : L"列表已变 · 回中刷新";
+                    br_sync_->SetColor(make_sync_color(0.96f * alpha));
+                    sub_br = br_sync_.Get();
+                } else if (is_unverified) {
+                    cd_sub = is_en ? L"Cached · Unverified" : L"仅缓存 · 未核验";
+                    br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                    sub_br = br_sync_.Get();
+                }
                 rt_->DrawTextW(cd_sub, static_cast<UINT32>(wcslen(cd_sub)), badge_fmt,
-                               D2D1::RectF(cx - 75.0f, cy + 26.0f, cx + 75.0f, cy + 52.0f), br_sub_.Get(),
+                               D2D1::RectF(cx - 78.0f, cy + 26.0f, cx + 78.0f, cy + 52.0f), sub_br,
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
             } else {
                 const std::wstring arrows_w = Utf8ToWide(CodeToArrowsUtf8(sel.code));
@@ -734,14 +916,33 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                 const wchar_t* tag = is_en
                     ? (sel.unknown_new ? L"Live / New" : (sel.fuzzy_repaired ? L"Auto-repaired" : L"DB Verified"))
                     : (sel.unknown_new ? L"实时直出" : (sel.fuzzy_repaired ? L"库纠偏校验" : L"双向校验"));
+                ID2D1SolidColorBrush* tag_br = br_sub_.Get();
+                if (is_scanning) {
+                    tag = is_en ? L"Cached · Scanning" : L"缓存预览 · 识别中";
+                    br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                    tag_br = br_sync_.Get();
+                } else if (is_update_pending) {
+                    tag = is_en ? L"Updated · Center" : L"列表已变 · 回中刷新";
+                    br_sync_->SetColor(make_sync_color(0.96f * alpha));
+                    tag_br = br_sync_.Get();
+                } else if (is_unverified) {
+                    tag = is_en ? L"Cached · Unverified" : L"仅缓存 · 未核验";
+                    br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                    tag_br = br_sync_.Get();
+                } else if (is_synced && state.disruptor_active && sel.unknown_new) {
+                    tag = is_en ? L"Disruptor Live" : L"干扰实时码";
+                    br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                    tag_br = br_sync_.Get();
+                }
 
                 rt_->DrawTextW(name_w.c_str(), static_cast<UINT32>(name_w.size()), center_title_fmt,
-                               title_rc, br_text_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                               title_rc, is_preview_dim ? br_sub_.Get() : br_text_.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 rt_->DrawTextW(arrows_w.c_str(), static_cast<UINT32>(arrows_w.size()), code_fmt,
                                D2D1::RectF(cx - 86.0f, cy - 10.0f, cx + 86.0f, cy + 26.0f), br_gold_.Get(),
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 rt_->DrawTextW(tag, static_cast<UINT32>(wcslen(tag)), badge_fmt,
-                               D2D1::RectF(cx - 75.0f, cy + 26.0f, cx + 75.0f, cy + 52.0f), br_sub_.Get(),
+                               D2D1::RectF(cx - 78.0f, cy + 26.0f, cx + 78.0f, cy + 52.0f), tag_br,
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
@@ -778,14 +979,51 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
             rt_->DrawLine(wing_r, tip, ptr_br, 2.2f);
         }
 
-        // Top compact mode badge
+        // Top compact mode badge with live sync status indicator
         if (!state.mode_badge.empty()) {
-            const auto pill = D2D1::RoundedRect(D2D1::RectF(cx - 175.0f, 10.0f, cx + 175.0f, 38.0f), 12.0f, 12.0f);
+            const float pill_half_w = (state.sync_state == WheelSyncState::StaticReady) ? 175.0f : 206.0f;
+            const auto pill = D2D1::RoundedRect(
+                D2D1::RectF(cx - pill_half_w, 10.0f, cx + pill_half_w, 38.0f), 12.0f, 12.0f);
             rt_->FillRoundedRectangle(pill, br_pill_.Get());
-            rt_->DrawRoundedRectangle(pill, br_line_.Get(), 1.0f);
+
+            ID2D1SolidColorBrush* border_br = br_line_.Get();
+            ID2D1SolidColorBrush* badge_txt_br = br_sub_.Get();
+            float border_w = 1.0f;
+            if (state.sync_state != WheelSyncState::StaticReady) {
+                const float border_a = is_synced
+                                           ? ((pulse_active ? 0.94f : (state.disruptor_active ? 0.72f : 0.56f)) * alpha)
+                                           : (is_scanning ? (0.72f * alpha) : (0.86f * alpha));
+                border_w = (pulse_active || is_update_pending || is_unverified) ? 1.5f : 1.2f;
+                br_sync_->SetColor(make_sync_color(border_a));
+                border_br = br_sync_.Get();
+            }
+            rt_->DrawRoundedRectangle(pill, border_br, border_w);
+
+            if (state.sync_state != WheelSyncState::StaticReady) {
+                const float dot_x = cx - pill_half_w + 15.0f;
+                const float dot_y = 24.0f;
+                if (is_scanning) {
+                    br_sync_glow_->SetColor(make_sync_color(0.95f * alpha));
+                    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, dot_y), 4.2f, 4.2f),
+                                     br_sync_glow_.Get(), 1.6f);
+                    const float inner_dot_r = 1.4f + 1.1f * std::abs(std::sin(state.scan_anim_phase * static_cast<float>(2.0 * kPi)));
+                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, dot_y), inner_dot_r, inner_dot_r),
+                                     br_sync_glow_.Get());
+                    badge_txt_br = br_sync_glow_.Get();
+                } else {
+                    br_sync_glow_->SetColor(make_sync_color((is_synced && !pulse_active ? 0.88f : 0.96f) * alpha));
+                    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dot_x, dot_y), 4.2f, 4.2f),
+                                     br_sync_glow_.Get());
+                    badge_txt_br = is_synced ? br_text_.Get() : br_sync_glow_.Get();
+                }
+            }
+
+            const float txt_left = (state.sync_state == WheelSyncState::StaticReady)
+                                       ? (cx - pill_half_w + 5.0f)
+                                       : (cx - pill_half_w + 24.0f);
             rt_->DrawTextW(state.mode_badge.c_str(), static_cast<UINT32>(state.mode_badge.size()),
-                           badge_fmt, D2D1::RectF(cx - 170.0f, 10.0f, cx + 170.0f, 38.0f), br_sub_.Get(),
-                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                           badge_fmt, D2D1::RectF(txt_left, 10.0f, cx + pill_half_w - 8.0f, 38.0f),
+                           badge_txt_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
         // Bottom hint pill
@@ -843,6 +1081,9 @@ void WheelOverlay::Shutdown() {
     br_cd_veil_.Reset();
     br_ptr_subtle_.Reset();
     br_ptr_glow_.Reset();
+    br_sync_.Reset();
+    br_sync_glow_.Reset();
+    stroke_style_round_.Reset();
     ReleaseBackbuffer();
     rt_.Reset();
     font_center_title_.Reset();

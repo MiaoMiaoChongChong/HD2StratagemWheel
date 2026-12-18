@@ -1711,6 +1711,79 @@ void TestWgcHdrCaptureAndToneMapping() {
     CHECK(cap1_ok && cap2_ok, "FastScreenCapturer WgcHdr captures two consecutive frames cleanly (with GDI fallback on SDR)");
 }
 
+void TestWheelSyncStateLogic() {
+    std::cout << "--- TestWheelSyncStateLogic ---\n";
+
+    auto make_item = [](const std::string& id, const std::string& code,
+                        hd2::StratagemColor color, bool on_cd) {
+        hd2::WheelItem it{};
+        it.stratagem_id = id;
+        it.code = hd2::StringToCode(code);
+        it.color = color;
+        it.on_cooldown = on_cd;
+        it.db_verified = true;
+        return it;
+    };
+
+    const std::vector<hd2::WheelItem> empty_items;
+    const std::vector<hd2::WheelItem> base_pinned = {
+        make_item("reinforce", "UDRLU", hd2::StratagemColor::Yellow, false),
+        make_item("b_1_supply_pack", "DLDUUD", hd2::StratagemColor::Blue, false),
+        make_item("a_mg_43_machine_gun_sentry", "DURRU", hd2::StratagemColor::Green, true),
+    };
+    const std::vector<hd2::WheelItem> cd_ready_same_layout = {
+        make_item("reinforce", "UDRLU", hd2::StratagemColor::Yellow, false),
+        make_item("b_1_supply_pack", "DLDUUD", hd2::StratagemColor::Blue, false),
+        make_item("a_mg_43_machine_gun_sentry", "DURRU", hd2::StratagemColor::Green, false),
+    };
+    const std::vector<hd2::WheelItem> added_hellbomb = {
+        make_item("reinforce", "UDRLU", hd2::StratagemColor::Yellow, false),
+        make_item("b_1_supply_pack", "DLDUUD", hd2::StratagemColor::Blue, false),
+        make_item("a_mg_43_machine_gun_sentry", "DURRU", hd2::StratagemColor::Green, true),
+        make_item("hellbomb", "DULDURDU", hd2::StratagemColor::Yellow, false),
+    };
+    const std::vector<hd2::WheelItem> swapped_loadout = {
+        make_item("reinforce", "UDRLU", hd2::StratagemColor::Yellow, false),
+        make_item("b_1_supply_pack", "DLDUUD", hd2::StratagemColor::Blue, false),
+        make_item("di_2_shield_piercer", "DLRUD", hd2::StratagemColor::Blue, false),
+    };
+
+    CHECK(!hd2::HasSameSectorLayout(empty_items, empty_items),
+          "HasSameSectorLayout returns false for empty wheels");
+    CHECK(hd2::HasSameSectorLayout(base_pinned, cd_ready_same_layout),
+          "HasSameSectorLayout returns true when only on_cooldown flags change");
+    CHECK(!hd2::HasSameSectorLayout(base_pinned, added_hellbomb),
+          "HasSameSectorLayout returns false when a contextual mission stratagem is added");
+    CHECK(!hd2::HasSameSectorLayout(base_pinned, swapped_loadout),
+          "HasSameSectorLayout returns false when a slot changes to a different stratagem");
+
+    CHECK(!hd2::DidWheelItemsChange(base_pinned, base_pinned),
+          "DidWheelItemsChange is false for identical wheel items");
+    CHECK(hd2::DidWheelItemsChange(base_pinned, cd_ready_same_layout),
+          "DidWheelItemsChange detects cooldown recovery");
+    CHECK(hd2::DidWheelItemsChange(base_pinned, added_hellbomb),
+          "DidWheelItemsChange detects added stratagem");
+
+    CHECK(hd2::EvaluateWheelLiveSyncDecision(false, false, false, false, false) ==
+              hd2::WheelLiveSyncDecision::ApplyAndSync,
+          "Sync decision applies immediately when user is centered in deadzone");
+    CHECK(hd2::EvaluateWheelLiveSyncDecision(true, false, false, true, false) ==
+              hd2::WheelLiveSyncDecision::ApplyInPlaceAndSync,
+          "Sync decision refreshes cooldowns in-place while aiming when sector layout is unchanged");
+    CHECK(hd2::EvaluateWheelLiveSyncDecision(true, false, false, false, false) ==
+              hd2::WheelLiveSyncDecision::DeferUntilDeadzone,
+          "Sync decision defers layout change while user is aiming to prevent mid-flick misfires");
+    CHECK(hd2::EvaluateWheelLiveSyncDecision(true, false, true, false, false) ==
+              hd2::WheelLiveSyncDecision::ApplyAndSync,
+          "Sync decision immediately replaces wheel when entering Cognitive Disruptor range");
+    CHECK(hd2::EvaluateWheelLiveSyncDecision(true, true, false, false, false) ==
+              hd2::WheelLiveSyncDecision::ApplyAndSync,
+          "Sync decision immediately replaces wheel when leaving Cognitive Disruptor range");
+    CHECK(hd2::EvaluateWheelLiveSyncDecision(true, true, true, false, true) ==
+              hd2::WheelLiveSyncDecision::ApplyAndSync,
+          "Sync decision immediately replaces wheel when Cognitive Disruptor codes rotate");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1737,6 +1810,7 @@ int main(int argc, char** argv) {
     TestLowRiskReliabilityFixes();
     TestCognitiveDisruptor(repo, db);
     TestWgcHdrCaptureAndToneMapping();
+    TestWheelSyncStateLogic();
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

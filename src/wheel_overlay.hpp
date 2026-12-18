@@ -21,6 +21,11 @@ struct WheelRenderState {
     float scale = 1.0f;
     float opacity = 0.88f;
     UiLanguage language = UiLanguage::ZhCn;
+    WheelSyncState sync_state = WheelSyncState::StaticReady;
+    bool disruptor_active = false;
+    bool sync_items_changed = false;
+    float scan_anim_phase = 0.0f;       // [0, 1) continuous revolution phase while Scanning
+    float sync_pulse_progress = -1.0f;  // [0, 1) lock-on confirmation wave after Synced; < 0 when finished
     std::wstring mode_badge;
     std::wstring hint_text;
     std::wstring deadzone_hint;  // Optional: overrides default center deadzone text when non-empty
@@ -68,6 +73,8 @@ private:
     D2D1_COLOR_F CategoryAccent(StratagemColor c, float alpha) const;
     ID2D1Bitmap* GetOrCreateIconBitmap(const std::string& key, const BgraImage& img);
     ID2D1PathGeometry* GetOrCreateWedgeGeometry(int n, int active, float cx, float cy, float inner_r, float outer_r);
+    void DrawArcStroke(float cx, float cy, float radius, float start_rad, float sweep_rad,
+                       ID2D1Brush* brush, float stroke_width);
     static uint64_t ComputeIconSignature(const BgraImage& img);
 
     HINSTANCE hinst_ = nullptr;
@@ -117,6 +124,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_cd_veil_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_ptr_subtle_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_ptr_glow_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_sync_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_sync_glow_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> stroke_style_round_;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> cached_wedge_;
     int cached_wedge_n_ = 0;

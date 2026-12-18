@@ -368,6 +368,66 @@ struct DisruptorRuntimeState {
     }
 };
 
+// Visual & behavioral sync state for DynamicHud wheel sessions:
+// Lets players distinguish cached preview during initial ~200ms HUD scan from fresh live lock-on,
+// deferred layout updates (when aiming early), and unverified jammer/ion-storm/all-cooldown scans.
+enum class WheelSyncState : uint8_t {
+    StaticReady = 0,    // Loadout4Plus6 / Preview mode: static ready (no scan animation or preview dim)
+    Scanning = 1,       // DynamicHud: awaiting live HUD verification for current wheel session
+    Synced = 2,         // DynamicHud: live HUD verified for current wheel session
+    UpdatePending = 3,  // DynamicHud: live layout changed while user was aiming; return to center to apply
+    Unverified = 4,     // DynamicHud: initial scans found 0 callable stratagems (jammer/ion storm/all CD)
+};
+
+enum class WheelLiveSyncDecision : uint8_t {
+    ApplyAndSync = 0,         // Replace active_items (or confirm unchanged) and transition to Synced
+    ApplyInPlaceAndSync = 1,  // Same sector layout (angles unchanged): refresh cooldown/icons/codes in-place
+    DeferUntilDeadzone = 2,   // Layout/order changed while aiming: keep cursor safe and show UpdatePending
+};
+
+inline bool HasSameSectorLayout(const std::vector<WheelItem>& a,
+                                const std::vector<WheelItem>& b) noexcept {
+    if (a.empty() || a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!a[i].stratagem_id.empty() || !b[i].stratagem_id.empty()) {
+            if (a[i].stratagem_id != b[i].stratagem_id) return false;
+        } else {
+            if (a[i].code != b[i].code || a[i].color != b[i].color) return false;
+        }
+    }
+    return true;
+}
+
+inline bool DidWheelItemsChange(const std::vector<WheelItem>& a,
+                                const std::vector<WheelItem>& b) noexcept {
+    if (a.size() != b.size()) return true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].stratagem_id != b[i].stratagem_id ||
+            a[i].code != b[i].code ||
+            a[i].on_cooldown != b[i].on_cooldown ||
+            a[i].color != b[i].color) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline WheelLiveSyncDecision EvaluateWheelLiveSyncDecision(bool user_already_aiming,
+                                                           bool active_items_are_disruptor,
+                                                           bool incoming_is_disruptor,
+                                                           bool same_sector_layout,
+                                                           bool disruptor_codes_rotated) noexcept {
+    if (disruptor_codes_rotated ||
+        DisruptorRuntimeState::ShouldReplaceActiveWheelItems(
+            user_already_aiming, active_items_are_disruptor, incoming_is_disruptor)) {
+        return WheelLiveSyncDecision::ApplyAndSync;
+    }
+    if (same_sector_layout) {
+        return WheelLiveSyncDecision::ApplyInPlaceAndSync;
+    }
+    return WheelLiveSyncDecision::DeferUntilDeadzone;
+}
+
 struct WheelMathResult {
     float vec_x = 0.0f;
     float vec_y = 0.0f;
