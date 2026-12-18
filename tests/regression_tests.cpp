@@ -1784,6 +1784,58 @@ void TestWheelSyncStateLogic() {
           "Sync decision immediately replaces wheel when Cognitive Disruptor codes rotate");
 }
 
+void TestHudSettleScheduleAndDefaults() {
+    std::cout << "--- TestHudSettleScheduleAndDefaults ---\n";
+    const hd2::AppConfig def = hd2::DefaultConfig();
+    CHECK(def.hud_settle_delay_ms == 125, "Default hud_settle_delay_ms is 125ms");
+
+    // 1. Normal wheel open: dispatch immediately to worker with exact 125ms pre-wait (zero 16ms WM_TIMER jitter).
+    const auto d_normal = hd2::EvaluateHudScanDispatchSchedule(
+        /*from_wheel_open=*/true, /*hud_scan_attempts=*/0, /*last_capture_from_wheel=*/true,
+        /*desired_wait_ms=*/125, /*has_last_capture=*/true, /*since_last_capture_ms=*/2000,
+        /*min_capture_gap_ms=*/260, /*overlaps_hud_roi=*/false);
+    CHECK(d_normal.dispatch_now && d_normal.wait_ms == 125,
+          "Normal wheel open dispatches immediately with 125ms high-res worker wait");
+
+    // 2. First wheel open right after a background HUD poll is exempt from 260ms gap.
+    const auto d_exempt = hd2::EvaluateHudScanDispatchSchedule(
+        true, 0, false, 125, true, 40, 260, false);
+    CHECK(d_exempt.dispatch_now && d_exempt.wait_ms == 125,
+          "First wheel open after background poll stays at 125ms (exempt from poll gap)");
+
+    // 3. Rapid wheel-to-wheel reopen respects 260ms BitBlt/capture cooldown, still via worker pre-wait.
+    const auto d_rapid = hd2::EvaluateHudScanDispatchSchedule(
+        true, 0, true, 125, true, 80, 260, false);
+    CHECK(d_rapid.dispatch_now && d_rapid.wait_ms == 180,
+          "Rapid wheel reopen enforces remaining 180ms cooldown via worker pre-wait");
+
+    // 4. Narrow-screen overlap defers hiding wheel until settle deadline actually reaches 0ms.
+    const auto d_overlap_early = hd2::EvaluateHudScanDispatchSchedule(
+        true, 0, true, 125, false, 0, 260, true);
+    CHECK(!d_overlap_early.dispatch_now && d_overlap_early.wait_ms == 125,
+          "Overlapping narrow-screen wheel waits on main timer so wheel stays visible during settle");
+    const auto d_overlap_due = hd2::EvaluateHudScanDispatchSchedule(
+        true, 0, true, 0, false, 0, 260, true);
+    CHECK(d_overlap_due.dispatch_now && d_overlap_due.wait_ms == 0,
+          "Overlapping narrow-screen wheel proceeds once settle deadline arrives");
+
+    // 5. Long Unverified jammer recovery poll (600ms > 550ms) stays on main timer without tying up worker.
+    const auto d_long = hd2::EvaluateHudScanDispatchSchedule(
+        true, 3, true, 600, true, 100, 260, false);
+    CHECK(!d_long.dispatch_now && d_long.wait_ms == 600,
+          "Long 600ms jammer recovery poll stays on main timer");
+
+    // 6. Background HUD poll respects cooldown and never pre-waits.
+    const auto d_bg_cool = hd2::EvaluateHudScanDispatchSchedule(
+        false, 0, false, 0, true, 100, 260, false);
+    CHECK(!d_bg_cool.dispatch_now && d_bg_cool.wait_ms == 160,
+          "Background HUD poll skips dispatch during 260ms cooldown");
+    const auto d_bg_ready = hd2::EvaluateHudScanDispatchSchedule(
+        false, 0, false, 0, true, 500, 260, false);
+    CHECK(d_bg_ready.dispatch_now && d_bg_ready.wait_ms == 0,
+          "Background HUD poll dispatches immediately once cooldown elapsed");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1811,6 +1863,7 @@ int main(int argc, char** argv) {
     TestCognitiveDisruptor(repo, db);
     TestWgcHdrCaptureAndToneMapping();
     TestWheelSyncStateLogic();
+    TestHudSettleScheduleAndDefaults();
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

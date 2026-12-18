@@ -115,3 +115,45 @@ target_link_libraries(HD2RegressionTests PRIVATE
     winmm
     bcrypt
 )
+
+add_executable(HD2HudSettleProbe
+    tools/hud_settle_probe.cpp
+    src/config.cpp
+    src/hd2_settings.cpp
+    src/stratagem_db.cpp
+    src/capture.cpp
+    src/hud_recognizer.cpp
+    src/input_engine.cpp
+)
+
+target_include_directories(HD2HudSettleProbe PRIVATE
+    src
+    tools
+    third_party
+)
+
+target_compile_definitions(HD2HudSettleProbe PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if (MSVC)
+    target_compile_options(HD2HudSettleProbe PRIVATE /W4 /utf-8 /EHsc /permissive-)
+endif()
+
+target_link_libraries(HD2HudSettleProbe PRIVATE
+    user32
+    gdi32
+    ole32
+    advapi32
+    shell32
+    dwmapi
+    d3d11
+    dxgi
+    runtimeobject
+    windowscodecs
+    winhttp
+    winmm
+)

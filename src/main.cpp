@@ -87,6 +87,19 @@ struct RoMtaScope {
     RoMtaScope& operator=(const RoMtaScope&) = delete;
 };
 
+HANDLE CreateHudHighResWaitTimer() {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    constexpr DWORD kHighResFlag = 0x00000002;
+#else
+    constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+    HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+    if (!h) {
+        h = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+    return h;
+}
+
 std::filesystem::path ResolveBaseDir() {
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -242,21 +255,31 @@ struct DiscoveredUnknown {
 struct HudScanRequest {
     uint64_t wheel_session_id = 0;
     uint64_t wheel_opened_tick = 0;
+    bool has_wheel_opened_tp = false;
+    std::chrono::steady_clock::time_point wheel_opened_tp{};
+    bool has_capture_not_before = false;
+    std::chrono::steady_clock::time_point capture_not_before{};
     HWND fg_wnd = nullptr;
     hd2::CaptureBackend backend = hd2::CaptureBackend::GdiSafe;
     bool from_wheel_open = false;
+    bool only_in_game = true;
     int attempt_num = 0;
     bool save_debug_capture = false;
     bool force_disruptor_mode = false;
     float roi_w = 0.26f;
     float roi_h = 0.66f;
-    int hud_settle_delay_ms = 160;
+    int hud_settle_delay_ms = 125;
     std::shared_ptr<const hd2::StratagemDatabase> db;
 };
 
 struct HudScanResponse {
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
+    bool cancelled = false;
+    bool capture_attempted = false;
+    uint64_t capture_start_tick = 0;
+    std::chrono::steady_clock::time_point capture_start_tp{};
+    double settle_waited_ms = 0.0;
     int attempt_num = 0;
     bool used_hdr = false;
     bool cap_ok = false;
@@ -285,7 +308,7 @@ struct DebugCaptureJob {
     int full_height = 0;
     double capture_ms = 0.0;
     double recognize_ms = 0.0;
-    int hud_settle_delay_ms = 160;
+    int hud_settle_delay_ms = 125;
     uint64_t wheel_held_ms = 0;
     int scan_pixels = 0;
     int mask_pixels = 0;
@@ -352,6 +375,7 @@ public:
     hd2::CrosshairConfig preview_crosshair_cfg{};
     uint64_t wheel_session_id = 0;
     uint64_t wheel_opened_tick = 0;
+    std::chrono::steady_clock::time_point wheel_opened_tp{};
     uint64_t preview_end_tick = 0;
     uint64_t crosshair_preview_end_tick = 0;
     uint64_t status_banner_hide_tick = 0;
@@ -368,9 +392,10 @@ public:
     bool wheel_hidden_for_scan = false;
     int hud_scan_attempts = 0;
     int bg_poll_drop_streak = 0;
-    uint64_t next_hud_scan_tick = 0;
-    uint64_t last_hud_dispatch_tick = 0;
-    bool last_hud_dispatch_from_wheel = false;
+    std::chrono::steady_clock::time_point next_hud_scan_tp{};
+    bool has_last_hud_capture_tp = false;
+    std::chrono::steady_clock::time_point last_hud_capture_tp{};
+    bool last_hud_capture_from_wheel = false;
     hd2::DisruptorRuntimeState disruptor_state{};
     bool active_items_are_disruptor = false;
     hd2::WheelSyncState wheel_sync_state = hd2::WheelSyncState::StaticReady;
@@ -440,6 +465,9 @@ public:
     std::mutex hud_worker_mtx;
     std::condition_variable hud_worker_cv;
     bool hud_worker_stop = false;
+    std::atomic<bool> hud_worker_stop_atomic{false};
+    std::atomic<uint64_t> active_wheel_session_id{0};
+    HANDLE hud_wait_wake_event = nullptr;
     bool hud_req_pending = false;
     bool loadout_req_pending = false;
     bool hud_release_dxgi_req = false;
@@ -482,6 +510,10 @@ public:
 
     void StartBackgroundWorkers() {
         HWND notify_hwnd = settings_wnd.Handle();
+        hud_worker_stop_atomic.store(false, std::memory_order_release);
+        if (!hud_wait_wake_event) {
+            hud_wait_wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        }
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
             hud_worker_stop = false;
@@ -495,14 +527,20 @@ public:
     }
 
     void StopBackgroundWorkers() {
+        hud_worker_stop_atomic.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
             hud_worker_stop = true;
             hud_req_pending = false;
             loadout_req_pending = false;
         }
+        if (hud_wait_wake_event) SetEvent(hud_wait_wake_event);
         hud_worker_cv.notify_all();
         if (hud_worker_thread.joinable()) hud_worker_thread.join();
+        if (hud_wait_wake_event) {
+            CloseHandle(hud_wait_wake_event);
+            hud_wait_wake_event = nullptr;
+        }
 
         {
             std::lock_guard<std::mutex> lk(debug_worker_mtx);
@@ -659,27 +697,59 @@ public:
     void DispatchHudScanAsync(HWND fg_wnd, bool from_wheel_open) {
         if (hud_scan_in_flight) return;
 
-        // Enforce a calm cooldown between consecutive desktop readbacks so rapid Ctrl taps
-        // never spam DWM/GDI BitBlt over a 4K HDR DX12 borderless game.
-        // Exempt the player's FIRST wheel-open scan from a preceding background HUD poll so
-        // pressing Ctrl right after a background poll refreshes immediately instead of waiting 260ms.
-        const uint64_t now = GetTickCount64();
-        const bool exempt_from_poll_gap = from_wheel_open && (hud_scan_attempts == 0) && !last_hud_dispatch_from_wheel;
-        if (!exempt_from_poll_gap && last_hud_dispatch_tick > 0 && (now - last_hud_dispatch_tick) < kMinBitBltGapMs) {
-            if (from_wheel_open) {
-                next_hud_scan_tick = last_hud_dispatch_tick + kMinBitBltGapMs;
-            }
-            return;
-        }
-
         float roi_w = 0.26f;
         float roi_h = 0.66f;
         ComputeAdaptiveHudRoi(fg_wnd, roi_w, roi_h);
 
+        const auto now_tp = std::chrono::steady_clock::now();
+        const uint64_t now = GetTickCount64();
+        const bool overlaps_hud = wheel_active && !wheel_hidden_for_scan &&
+                                  overlay.OverlapsHudRoi(fg_wnd, roi_w, roi_h);
+
+        int64_t desired_wait_ms = 0;
+        if (from_wheel_open && pending_hud_refresh && next_hud_scan_tp > now_tp) {
+            const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    next_hud_scan_tp - now_tp).count();
+            desired_wait_ms = (rem_us + 999) / 1000;
+        }
+        const int64_t since_last_ms =
+            has_last_hud_capture_tp
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_hud_capture_tp).count()
+                : 0;
+
+        // Enforce a calm cooldown between consecutive desktop readbacks so rapid Ctrl taps
+        // never spam DWM/GDI BitBlt over a 4K HDR DX12 borderless game, while dispatching normal
+        // wheel-open settles straight to the worker's high-resolution timer (zero 16ms WM_TIMER jitter!).
+        const auto sched = hd2::EvaluateHudScanDispatchSchedule(
+            from_wheel_open,
+            hud_scan_attempts,
+            last_hud_capture_from_wheel,
+            desired_wait_ms,
+            has_last_hud_capture_tp,
+            since_last_ms,
+            static_cast<int64_t>(kMinBitBltGapMs),
+            overlaps_hud);
+
+        auto effective_tp = (from_wheel_open && pending_hud_refresh && next_hud_scan_tp > now_tp)
+                                ? next_hud_scan_tp
+                                : now_tp;
+        const bool exempt_from_poll_gap = from_wheel_open && (hud_scan_attempts == 0) && !last_hud_capture_from_wheel;
+        if (!exempt_from_poll_gap && has_last_hud_capture_tp) {
+            const auto min_allowed_tp = last_hud_capture_tp + std::chrono::milliseconds(kMinBitBltGapMs);
+            if (effective_tp < min_allowed_tp) effective_tp = min_allowed_tp;
+        }
+
+        if (!sched.dispatch_now) {
+            if (from_wheel_open) {
+                next_hud_scan_tp = effective_tp;
+            }
+            return;
+        }
+
         // Only hide wheel briefly before capture on narrow aspect ratios (e.g. 4:3 / 16:10 at high scale)
         // where the centered wheel actually overlaps the top-left HUD region.
         // Schedule one 16ms tick instead of calling Sleep(16) so the hook thread never stalls.
-        if (wheel_active && !wheel_hidden_for_scan && overlay.OverlapsHudRoi(fg_wnd, roi_w, roi_h)) {
+        if (overlaps_hud) {
             if (wheel_sync_state == hd2::WheelSyncState::Unverified) {
                 // Avoid periodic wheel flicker during calm jammer-recovery polls on narrow aspect ratios.
                 pending_hud_refresh = false;
@@ -688,7 +758,7 @@ public:
             // Clear pixels to transparent without SW_HIDE so DWM/MPO state stays steady.
             overlay.ClearToTransparent();
             wheel_hidden_for_scan = true;
-            next_hud_scan_tick = now + 16;
+            next_hud_scan_tp = now_tp + std::chrono::milliseconds(16);
             return;
         }
 
@@ -696,9 +766,14 @@ public:
         HudScanRequest req{};
         req.wheel_session_id = from_wheel_open ? wheel_session_id : 0;
         req.wheel_opened_tick = from_wheel_open ? wheel_opened_tick : 0;
+        req.has_wheel_opened_tp = from_wheel_open;
+        req.wheel_opened_tp = wheel_opened_tp;
+        req.has_capture_not_before = from_wheel_open && (effective_tp > now_tp);
+        req.capture_not_before = effective_tp;
         req.fg_wnd = fg_wnd;
         req.backend = cfg.capture_backend;
         req.from_wheel_open = from_wheel_open;
+        req.only_in_game = cfg.only_in_game;
         req.attempt_num = from_wheel_open ? (hud_scan_attempts + 1) : 0;
         req.save_debug_capture = cfg.debug_save_hud_captures;
         req.force_disruptor_mode = disruptor_state.IsStickyActive(now);
@@ -708,8 +783,6 @@ public:
         req.db = db_snapshot;
 
         if (from_wheel_open) ++hud_scan_attempts;
-        last_hud_dispatch_tick = now;
-        last_hud_dispatch_from_wheel = from_wheel_open;
         hud_scan_in_flight = true;
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
@@ -734,6 +807,40 @@ public:
         RoMtaScope ro_mta;
         hd2::FastScreenCapturer worker_cap;
         hd2::HudStratagemRecognizer worker_rec;
+        HANDLE wait_timer = CreateHudHighResWaitTimer();
+
+        auto wait_until_capture_deadline = [&](uint64_t expected_session,
+                                               std::chrono::steady_clock::time_point target_tp) -> bool {
+            while (true) {
+                if (hud_worker_stop_atomic.load(std::memory_order_acquire)) return false;
+                if (active_wheel_session_id.load(std::memory_order_acquire) != expected_session) return false;
+                const auto now_tp = std::chrono::steady_clock::now();
+                if (now_tp >= target_tp) return true;
+                const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(target_tp - now_tp).count();
+                if (rem_us <= 400) {
+                    SwitchToThread();
+                    continue;
+                }
+                if (wait_timer && hud_wait_wake_event) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -rem_us * 10LL;
+                    if (SetWaitableTimer(wait_timer, &due, 0, nullptr, nullptr, FALSE)) {
+                        HANDLE handles[2] = {hud_wait_wake_event, wait_timer};
+                        const DWORD timeout_ms = static_cast<DWORD>(std::min<int64_t>(rem_us / 1000 + 50, 2000));
+                        const DWORD wr = WaitForMultipleObjects(2, handles, FALSE, timeout_ms);
+                        if (wr == WAIT_OBJECT_0) {
+                            CancelWaitableTimer(wait_timer);
+                        }
+                        continue;
+                    }
+                }
+                if (hud_wait_wake_event) {
+                    WaitForSingleObject(hud_wait_wake_event, static_cast<DWORD>(std::max<int64_t>(1, rem_us / 1000)));
+                } else {
+                    Sleep(static_cast<DWORD>(std::max<int64_t>(1, rem_us / 1000)));
+                }
+            }
+        };
 
         while (true) {
             HudScanRequest req{};
@@ -787,14 +894,43 @@ public:
 
             if (!do_scan) continue;
 
+            if (req.from_wheel_open && req.has_capture_not_before) {
+                const bool ready = wait_until_capture_deadline(req.wheel_session_id, req.capture_not_before);
+                const bool still_allowed = ready &&
+                                           (!req.only_in_game || hd2::InputEngine::IsForegroundHelldivers2());
+                if (!still_allowed) {
+                    HudScanResponse cancel_resp{};
+                    cancel_resp.wheel_session_id = req.wheel_session_id;
+                    cancel_resp.from_wheel_open = true;
+                    cancel_resp.cancelled = true;
+                    cancel_resp.capture_attempted = false;
+                    cancel_resp.attempt_num = req.attempt_num;
+                    {
+                        std::lock_guard<std::mutex> lk(hud_worker_mtx);
+                        completed_hud_resps.push_back(std::move(cancel_resp));
+                    }
+                    if (notify_hwnd) PostMessageW(notify_hwnd, kWmHudScanDone, 0, 0);
+                    continue;
+                }
+            }
+
             if (req.backend == hd2::CaptureBackend::GdiSafe) {
                 worker_cap.ReleaseCaptureSession();
             }
 
+            const auto cap_start_tp = std::chrono::steady_clock::now();
+            const uint64_t cap_start_tick = GetTickCount64();
             auto cap = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
             HudScanResponse resp{};
             resp.wheel_session_id = req.wheel_session_id;
             resp.from_wheel_open = req.from_wheel_open;
+            resp.cancelled = false;
+            resp.capture_attempted = true;
+            resp.capture_start_tick = cap_start_tick;
+            resp.capture_start_tp = cap_start_tp;
+            resp.settle_waited_ms = (req.from_wheel_open && req.has_wheel_opened_tp)
+                                        ? std::chrono::duration<double, std::milli>(cap_start_tp - req.wheel_opened_tp).count()
+                                        : 0.0;
             resp.attempt_num = req.attempt_num;
             resp.used_hdr = cap.used_hdr;
             resp.cap_ok = cap.ok && !cap.image.Empty();
@@ -827,8 +963,10 @@ public:
                         dbg.capture_ms = cap.elapsed_ms;
                         dbg.recognize_ms = resp.rec.elapsed_ms;
                         dbg.hud_settle_delay_ms = req.hud_settle_delay_ms;
-                        dbg.wheel_held_ms = (req.from_wheel_open && req.wheel_opened_tick > 0)
-                                                ? (now_tick - req.wheel_opened_tick)
+                        dbg.wheel_held_ms = (req.from_wheel_open && req.has_wheel_opened_tp)
+                                                ? static_cast<uint64_t>(std::max<int64_t>(
+                                                      0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                             std::chrono::steady_clock::now() - req.wheel_opened_tp).count()))
                                                 : 0;
                         dbg.scan_pixels = resp.rec.scan_pixels;
                         dbg.mask_pixels = resp.rec.mask_pixels;
@@ -871,6 +1009,7 @@ public:
             }
         }
 
+        if (wait_timer) CloseHandle(wait_timer);
         worker_cap.ReleaseCaptureSession();
         worker_cap.ReleaseGdiCache();
     }
@@ -1029,20 +1168,32 @@ public:
         }
 
         const uint64_t now = GetTickCount64();
+        const auto now_tp = std::chrono::steady_clock::now();
         for (auto& resp : resps) {
             hud_scan_in_flight = false;
             if (wheel_hidden_for_scan) {
                 wheel_hidden_for_scan = false;
                 if (wheel_active) dirty_render = true;
             }
+            if (resp.capture_attempted) {
+                last_hud_capture_tp = resp.capture_start_tp;
+                has_last_hud_capture_tp = true;
+                last_hud_capture_from_wheel = resp.from_wheel_open;
+            }
+            if (resp.cancelled) {
+                continue;
+            }
 
-            const uint64_t next_retry_tick = std::max<uint64_t>(now + 200u, last_hud_dispatch_tick + kMinBitBltGapMs);
+            const auto min_gap_tp = has_last_hud_capture_tp
+                                        ? (last_hud_capture_tp + std::chrono::milliseconds(kMinBitBltGapMs))
+                                        : now_tp;
+            const auto next_retry_tp = std::max(now_tp + std::chrono::milliseconds(200), min_gap_tp);
             const int max_initial_attempts = active_items.empty() ? 3 : 2;
             const int max_total_attempts = max_initial_attempts + kMaxUnverifiedRecoveryScans;
             auto handle_wheel_scan_miss = [&]() {
                 if (!(wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id)) return;
                 if (hud_scan_attempts < max_initial_attempts) {
-                    next_hud_scan_tick = next_retry_tick;
+                    next_hud_scan_tp = next_retry_tp;
                 } else {
                     if (wheel_sync_state != hd2::WheelSyncState::Unverified) {
                         wheel_sync_state = hd2::WheelSyncState::Unverified;
@@ -1052,8 +1203,8 @@ public:
                     }
                     if (hud_scan_attempts < max_total_attempts) {
                         // Gentle recovery polling while Ctrl remains held (e.g. walking out of Automaton Jammer / flash).
-                        next_hud_scan_tick = std::max<uint64_t>(now + kUnverifiedRecoveryPollMs,
-                                                                last_hud_dispatch_tick + kMinBitBltGapMs);
+                        next_hud_scan_tp = std::max(now_tp + std::chrono::milliseconds(kUnverifiedRecoveryPollMs),
+                                                    min_gap_tp);
                     } else {
                         pending_hud_refresh = false;
                     }
@@ -1073,11 +1224,12 @@ public:
             last_hud_ms = resp.rec.elapsed_ms;
 
             if (resp.from_wheel_open) {
-                char diag[192];
+                char diag[224];
                 std::snprintf(diag, sizeof(diag),
-                              "HUD scan [%s] attempt=%d items=%zu blobs=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
+                              "HUD scan [%s] attempt=%d wait=%.1fms items=%zu blobs=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
                               resp.used_hdr ? "wgc_hdr" : "gdi",
                               resp.attempt_num,
+                              resp.settle_waited_ms,
                               resp.rec.items.size(),
                               resp.rec.detected_arrow_blobs,
                               resp.cap_elapsed_ms,
@@ -1114,7 +1266,7 @@ public:
                     if (wheel_active && resp.wheel_session_id == wheel_session_id) {
                         AppendDiskLog("HUD suspicious drop deferred for confirmation rescan (" +
                                       std::to_string(prev_ready_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
-                        next_hud_scan_tick = next_retry_tick;
+                        next_hud_scan_tp = next_retry_tp;
                     } else {
                         AppendDiskLog("HUD suspicious drop from closed wheel session discarded (" +
                                       std::to_string(prev_ready_count) + " -> " + std::to_string(resp.rec.items.size()) + ")");
@@ -1227,6 +1379,12 @@ public:
             }
         }
 
+        if (wheel_active && pending_hud_refresh && !hud_scan_in_flight) {
+            HWND fg = nullptr;
+            if (IsGameAllowed(&fg)) {
+                DispatchHudScanAsync(fg, true);
+            }
+        }
         if (wheel_active && dirty_render && !wheel_hidden_for_scan) {
             RenderWheel();
         }
@@ -1654,7 +1812,10 @@ public:
         gp_last_valid_stick_tick = 0;
         wheel_hidden_for_scan = false;
         ++wheel_session_id;
+        active_wheel_session_id.store(wheel_session_id, std::memory_order_release);
+        if (hud_wait_wake_event) SetEvent(hud_wait_wake_event);
         wheel_opened_tick = GetTickCount64();
+        wheel_opened_tp = std::chrono::steady_clock::now();
         tracker.Reset();
 
         if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud) {
@@ -1673,7 +1834,7 @@ public:
             const uint64_t settle_ms = cfg.hud_always_visible_poll
                                            ? 0u
                                            : static_cast<uint64_t>(cfg.hud_settle_delay_ms);
-            next_hud_scan_tick = wheel_opened_tick + settle_ms;
+            next_hud_scan_tp = wheel_opened_tp + std::chrono::milliseconds(settle_ms);
         } else {
             active_items = BuildLoadout4Plus6Items();
             active_items_are_disruptor = false;
@@ -1700,6 +1861,12 @@ public:
         UpdateGamepadPolling();
         UpdateTimerCadence();
         RenderWheel();
+
+        // Immediately arm the HUD worker's high-resolution settle timer right after the 0ms overlay
+        // frame is positioned & rendered (eliminates ~8ms average 16ms WM_TIMER dispatch jitter!).
+        if (pending_hud_refresh && !hud_scan_in_flight) {
+            DispatchHudScanAsync(fg, true);
+        }
 
         char open_log[160];
         std::snprintf(open_log, sizeof(open_log),
@@ -1734,6 +1901,8 @@ public:
         if (valid_sel) chosen = active_items[math.sector];
 
         wheel_active = false;
+        active_wheel_session_id.store(0, std::memory_order_release);
+        if (hud_wait_wake_event) SetEvent(hud_wait_wake_event);
         wheel_preview_mode = false;
         wheel_opened_by_gamepad = false;
         active_items_are_disruptor = false;
@@ -3417,7 +3586,8 @@ public:
                 return;
             }
 
-            if (pending_hud_refresh && !hud_scan_in_flight && now >= next_hud_scan_tick) {
+            if (pending_hud_refresh && !hud_scan_in_flight &&
+                std::chrono::steady_clock::now() >= next_hud_scan_tp) {
                 DispatchHudScanAsync(fg, true);
             }
 

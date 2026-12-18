@@ -69,7 +69,7 @@
 ### 7. 全项操作习惯自定义、游戏配置体检与底层稳定性加固
 - **仅在 `helldivers2.exe` 前台生效**：按进程镜像名精确校验（通过 `SetWinEventHook` 事件驱动监听，极低空闲开销），切出桌面或浏览器按 `Ctrl` 绝不误弹轮盘、不影响正常使用电脑。
 - **游戏设置自动体检**：启动时只读解析 `%APPDATA%\Arrowhead\Helldivers2\user_settings.config`，自动识别分辨率、HDR、UI 亮度与显示模式，若处于「独占全屏」将提前友好提醒切换为「无边框窗口」。
-- **零坏配置 / 强稳定性**：`config.json` 采用原子写盘（`.tmp` + 替换）与损坏自动备份；完整支持多屏 DPI 动态切换、崩溃日志留痕（`app.log`）以及内置 **324 项自动化回归测试套件（`HD2RegressionTests`）**。
+- **零坏配置 / 强稳定性**：`config.json` 采用原子写盘（`.tmp` + 替换）与损坏自动备份；完整支持多屏 DPI 动态切换、崩溃日志留痕（`app.log`）、后台高精度定时抓帧（默认 `125ms` 实机定标，消除 `16ms` 定时器抖动）以及内置 **333 项自动化回归测试套件（`HD2RegressionTests`）**。
 - **GitHub Release 自动检测更新与一键升级**：启动时后台自动检测 GitHub Releases 新版本（支持总览页手动检查与系统托盘右键触发，遇 API 限流自动走跳转回退）；一键下载校验 **SHA-256** 并自动重启替换，完整保留 `config.json`、自定义战备、游戏图标与 Wiki 图标缓存，支持中文目录及失败自动回滚。
 - **跑动不断流**：浮层全程不抢窗口焦点（`WS_EX_NOACTIVATE`），绝不拦截键盘移动键（`WASD` / `Shift` / `Space`）；零拷贝渲染 + Direct2D 画刷/位图缓存 + 异步图标落盘与选装扫描，全程无卡顿。
 - **全面自定义设置**：
@@ -113,7 +113,7 @@
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Config Release
 ```
-构建产物位于 `build\HD2StratagemWheel.exe`（并自动拷贝同级 `ui\` 与 `data\` 目录）。
+构建产物位于 `build\HD2StratagemWheel.exe`（并自动拷贝同级 `ui\` 与 `data\` 目录），同时会生成回归测试套件 `build\HD2RegressionTests.exe` 与战备栏展开延迟实机压测探针 `build\HD2HudSettleProbe.exe`（源码位于 `tools/`，支持连拍时间轴与单点零负载验证，供开发者测试不同分辨率/帧率/HDR 环境下的最佳抓帧延迟）。
 
 ---
 

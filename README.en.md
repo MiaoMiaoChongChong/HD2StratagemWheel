@@ -68,7 +68,7 @@ A lightweight, native C++20 external stratagem wheel, gamepad helper, and Hellpo
 ### 7. Full Control Customization, Game Diagnostics & Reliability Hardening
 - **Strict `helldivers2.exe` Foreground Guard**: Event-driven foreground tracking (`SetWinEventHook`) ensures hotkeys and overlays never trigger in your desktop or browser.
 - **Automatic Game Config Diagnostics**: Read-only parser for `%APPDATA%\Arrowhead\Helldivers2\user_settings.config` detects resolution, HDR, UI brightness, and display mode — warning you upfront if the game is set to **Exclusive Fullscreen** instead of **Borderless Windowed**.
-- **Core Reliability & Stability**: Atomic `config.json` writes with automatic `.corrupt.bak` recovery, dynamic multi-monitor DPI handling, crash diagnostics, and a built-in **324-assertion regression test suite (`HD2RegressionTests`)**.
+- **Core Reliability & Stability**: Atomic `config.json` writes with automatic `.corrupt.bak` recovery, dynamic multi-monitor DPI handling, crash diagnostics, high-resolution settle-timer capture scheduling (default `125 ms`, eliminating `16 ms` `WM_TIMER` jitter), and a built-in **333-assertion regression test suite (`HD2RegressionTests`)**.
 - **Built-in GitHub Releases Auto-Updater**: Automatically checks GitHub Releases on startup (also triggerable from Overview or the tray menu, with automatic redirect fallback on API rate limits), verifies **SHA-256** checksums via Windows CNG, safely replaces binaries and restarts with automatic rollback on error — preserving `config.json`, custom stratagems, and all icon caches.
 - **Flexible Input Mapping**: Customizable open key (keyboard or **mouse side buttons X1/X2 & middle button**, Hold/Toggle), confirm trigger (Release / LMB / RMB / MMB / Side Buttons X1·X2 / Custom Key — also supporting mouse side/middle buttons), in-game arrow mapping (`Arrow Keys ↑↓←→` recommended, `WASD`, or custom 4 keys), optional clearable Repeat-Last hotkey, independent wheel mouse sensitivity (`0.20x – 2.00x`), deadzone, scale, and opacity.
 
@@ -106,7 +106,7 @@ A lightweight, native C++20 external stratagem wheel, gamepad helper, and Hellpo
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Config Release
 ```
-The compiled executable is placed at `build\HD2StratagemWheel.exe` (with `ui\` and `data\` copied alongside), and the regression suite is built at `build\HD2RegressionTests.exe`.
+The compiled executable is placed at `build\HD2StratagemWheel.exe` (with `ui\` and `data\` copied alongside), together with the regression suite (`build\HD2RegressionTests.exe`) and the standalone HUD settle-latency benchmark probe (`build\HD2HudSettleProbe.exe`, source in `tools/`, supporting Burst Timeline and zero-load Single-Shot verification for benchmarking HUD expansion timing across resolutions, frame rates, and HDR/GDI backends).
 
 ---
 

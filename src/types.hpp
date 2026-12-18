@@ -249,7 +249,7 @@ struct AppConfig {
     int key_hold_ms = 30;
     int key_gap_ms = 30;
     int post_open_delay_ms = 35;
-    int hud_settle_delay_ms = 160;
+    int hud_settle_delay_ms = 125;
 
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
@@ -711,6 +711,53 @@ inline uint8_t ScRgbLinearToSrgb8(float linear_val, float sdr_white_nits = 240.0
                            ? (12.92f * v)
                            : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
     return static_cast<uint8_t>(std::lround(std::clamp(srgb, 0.0f, 1.0f) * 255.0f));
+}
+
+struct HudScanScheduleDecision {
+    bool dispatch_now = false;   // Dispatch to worker immediately (possibly with worker-side high-res pre-wait)
+    int64_t wait_ms = 0;         // Milliseconds remaining until capture should actually execute (>= 0)
+};
+
+// Pure scheduling policy for HUD scans:
+// - Normal wheel opens (no narrow-screen overlap, remaining wait <= max_worker_prewait_ms) dispatch immediately
+//   to the HUD worker thread so a high-resolution waitable timer wakes at the exact settle deadline without
+//   waiting on the main thread's 16ms WM_TIMER tick.
+// - Enforces min_capture_gap_ms against the last actual capture (exempting the first wheel-open scan after a
+//   background poll), while keeping narrow-screen overlay hide and long recovery polls on the main timer.
+inline HudScanScheduleDecision EvaluateHudScanDispatchSchedule(bool from_wheel_open,
+                                                               int hud_scan_attempts,
+                                                               bool last_capture_from_wheel,
+                                                               int64_t desired_wait_ms,
+                                                               bool has_last_capture,
+                                                               int64_t since_last_capture_ms,
+                                                               int64_t min_capture_gap_ms,
+                                                               bool overlaps_hud_roi,
+                                                               int64_t max_worker_prewait_ms = 550) noexcept {
+    HudScanScheduleDecision d{};
+    int64_t eff_wait = std::max<int64_t>(0, desired_wait_ms);
+    const bool exempt_from_poll_gap = from_wheel_open && (hud_scan_attempts == 0) && !last_capture_from_wheel;
+    if (!exempt_from_poll_gap && has_last_capture && since_last_capture_ms < min_capture_gap_ms) {
+        const int64_t gap_rem = min_capture_gap_ms - since_last_capture_ms;
+        if (!from_wheel_open) {
+            d.dispatch_now = false;
+            d.wait_ms = gap_rem;
+            return d;
+        }
+        if (gap_rem > eff_wait) eff_wait = gap_rem;
+    }
+
+    d.wait_ms = eff_wait;
+    if (!from_wheel_open) {
+        d.dispatch_now = (eff_wait == 0);
+        return d;
+    }
+    if (overlaps_hud_roi) {
+        // Keep wheel visible until the settle deadline actually arrives, then hide for 1 frame before capture.
+        d.dispatch_now = (eff_wait == 0);
+        return d;
+    }
+    d.dispatch_now = (eff_wait <= max_worker_prewait_ms);
+    return d;
 }
 
 }  // namespace hd2

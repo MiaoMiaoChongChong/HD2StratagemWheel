@@ -1191,7 +1191,7 @@
           </div>
         </div>
         <div class="row">
-          <div class="row-label"><div class="name" data-i18n="hudDelayName">HUD 展开后等待抓帧延迟（ms）</div><div class="sub" data-i18n="hudDelaySub">按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 160ms</div></div>
+          <div class="row-label"><div class="name" data-i18n="hudDelayName">HUD 展开后等待抓帧延迟（ms）</div><div class="sub" data-i18n="hudDelaySub">按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 125ms</div></div>
           <input id="inpHudDelay" type="number" min="50" max="500" style="width:86px" oninput="markDirty()" onchange="markDirty()" />
         </div>
       </div>
@@ -1928,7 +1928,7 @@ const I18N = {
     keyTimingName: "单键按压时长 / 键间间隔（ms）",
     keyTimingSub: "默认 30ms / 30ms（已在 4K 实机验证 100% 稳定）",
     hudDelayName: "HUD 展开后等待抓帧延迟（ms）",
-    hudDelaySub: "按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 160ms",
+    hudDelaySub: "按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 125ms",
     feelCardTitle: "前台保护与轮盘手感",
     onlyInGameName: "仅在 helldivers2.exe 前台时生效（强烈建议保持开启）",
     onlyInGameSub: "按进程镜像名精确判断，切到桌面/浏览器按 Ctrl 绝对不弹轮盘",
@@ -2320,7 +2320,7 @@ const I18N = {
     keyTimingName: "Key Hold / Gap Delay (ms)",
     keyTimingSub: "Default 30ms / 30ms (verified reliable at 4K)",
     hudDelayName: "HUD Open Capture Delay (ms)",
-    hudDelaySub: "Wait time after opening the stratagem list before grabbing a frame (default: 160ms)",
+    hudDelaySub: "Wait time after opening the stratagem list before grabbing a frame (default: 125ms)",
     feelCardTitle: "Focus Guard & Wheel Feel",
     onlyInGameName: "Only active when helldivers2.exe is focused (Recommended)",
     onlyInGameSub: "Checks exact process name so pressing Ctrl on desktop or browser never opens the wheel",
@@ -4709,7 +4709,7 @@ function saveConfig() {
   c.direction_preset = numVal("selDirPreset", 0);
   c.key_hold_ms = numVal("inpHoldMs", 30);
   c.key_gap_ms = numVal("inpGapMs", 30);
-  c.hud_settle_delay_ms = numVal("inpHudDelay", 160);
+  c.hud_settle_delay_ms = numVal("inpHudDelay", 125);
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;
