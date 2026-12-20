@@ -23,6 +23,8 @@ struct HudRecognitionResult {
     bool ok = false;
     bool auto_disruptor_detected = false;  // True ONLY when this frame itself shows fresh scramble/color-conflict evidence
     bool disruptor_detected = false;       // True when auto_disruptor_detected OR sticky force_disruptor_mode held active
+    bool hud_sliding_in = false;           // True when rejected because HUD is still sliding in (triggers fast retry)
+    bool pre_recognized_mid_slide = false; // True when all rows exact-DB-matched mid-slide before icon settled
     double elapsed_ms = 0.0;
     int detected_arrow_blobs = 0;
     int scan_pixels = 0;

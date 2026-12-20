@@ -556,7 +556,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
     const auto& items = state.items ? *state.items : kEmptyItems;
     const int n = static_cast<int>(items.size());
     const int active = (state.math.sector >= 0 && state.math.sector < n) ? state.math.sector : -1;
-    const bool active_on_cd = (active >= 0 && items[active].on_cooldown);
+    const bool active_on_cd = (active >= 0 && IsWheelItemBlockedByCooldown(items[active]));
 
     const bool is_scanning = (state.sync_state == WheelSyncState::Scanning);
     const bool is_synced = (state.sync_state == WheelSyncState::Synced);
@@ -677,7 +677,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
 
             for (int i = 0; i < n; ++i) {
                 const auto& item = items[i];
-                const bool cd = item.on_cooldown;
+                const bool cd = IsWheelItemBlockedByCooldown(item);
                 const double mid = (n == 1) ? (-kPi * 0.5) : (i * span - kPi * 0.5);
                 const float ix = cx + item_r * static_cast<float>(std::cos(mid));
                 const float iy = cy + item_r * static_cast<float>(std::sin(mid));
@@ -883,7 +883,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                 ? D2D1::RectF(cx - 78.0f, cy - 58.0f, cx + 78.0f, cy - 10.0f)
                 : D2D1::RectF(cx - 82.0f, cy - 52.0f, cx + 82.0f, cy - 10.0f);
 
-            if (sel.on_cooldown) {
+            if (IsWheelItemBlockedByCooldown(sel)) {
                 rt_->DrawTextW(name_w.c_str(), static_cast<UINT32>(name_w.size()), center_title_fmt,
                                title_rc, br_sub_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 const wchar_t* cd_msg = is_en ? L"On Cooldown" : L"冷却中 / 不可用";

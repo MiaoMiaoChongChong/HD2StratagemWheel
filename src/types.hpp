@@ -249,7 +249,7 @@ struct AppConfig {
     int key_hold_ms = 30;
     int key_gap_ms = 30;
     int post_open_delay_ms = 35;
-    int hud_settle_delay_ms = 125;
+    int hud_settle_delay_ms = 130;
 
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
@@ -321,6 +321,88 @@ inline bool ShouldResetMissionPins(int existing_non_yellow,
     const int missing_existing = existing_non_yellow - overlap;
     return (overlap * 2 < live_non_yellow) ||
            (missing_existing >= 2 && overlap * 2 <= live_non_yellow);
+}
+
+// Reinforce has no cooldown timer in Helldivers 2: its HUD arrows only appear while a
+// squadmate is dead (and reinforcement budget > 0), so absence from a live HUD scan must
+// never dim or block Reinforce in pinned-sector mode.
+inline bool IsCooldownExemptStratagem(const WheelItem& it) noexcept {
+    return it.stratagem_id == "reinforce";
+}
+
+inline bool IsWheelItemBlockedByCooldown(const WheelItem& it) noexcept {
+    return it.on_cooldown && !IsCooldownExemptStratagem(it);
+}
+
+inline std::vector<WheelItem> MergePinnedMissionWheelItems(std::vector<WheelItem>& pinned_items,
+                                                           uint64_t& pinned_tick,
+                                                           const std::vector<WheelItem>& live_items,
+                                                           uint64_t now) {
+    // Auto-reset mission pins if idle > 8 minutes or if a new mission's carried loadout (non-Yellow) changed.
+    if (!pinned_items.empty()) {
+        if (pinned_tick > 0 && (now - pinned_tick) > 480000) {
+            pinned_items.clear();
+            pinned_tick = 0;
+        } else {
+            int existing_non_yellow = 0;
+            for (const auto& p : pinned_items) {
+                if (p.color != StratagemColor::Yellow) ++existing_non_yellow;
+            }
+            int live_non_yellow = 0;
+            int overlap = 0;
+            int brand_new = 0;
+            for (const auto& it : live_items) {
+                if (!IsPinnableMissionStratagem(it) || it.color == StratagemColor::Yellow) continue;
+                ++live_non_yellow;
+                const bool found = std::any_of(pinned_items.begin(), pinned_items.end(),
+                                               [&](const WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
+                if (found) ++overlap;
+                else ++brand_new;
+            }
+            if (ShouldResetMissionPins(existing_non_yellow, live_non_yellow, overlap, brand_new)) {
+                pinned_items.clear();
+                pinned_tick = 0;
+            }
+        }
+    }
+
+    // Update existing pinned slots in-place (preserving exact clock angles!)
+    for (auto& pinned : pinned_items) {
+        const auto lit = std::find_if(live_items.begin(), live_items.end(),
+                                      [&](const WheelItem& x) { return x.stratagem_id == pinned.stratagem_id; });
+        if (lit != live_items.end()) {
+            pinned = *lit;
+            pinned.on_cooldown = false;
+        } else {
+            pinned.on_cooldown = !IsCooldownExemptStratagem(pinned);
+        }
+    }
+
+    // Append newly seen pinnable stratagems (e.g., an item that was on cooldown during our first scan).
+    for (const auto& it : live_items) {
+        if (!IsPinnableMissionStratagem(it)) continue;
+        const bool exists = std::any_of(pinned_items.begin(), pinned_items.end(),
+                                        [&](const WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
+        if (!exists && pinned_items.size() < 12) {
+            WheelItem copy = it;
+            copy.on_cooldown = false;
+            pinned_items.push_back(std::move(copy));
+        }
+    }
+    pinned_tick = now;
+
+    // Output fixed pinned sectors first, then dynamically append currently-ready contextual/one-shot
+    // yellow mission stratagems (Hellbomb, Eagle Rearm, Drills, SEAF, etc.) — they vanish once used!
+    std::vector<WheelItem> merged = pinned_items;
+    for (const auto& it : live_items) {
+        if (IsPinnableMissionStratagem(it)) continue;
+        const bool already_pinned = std::any_of(
+            pinned_items.begin(), pinned_items.end(),
+            [&](const WheelItem& p) { return !p.stratagem_id.empty() && p.stratagem_id == it.stratagem_id; });
+        if (already_pinned) continue;
+        merged.push_back(it);
+    }
+    return merged;
 }
 
 // Tracks Illuminate Cognitive Disruptor sticky state & cache lifetime cleanly:
@@ -732,11 +814,13 @@ inline HudScanScheduleDecision EvaluateHudScanDispatchSchedule(bool from_wheel_o
                                                                int64_t since_last_capture_ms,
                                                                int64_t min_capture_gap_ms,
                                                                bool overlaps_hud_roi,
-                                                               int64_t max_worker_prewait_ms = 550) noexcept {
+                                                               int64_t max_worker_prewait_ms = 550,
+                                                               bool allow_fast_retry_bypass = false) noexcept {
     HudScanScheduleDecision d{};
     int64_t eff_wait = std::max<int64_t>(0, desired_wait_ms);
-    const bool exempt_from_poll_gap = from_wheel_open && (hud_scan_attempts == 0) && !last_capture_from_wheel;
-    if (!exempt_from_poll_gap && has_last_capture && since_last_capture_ms < min_capture_gap_ms) {
+    const bool exempt_from_gap =
+        from_wheel_open && ((hud_scan_attempts == 0 && !last_capture_from_wheel) || allow_fast_retry_bypass);
+    if (!exempt_from_gap && has_last_capture && since_last_capture_ms < min_capture_gap_ms) {
         const int64_t gap_rem = min_capture_gap_ms - since_last_capture_ms;
         if (!from_wheel_open) {
             d.dispatch_now = false;

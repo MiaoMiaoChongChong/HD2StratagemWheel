@@ -1430,6 +1430,73 @@ void TestLowRiskReliabilityFixes() {
               "New mission 2-stratagem swap (ABCD -> ABEF) resets mission pins");
         CHECK(hd2::ShouldResetMissionPins(/*existing=*/4, /*live=*/4, /*overlap=*/0, /*brand_new=*/4),
               "New mission full loadout swap (ABCD -> EFGH) resets mission pins");
+
+        // Reinforce cooldown exemption & pinned-sector merge behavior
+        hd2::WheelItem reinforce{};
+        reinforce.stratagem_id = "reinforce";
+        reinforce.code = hd2::StringToCode("UDRLU");
+        reinforce.color = hd2::StratagemColor::Yellow;
+        reinforce.db_verified = true;
+
+        hd2::WheelItem resupply{};
+        resupply.stratagem_id = "resupply";
+        resupply.code = hd2::StringToCode("DDUR");
+        resupply.color = hd2::StratagemColor::Yellow;
+        resupply.db_verified = true;
+
+        CHECK(hd2::IsCooldownExemptStratagem(reinforce), "Reinforce is exempt from cooldown lockout");
+        CHECK(!hd2::IsCooldownExemptStratagem(resupply), "Resupply is NOT exempt from cooldown lockout");
+        CHECK(!hd2::IsCooldownExemptStratagem(clean_red), "Red stratagem is NOT exempt from cooldown lockout");
+        CHECK(!hd2::IsCooldownExemptStratagem(hellbomb), "Hellbomb is NOT exempt from cooldown lockout");
+
+        hd2::WheelItem reinforce_cd = reinforce;
+        reinforce_cd.on_cooldown = true;
+        hd2::WheelItem resupply_cd = resupply;
+        resupply_cd.on_cooldown = true;
+        hd2::WheelItem red_cd = clean_red;
+        red_cd.on_cooldown = true;
+        CHECK(!hd2::IsWheelItemBlockedByCooldown(reinforce_cd),
+              "Reinforce stays callable even if on_cooldown flag is set");
+        CHECK(hd2::IsWheelItemBlockedByCooldown(resupply_cd),
+              "Resupply is blocked when on_cooldown flag is set");
+        CHECK(hd2::IsWheelItemBlockedByCooldown(red_cd),
+              "Red stratagem is blocked when on_cooldown flag is set");
+
+        std::vector<hd2::WheelItem> pinned_items;
+        uint64_t pinned_tick = 0;
+
+        // 1. Initial scan sees Reinforce, Resupply, 500kg, and Hellbomb.
+        const auto m1 = hd2::MergePinnedMissionWheelItems(
+            pinned_items, pinned_tick, {reinforce, resupply, clean_red, hellbomb}, 1000);
+        CHECK(pinned_items.size() == 3, "Initial merge pins Reinforce, Resupply, and 500kg");
+        CHECK(m1.size() == 4 && m1[3].stratagem_id == "hellbomb",
+              "Initial merge appends dynamic Hellbomb at index 3");
+        CHECK(!m1[0].on_cooldown && !m1[1].on_cooldown && !m1[2].on_cooldown,
+              "Initial merge keeps all visible pinned stratagems ready");
+
+        // 2. All teammates alive (Reinforce absent), Resupply on cooldown, Hellbomb gone.
+        const auto m2 = hd2::MergePinnedMissionWheelItems(
+            pinned_items, pinned_tick, {clean_red}, 2000);
+        CHECK(m2.size() == 3 &&
+                  m2[0].stratagem_id == "reinforce" &&
+                  m2[1].stratagem_id == "resupply" &&
+                  m2[2].stratagem_id == "eagle_500kg_bomb",
+              "Second merge preserves pinned sector order and removes one-shot Hellbomb");
+        CHECK(!m2[0].on_cooldown,
+              "Reinforce stays ready (on_cooldown=false) when absent from live HUD");
+        CHECK(m2[1].on_cooldown,
+              "Resupply is marked on_cooldown=true when absent from live HUD");
+        CHECK(!m2[2].on_cooldown,
+              "Visible 500kg remains ready (on_cooldown=false)");
+
+        // 3. Teammate dies (Reinforce reappears), Resupply still on cooldown.
+        const auto m3 = hd2::MergePinnedMissionWheelItems(
+            pinned_items, pinned_tick, {reinforce, clean_red}, 3000);
+        CHECK(m3.size() == 3 &&
+                  m3[0].stratagem_id == "reinforce" && !m3[0].on_cooldown &&
+                  m3[1].stratagem_id == "resupply" && m3[1].on_cooldown &&
+                  m3[2].stratagem_id == "eagle_500kg_bomb" && !m3[2].on_cooldown,
+              "Reinforce remains at index 0 and ready when teammate dies");
     }
 
     // 6. SVG rasterizer rejects blank SVGs and scales percentage width/height SVGs with viewBox
@@ -1787,32 +1854,32 @@ void TestWheelSyncStateLogic() {
 void TestHudSettleScheduleAndDefaults() {
     std::cout << "--- TestHudSettleScheduleAndDefaults ---\n";
     const hd2::AppConfig def = hd2::DefaultConfig();
-    CHECK(def.hud_settle_delay_ms == 125, "Default hud_settle_delay_ms is 125ms");
+    CHECK(def.hud_settle_delay_ms == 130, "Default hud_settle_delay_ms is 130ms");
 
-    // 1. Normal wheel open: dispatch immediately to worker with exact 125ms pre-wait (zero 16ms WM_TIMER jitter).
+    // 1. Normal wheel open: dispatch immediately to worker with exact 130ms pre-wait (zero 16ms WM_TIMER jitter).
     const auto d_normal = hd2::EvaluateHudScanDispatchSchedule(
         /*from_wheel_open=*/true, /*hud_scan_attempts=*/0, /*last_capture_from_wheel=*/true,
-        /*desired_wait_ms=*/125, /*has_last_capture=*/true, /*since_last_capture_ms=*/2000,
+        /*desired_wait_ms=*/130, /*has_last_capture=*/true, /*since_last_capture_ms=*/2000,
         /*min_capture_gap_ms=*/260, /*overlaps_hud_roi=*/false);
-    CHECK(d_normal.dispatch_now && d_normal.wait_ms == 125,
-          "Normal wheel open dispatches immediately with 125ms high-res worker wait");
+    CHECK(d_normal.dispatch_now && d_normal.wait_ms == 130,
+          "Normal wheel open dispatches immediately with 130ms high-res worker wait");
 
     // 2. First wheel open right after a background HUD poll is exempt from 260ms gap.
     const auto d_exempt = hd2::EvaluateHudScanDispatchSchedule(
-        true, 0, false, 125, true, 40, 260, false);
-    CHECK(d_exempt.dispatch_now && d_exempt.wait_ms == 125,
-          "First wheel open after background poll stays at 125ms (exempt from poll gap)");
+        true, 0, false, 130, true, 40, 260, false);
+    CHECK(d_exempt.dispatch_now && d_exempt.wait_ms == 130,
+          "First wheel open after background poll stays at 130ms (exempt from poll gap)");
 
     // 3. Rapid wheel-to-wheel reopen respects 260ms BitBlt/capture cooldown, still via worker pre-wait.
     const auto d_rapid = hd2::EvaluateHudScanDispatchSchedule(
-        true, 0, true, 125, true, 80, 260, false);
+        true, 0, true, 130, true, 80, 260, false);
     CHECK(d_rapid.dispatch_now && d_rapid.wait_ms == 180,
           "Rapid wheel reopen enforces remaining 180ms cooldown via worker pre-wait");
 
     // 4. Narrow-screen overlap defers hiding wheel until settle deadline actually reaches 0ms.
     const auto d_overlap_early = hd2::EvaluateHudScanDispatchSchedule(
-        true, 0, true, 125, false, 0, 260, true);
-    CHECK(!d_overlap_early.dispatch_now && d_overlap_early.wait_ms == 125,
+        true, 0, true, 130, false, 0, 260, true);
+    CHECK(!d_overlap_early.dispatch_now && d_overlap_early.wait_ms == 130,
           "Overlapping narrow-screen wheel waits on main timer so wheel stays visible during settle");
     const auto d_overlap_due = hd2::EvaluateHudScanDispatchSchedule(
         true, 0, true, 0, false, 0, 260, true);
@@ -1834,6 +1901,184 @@ void TestHudSettleScheduleAndDefaults() {
         false, 0, false, 0, true, 500, 260, false);
     CHECK(d_bg_ready.dispatch_now && d_bg_ready.wait_ms == 0,
           "Background HUD poll dispatches immediately once cooldown elapsed");
+
+    // 7. Fast settle-retry bypasses 260ms gap when allow_fast_retry_bypass is true.
+    const auto d_fast_wgc = hd2::EvaluateHudScanDispatchSchedule(
+        true, 1, true, 35, true, 10, 260, false, 550, true);
+    CHECK(d_fast_wgc.dispatch_now && d_fast_wgc.wait_ms == 35,
+          "Fast settle-retry (WGC 35ms) bypasses 260ms gap and dispatches immediately");
+    const auto d_fast_gdi = hd2::EvaluateHudScanDispatchSchedule(
+        true, 1, true, 55, true, 10, 260, false, 550, true);
+    CHECK(d_fast_gdi.dispatch_now && d_fast_gdi.wait_ms == 55,
+          "Fast settle-retry (GDI 55ms) bypasses 260ms gap and dispatches immediately");
+    const auto d_no_bypass = hd2::EvaluateHudScanDispatchSchedule(
+        true, 1, true, 35, true, 10, 260, false, 550, false);
+    CHECK(d_no_bypass.dispatch_now && d_no_bypass.wait_ms == 250,
+          "Without fast-retry bypass, attempt 2 still enforces 260ms gap");
+}
+
+void TestMidSlideHudPreRecognition(const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestMidSlideHudPreRecognition ---\n";
+
+    auto draw_canonical_arrow = [](hd2::BgraImage& img, int x0, int y0, int side, hd2::Direction dir) {
+        auto up_contains = [](float nx, float ny) -> bool {
+            if (ny < 0.0f || ny > 1.0f || nx < 0.0f || nx > 1.0f) return false;
+            const float dx = std::fabs(nx - 0.5f);
+            if (ny <= 0.62f) return dx <= 0.50f * (ny / 0.62f);
+            return dx <= 0.23f;
+        };
+        for (int py = 0; py < side; ++py) {
+            const int iy = y0 + py;
+            if (iy < 0 || iy >= img.height) continue;
+            for (int px = 0; px < side; ++px) {
+                const int ix = x0 + px;
+                if (ix < 0 || ix >= img.width) continue;
+                const float nx = (static_cast<float>(px) + 0.5f) / static_cast<float>(side);
+                const float ny = (static_cast<float>(py) + 0.5f) / static_cast<float>(side);
+                bool hit = false;
+                switch (dir) {
+                    case hd2::Direction::Up:    hit = up_contains(nx, ny); break;
+                    case hd2::Direction::Down:  hit = up_contains(1.0f - nx, 1.0f - ny); break;
+                    case hd2::Direction::Left:  hit = up_contains(1.0f - ny, nx); break;
+                    case hd2::Direction::Right: hit = up_contains(ny, 1.0f - nx); break;
+                }
+                if (hit) {
+                    const size_t o = (static_cast<size_t>(iy) * static_cast<size_t>(img.width) + static_cast<size_t>(ix)) * 4u;
+                    img.bgra[o + 0] = 235;
+                    img.bgra[o + 1] = 235;
+                    img.bgra[o + 2] = 235;
+                    img.bgra[o + 3] = 255;
+                }
+            }
+        }
+    };
+
+    auto draw_icon_border = [](hd2::BgraImage& img, int first_arrow_x0, int arrow_y0, int side, hd2::StratagemColor color) {
+        const int icon_side = static_cast<int>(std::lround(side * 2.82f));
+        const int icon_x1 = static_cast<int>(std::lround(first_arrow_x0 - side * 1.62f));
+        const int icon_y1 = static_cast<int>(std::lround(arrow_y0 + side + side * 0.14f));
+        const int icon_x0 = icon_x1 - icon_side;
+        const int icon_y0 = icon_y1 - icon_side;
+        uint8_t br = 220, bg = 200, bb = 70;
+        if (color == hd2::StratagemColor::Red) { br = 220; bg = 60; bb = 60; }
+        else if (color == hd2::StratagemColor::Blue) { br = 70; bg = 185; bb = 235; }
+        else if (color == hd2::StratagemColor::Green) { br = 90; bg = 205; bb = 80; }
+        for (int y = icon_y0; y < icon_y1; ++y) {
+            if (y < 0 || y >= img.height) continue;
+            for (int x = icon_x0; x < icon_x1; ++x) {
+                if (x < 0 || x >= img.width) continue;
+                const bool border = (x < icon_x0 + 3 || x >= icon_x1 - 3 || y < icon_y0 + 3 || y >= icon_y1 - 3);
+                if (!border) continue;
+                const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(img.width) + static_cast<size_t>(x)) * 4u;
+                img.bgra[o + 0] = bb;
+                img.bgra[o + 1] = bg;
+                img.bgra[o + 2] = br;
+                img.bgra[o + 3] = 255;
+            }
+        }
+    };
+
+    struct SynthRow {
+        int first_arrow_x0;
+        int arrow_y0;
+        const char* code;
+        hd2::StratagemColor color;
+    };
+
+    auto make_synth_roi = [&](const std::vector<SynthRow>& rows) -> hd2::BgraImage {
+        hd2::BgraImage img{};
+        img.width = 500;
+        img.height = 712;
+        img.bgra.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height) * 4u);
+        for (size_t i = 0; i < img.bgra.size(); i += 4u) {
+            img.bgra[i + 0] = 28;
+            img.bgra[i + 1] = 28;
+            img.bgra[i + 2] = 28;
+            img.bgra[i + 3] = 255;
+        }
+        const int side = 15;
+        const int pitch_x = 22;
+        for (const auto& r : rows) {
+            draw_icon_border(img, r.first_arrow_x0, r.arrow_y0, side, r.color);
+            const auto dirs = hd2::StringToCode(r.code);
+            for (size_t k = 0; k < dirs.size(); ++k) {
+                draw_canonical_arrow(img, r.first_arrow_x0 + static_cast<int>(k) * pitch_x, r.arrow_y0, side, dirs[k]);
+            }
+        }
+        return img;
+    };
+
+    hd2::HudStratagemRecognizer rec;
+
+    // 1. Late mid-slide: first_arrow_x0=56px (left of scan_x0=76px), icon clipped at x0 < 0.
+    {
+        const auto roi = make_synth_roi({
+            {56, 120, "DDUR",   hd2::StratagemColor::Yellow},
+            {56, 170, "DULRDU", hd2::StratagemColor::Blue},
+            {56, 220, "DLDUUD", hd2::StratagemColor::Blue},
+            {56, 270, "DURDUU", hd2::StratagemColor::Green},
+        });
+        const auto res = rec.Recognize(roi, 1920, 1080, db);
+        CHECK(res.ok && res.items.size() == 4, "Late mid-slide recognizes all 4 stratagems intact");
+        CHECK(res.pre_recognized_mid_slide, "Late mid-slide sets pre_recognized_mid_slide=true");
+        CHECK(!res.auto_disruptor_detected && !res.disruptor_detected,
+              "Late mid-slide never false-triggers Cognitive Disruptor");
+        if (res.items.size() == 4) {
+            CHECK(res.items[0].stratagem_id == "resupply" &&
+                      res.items[1].stratagem_id == "di_2_shield_piercer" &&
+                      res.items[2].stratagem_id == "b_1_supply_pack" &&
+                      res.items[3].stratagem_id == "a_flam_40_flame_sentry",
+                  "Late mid-slide recovers exact stratagem IDs including Arrow #0");
+            CHECK(res.items[0].icon.Empty() && res.items[1].icon.Empty() &&
+                      res.items[2].icon.Empty() && res.items[3].icon.Empty(),
+                  "Late mid-slide skips clipped icons (icon.Empty() == true)");
+        }
+    }
+
+    // 2. Early mid-slide: Arrow #0 clipped near/off left screen edge (first_arrow_x0=6px).
+    {
+        const auto roi = make_synth_roi({
+            {6, 120, "DDUR",   hd2::StratagemColor::Yellow},
+            {6, 170, "DULRDU", hd2::StratagemColor::Blue},
+            {6, 220, "DLDUUD", hd2::StratagemColor::Blue},
+            {6, 270, "DURDUU", hd2::StratagemColor::Green},
+        });
+        const auto res = rec.Recognize(roi, 1920, 1080, db);
+        CHECK(!res.ok && res.items.empty(), "Early mid-slide (Arrow #0 near left edge) is rejected");
+        CHECK(res.hud_sliding_in, "Early mid-slide sets hud_sliding_in=true for fast settle retry");
+        CHECK(!res.auto_disruptor_detected && !res.disruptor_detected,
+              "Early mid-slide never false-triggers Cognitive Disruptor");
+    }
+
+    // 3. Staggered row slide: Reinforce settled at 119px, Resupply mid-slide at 113px (6px delta).
+    {
+        const auto roi = make_synth_roi({
+            {119, 120, "UDRLU", hd2::StratagemColor::Yellow},
+            {113, 170, "DDUR",  hd2::StratagemColor::Yellow},
+        });
+        const auto res = rec.Recognize(roi, 1920, 1080, db);
+        CHECK(res.ok && res.items.size() == 2,
+              "Staggered row slide recognizes both settled and sliding rows");
+        if (res.items.size() == 2) {
+            CHECK(res.items[0].stratagem_id == "reinforce" &&
+                      res.items[1].stratagem_id == "resupply",
+                  "Staggered row slide recovers exact IDs for Reinforce and Resupply");
+        }
+    }
+
+    // 4. Mid-slide with unknown/scrambled codes: rejected as sliding, never false-triggers Disruptor.
+    {
+        const auto roi = make_synth_roi({
+            {56, 120, "RLRRLU", hd2::StratagemColor::Yellow},
+            {56, 170, "LLRLUD", hd2::StratagemColor::Blue},
+            {56, 220, "RRLLDU", hd2::StratagemColor::Green},
+        });
+        const auto res = rec.Recognize(roi, 1920, 1080, db);
+        CHECK(!res.ok && res.items.empty(), "Mid-slide with unknown codes is rejected cleanly");
+        CHECK(res.hud_sliding_in, "Mid-slide with unknown codes sets hud_sliding_in=true");
+        CHECK(!res.auto_disruptor_detected && !res.disruptor_detected,
+              "Mid-slide with unknown codes never false-triggers Cognitive Disruptor");
+    }
 }
 
 }  // namespace
@@ -1864,6 +2109,7 @@ int main(int argc, char** argv) {
     TestWgcHdrCaptureAndToneMapping();
     TestWheelSyncStateLogic();
     TestHudSettleScheduleAndDefaults();
+    TestMidSlideHudPreRecognition(db);
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

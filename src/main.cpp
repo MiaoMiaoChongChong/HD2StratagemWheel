@@ -243,6 +243,8 @@ float SafeJsonFloat(const nlohmann::json& j, const char* key, float fallback) {
 }
 
 constexpr uint64_t kMinBitBltGapMs = 260;
+constexpr uint64_t kFastSlideRetryWgcMs = 35;
+constexpr uint64_t kFastSlideRetryGdiMs = 55;
 constexpr uint64_t kSyncPulseDurationMs = 260;
 constexpr uint64_t kUnverifiedRecoveryPollMs = 600;
 constexpr int kMaxUnverifiedRecoveryScans = 15;
@@ -268,7 +270,7 @@ struct HudScanRequest {
     bool force_disruptor_mode = false;
     float roi_w = 0.26f;
     float roi_h = 0.66f;
-    int hud_settle_delay_ms = 125;
+    int hud_settle_delay_ms = 130;
     std::shared_ptr<const hd2::StratagemDatabase> db;
 };
 
@@ -308,7 +310,7 @@ struct DebugCaptureJob {
     int full_height = 0;
     double capture_ms = 0.0;
     double recognize_ms = 0.0;
-    int hud_settle_delay_ms = 125;
+    int hud_settle_delay_ms = 130;
     uint64_t wheel_held_ms = 0;
     int scan_pixels = 0;
     int mask_pixels = 0;
@@ -387,6 +389,7 @@ public:
     float gp_last_valid_vy = 0.0f;
     uint64_t gp_last_valid_stick_tick = 0;
     bool pending_hud_refresh = false;
+    bool fast_settle_retry_pending = false;
     bool hud_scan_in_flight = false;
     bool loadout_scan_in_flight = false;
     bool wheel_hidden_for_scan = false;
@@ -728,13 +731,16 @@ public:
             has_last_hud_capture_tp,
             since_last_ms,
             static_cast<int64_t>(kMinBitBltGapMs),
-            overlaps_hud);
+            overlaps_hud,
+            550,
+            fast_settle_retry_pending);
 
         auto effective_tp = (from_wheel_open && pending_hud_refresh && next_hud_scan_tp > now_tp)
                                 ? next_hud_scan_tp
                                 : now_tp;
-        const bool exempt_from_poll_gap = from_wheel_open && (hud_scan_attempts == 0) && !last_hud_capture_from_wheel;
-        if (!exempt_from_poll_gap && has_last_hud_capture_tp) {
+        const bool exempt_from_gap =
+            from_wheel_open && ((hud_scan_attempts == 0 && !last_hud_capture_from_wheel) || fast_settle_retry_pending);
+        if (!exempt_from_gap && has_last_hud_capture_tp) {
             const auto min_allowed_tp = last_hud_capture_tp + std::chrono::milliseconds(kMinBitBltGapMs);
             if (effective_tp < min_allowed_tp) effective_tp = min_allowed_tp;
         }
@@ -782,7 +788,10 @@ public:
         req.hud_settle_delay_ms = cfg.hud_settle_delay_ms;
         req.db = db_snapshot;
 
-        if (from_wheel_open) ++hud_scan_attempts;
+        if (from_wheel_open) {
+            ++hud_scan_attempts;
+            fast_settle_retry_pending = false;
+        }
         hud_scan_in_flight = true;
         {
             std::lock_guard<std::mutex> lk(hud_worker_mtx);
@@ -1188,13 +1197,21 @@ public:
                                         ? (last_hud_capture_tp + std::chrono::milliseconds(kMinBitBltGapMs))
                                         : now_tp;
             const auto next_retry_tp = std::max(now_tp + std::chrono::milliseconds(200), min_gap_tp);
-            const int max_initial_attempts = active_items.empty() ? 3 : 2;
+            const int max_initial_attempts = (active_items.empty() || resp.rec.hud_sliding_in) ? 3 : 2;
             const int max_total_attempts = max_initial_attempts + kMaxUnverifiedRecoveryScans;
             auto handle_wheel_scan_miss = [&]() {
                 if (!(wheel_active && resp.from_wheel_open && resp.wheel_session_id == wheel_session_id)) return;
                 if (hud_scan_attempts < max_initial_attempts) {
-                    next_hud_scan_tp = next_retry_tp;
+                    if (resp.attempt_num == 1 || (resp.attempt_num == 2 && resp.rec.hud_sliding_in)) {
+                        fast_settle_retry_pending = true;
+                        next_hud_scan_tp = now_tp + std::chrono::milliseconds(
+                                                        resp.used_hdr ? kFastSlideRetryWgcMs : kFastSlideRetryGdiMs);
+                    } else {
+                        fast_settle_retry_pending = false;
+                        next_hud_scan_tp = next_retry_tp;
+                    }
                 } else {
+                    fast_settle_retry_pending = false;
                     if (wheel_sync_state != hd2::WheelSyncState::Unverified) {
                         wheel_sync_state = hd2::WheelSyncState::Unverified;
                         sync_pulse_start_tick = 0;
@@ -1224,14 +1241,16 @@ public:
             last_hud_ms = resp.rec.elapsed_ms;
 
             if (resp.from_wheel_open) {
-                char diag[224];
+                char diag[256];
                 std::snprintf(diag, sizeof(diag),
-                              "HUD scan [%s] attempt=%d wait=%.1fms items=%zu blobs=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
+                              "HUD scan [%s] attempt=%d wait=%.1fms items=%zu blobs=%d slide=%d mid=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
                               resp.used_hdr ? "wgc_hdr" : "gdi",
                               resp.attempt_num,
                               resp.settle_waited_ms,
                               resp.rec.items.size(),
                               resp.rec.detected_arrow_blobs,
+                              resp.rec.hud_sliding_in ? 1 : 0,
+                              resp.rec.pre_recognized_mid_slide ? 1 : 0,
                               resp.cap_elapsed_ms,
                               resp.rec.elapsed_ms,
                               resp.rec.p50_lum,
@@ -1294,7 +1313,7 @@ public:
 
             bool added_any_icon = false;
             const float frame_glare_factor = (resp.rec.p90_lum >= 245) ? 0.75f : 1.0f;
-            for (const auto& it : resp.rec.items) {
+            for (auto& it : resp.rec.items) {
                 // Never cache HUD icons during Cognitive Disruptor mode or fuzzy-repaired guesses.
                 if (!in_disruptor && it.db_verified && !it.fuzzy_repaired && !it.icon.Empty()) {
                     const float quality = std::clamp(it.min_arrow_score, 0.0f, 1.0f) * frame_glare_factor;
@@ -1302,6 +1321,11 @@ public:
                         cached_icon_count = loadout_rec.InGameIconCount();
                         added_any_icon = true;
                         EnqueueIconSaveJob(icon_cache_dir / hd2::Utf8ToWide(it.stratagem_id + ".png"), it.icon);
+                    }
+                }
+                if (it.icon.Empty() && it.db_verified && !it.stratagem_id.empty()) {
+                    if (const auto* cached = loadout_rec.GetCachedIcon(it.stratagem_id)) {
+                        it.icon = *cached;
                     }
                 }
                 if (it.unknown_new && !in_disruptor) {
@@ -1439,72 +1463,14 @@ public:
     }
 
     std::vector<hd2::WheelItem> MergePinnedMissionItems(const std::vector<hd2::WheelItem>& live_items, uint64_t now) {
-        // Auto-reset mission pins if idle > 8 minutes or if a new mission's carried loadout (non-Yellow) changed.
-        if (!mission_pinned_items.empty()) {
-            if (mission_pinned_tick > 0 && (now - mission_pinned_tick) > 480000) {
-                ResetMissionPins();
-            } else {
-                int existing_non_yellow = 0;
-                for (const auto& p : mission_pinned_items) {
-                    if (p.color != hd2::StratagemColor::Yellow) ++existing_non_yellow;
-                }
-                int live_non_yellow = 0;
-                int overlap = 0;
-                int brand_new = 0;
-                for (const auto& it : live_items) {
-                    if (!hd2::IsPinnableMissionStratagem(it) || it.color == hd2::StratagemColor::Yellow) continue;
-                    ++live_non_yellow;
-                    const bool found = std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
-                                                   [&](const hd2::WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
-                    if (found) ++overlap;
-                    else ++brand_new;
-                }
-                if (hd2::ShouldResetMissionPins(existing_non_yellow, live_non_yellow, overlap, brand_new)) {
-                    ResetMissionPins();
+        auto merged = hd2::MergePinnedMissionWheelItems(mission_pinned_items, mission_pinned_tick, live_items, now);
+        for (size_t i = 0; i < mission_pinned_items.size(); ++i) {
+            if (mission_pinned_items[i].icon.Empty()) {
+                if (const auto* cached = loadout_rec.GetCachedIcon(mission_pinned_items[i].stratagem_id)) {
+                    mission_pinned_items[i].icon = *cached;
+                    if (i < merged.size()) merged[i].icon = *cached;
                 }
             }
-        }
-
-        // Update existing pinned slots in-place (preserving exact clock angles!)
-        for (auto& pinned : mission_pinned_items) {
-            const auto lit = std::find_if(live_items.begin(), live_items.end(),
-                                          [&](const hd2::WheelItem& x) { return x.stratagem_id == pinned.stratagem_id; });
-            if (lit != live_items.end()) {
-                pinned = *lit;
-                pinned.on_cooldown = false;
-            } else {
-                pinned.on_cooldown = true;
-                if (pinned.icon.Empty()) {
-                    if (const auto* cached = loadout_rec.GetCachedIcon(pinned.stratagem_id)) {
-                        pinned.icon = *cached;
-                    }
-                }
-            }
-        }
-
-        // Append newly seen pinnable stratagems (e.g., an item that was on cooldown during our first scan).
-        for (const auto& it : live_items) {
-            if (!hd2::IsPinnableMissionStratagem(it)) continue;
-            const bool exists = std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
-                                            [&](const hd2::WheelItem& p) { return p.stratagem_id == it.stratagem_id; });
-            if (!exists && mission_pinned_items.size() < 12) {
-                hd2::WheelItem copy = it;
-                copy.on_cooldown = false;
-                mission_pinned_items.push_back(std::move(copy));
-            }
-        }
-        mission_pinned_tick = now;
-
-        // Output fixed pinned sectors first, then dynamically append currently-ready contextual/one-shot
-        // yellow mission stratagems (Hellbomb, Eagle Rearm, Drills, SEAF, etc.) — they vanish once used!
-        std::vector<hd2::WheelItem> merged = mission_pinned_items;
-        for (const auto& it : live_items) {
-            if (hd2::IsPinnableMissionStratagem(it)) continue;
-            const bool already_pinned = std::any_of(
-                mission_pinned_items.begin(), mission_pinned_items.end(),
-                [&](const hd2::WheelItem& p) { return !p.stratagem_id.empty() && p.stratagem_id == it.stratagem_id; });
-            if (already_pinned) continue;
-            merged.push_back(it);
         }
         return merged;
     }
@@ -1830,6 +1796,7 @@ public:
             sync_items_changed = false;
             deferred_live_update = false;
             pending_hud_refresh = true;
+            fast_settle_retry_pending = false;
             hud_scan_attempts = 0;
             const uint64_t settle_ms = cfg.hud_always_visible_poll
                                            ? 0u
@@ -1843,6 +1810,7 @@ public:
             sync_items_changed = false;
             deferred_live_update = false;
             pending_hud_refresh = false;
+            fast_settle_retry_pending = false;
             hud_scan_attempts = 0;
         }
 
@@ -1896,7 +1864,7 @@ public:
         }
         const bool valid_sel = commit && !was_preview &&
                                math.sector >= 0 && math.sector < static_cast<int>(active_items.size()) &&
-                               !active_items[math.sector].on_cooldown;
+                               !hd2::IsWheelItemBlockedByCooldown(active_items[math.sector]);
         hd2::WheelItem chosen{};
         if (valid_sel) chosen = active_items[math.sector];
 
@@ -1913,6 +1881,7 @@ public:
         gp_last_valid_stick_tick = 0;
         wheel_hidden_for_scan = false;
         pending_hud_refresh = false;
+        fast_settle_retry_pending = false;
         hud_scan_attempts = 0;
         dirty_render = false;
         force_render = false;

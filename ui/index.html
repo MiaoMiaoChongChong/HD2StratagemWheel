@@ -1928,7 +1928,7 @@ const I18N = {
     keyTimingName: "单键按压时长 / 键间间隔（ms）",
     keyTimingSub: "默认 30ms / 30ms（已在 4K 实机验证 100% 稳定）",
     hudDelayName: "HUD 展开后等待抓帧延迟（ms）",
-    hudDelaySub: "按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 125ms",
+    hudDelaySub: "按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 130ms（支持展开中途预识别与未展开 35ms 极速补扫）",
     feelCardTitle: "前台保护与轮盘手感",
     onlyInGameName: "仅在 helldivers2.exe 前台时生效（强烈建议保持开启）",
     onlyInGameSub: "按进程镜像名精确判断，切到桌面/浏览器按 Ctrl 绝对不弹轮盘",
@@ -1936,7 +1936,7 @@ const I18N = {
     hudPollSub: "若你在游戏设置里开了「战备列表：常显」，开启此项可后台静默刷新，按 Ctrl 零延迟出最新轮盘",
     pinSectorsName: "战局固定扇区角度（冷却灰显占位）",
     pinnedCountPrefix: "当前锁定 ",
-    pinSectorsSub: "仅固定红/蓝/绿携带战备与增援/补给的角度，冷却时灰显不可选；地狱火/钻机/SEAF/飞鹰重装等一次性任务黄战备仍按实时出现与消失，绝不占格",
+    pinSectorsSub: "仅固定红/蓝/绿携带战备与增援/补给的角度，冷却时灰显不可选（增援不校验冷却，始终保持可选）；地狱火/钻机/SEAF/飞鹰重装等一次性任务黄战备仍按实时出现与消失，绝不占格",
     btnResetPins: "重置本局",
     hdrCaptureName: "HDR 画面识别支持",
     hdrCaptureSub: "在 Windows 和游戏内同时开启 HDR 时建议打开，可避免雪地/太阳强光下截屏发白漏认箭头；未开 HDR 保持关闭即可（需 Win11 / Win10 1903+）",
@@ -2320,7 +2320,7 @@ const I18N = {
     keyTimingName: "Key Hold / Gap Delay (ms)",
     keyTimingSub: "Default 30ms / 30ms (verified reliable at 4K)",
     hudDelayName: "HUD Open Capture Delay (ms)",
-    hudDelaySub: "Wait time after opening the stratagem list before grabbing a frame (default: 125ms)",
+    hudDelaySub: "Wait time after opening the stratagem list before grabbing a frame (default: 130ms; supports mid-slide pre-recognition & 35ms fast settle retry)",
     feelCardTitle: "Focus Guard & Wheel Feel",
     onlyInGameName: "Only active when helldivers2.exe is focused (Recommended)",
     onlyInGameSub: "Checks exact process name so pressing Ctrl on desktop or browser never opens the wheel",
@@ -2328,7 +2328,7 @@ const I18N = {
     hudPollSub: "If your in-game Stratagem List is set to Visible, refresh silently in the background for instant wheel open",
     pinSectorsName: "Pin Mission Sector Angles (Dim Cooldown Slots)",
     pinnedCountPrefix: "Pinned: ",
-    pinSectorsSub: "Keeps Red/Blue/Green stratagems plus Reinforce & Resupply at fixed clock angles (dimmed while on cooldown). One-shot yellow mission stratagems (Hellbomb, Drills, SEAF, Eagle Rearm) stay dynamic and never linger.",
+    pinSectorsSub: "Keeps Red/Blue/Green stratagems plus Reinforce & Resupply at fixed clock angles (dimmed while on cooldown; Reinforce stays always callable with no cooldown lock). One-shot yellow mission stratagems (Hellbomb, Drills, SEAF, Eagle Rearm) stay dynamic and never linger.",
     btnResetPins: "Reset Pins",
     hdrCaptureName: "HDR Screen Recognition",
     hdrCaptureSub: "Enable when playing with Windows & in-game HDR so bright snow/sun glare won't clip arrows to white; keep off for SDR (Win11 / Win10 1903+)",
@@ -4709,7 +4709,7 @@ function saveConfig() {
   c.direction_preset = numVal("selDirPreset", 0);
   c.key_hold_ms = numVal("inpHoldMs", 30);
   c.key_gap_ms = numVal("inpGapMs", 30);
-  c.hud_settle_delay_ms = numVal("inpHudDelay", 125);
+  c.hud_settle_delay_ms = numVal("inpHudDelay", 130);
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;

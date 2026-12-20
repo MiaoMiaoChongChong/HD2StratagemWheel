@@ -915,7 +915,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         if (ds == 2) {
             const uint8_t* s0 = roi_ptr + static_cast<size_t>(y * 2) * roi_stride;
             const uint8_t* s1 = s0 + roi_stride;
-            for (int x = pad_x0; x < pad_x1; ++x) {
+            for (int x = 0; x < pad_x1; ++x) {
                 const size_t o = static_cast<size_t>(x * 2) * 4u;
                 const float b = 0.25f * static_cast<float>(s0[o + 0] + s0[o + 4] + s1[o + 0] + s1[o + 4]);
                 const float g = 0.25f * static_cast<float>(s0[o + 1] + s0[o + 5] + s1[o + 1] + s1[o + 5]);
@@ -933,7 +933,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             }
         } else {
             const uint8_t* s0 = roi_ptr + static_cast<size_t>(y) * roi_stride;
-            for (int x = pad_x0; x < pad_x1; ++x) {
+            for (int x = 0; x < pad_x1; ++x) {
                 const size_t o = static_cast<size_t>(x) * 4u;
                 const float b = static_cast<float>(s0[o + 0]);
                 const float g = static_cast<float>(s0[o + 1]);
@@ -1408,6 +1408,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     float pitch_x = 0.0f;
     float pitch_y = 0.0f;
     float col0_cx = 0.0f;
+    bool global_col0_left_verified = false;
     float ref_core_cmin = 220.0f;
     std::vector<float> cand_cys;
 
@@ -1494,11 +1495,12 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         }
 
         // Cluster leftmost arrow X coordinates to ignore stray outliers while snapping to true column 0.
-        // Prefer the leftmost consensus cluster (or the row with the most blobs if all clusters are singletons).
+        // Tighten tolerance so staggered mid-slide rows never average into an unmatchable midpoint.
         std::sort(left_cxs.begin(), left_cxs.end());
         std::vector<std::vector<float>> x_clusters;
+        const float cluster_tol = std::min(pitch_x * 0.25f, med_side * 0.35f);
         for (float x : left_cxs) {
-            if (!x_clusters.empty() && std::fabs(x - MedianOf(x_clusters.back())) <= pitch_x * 0.45f) {
+            if (!x_clusters.empty() && std::fabs(x - MedianOf(x_clusters.back())) <= cluster_tol) {
                 x_clusters.back().push_back(x);
             } else {
                 x_clusters.push_back({x});
@@ -1524,22 +1526,36 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             col0_cx = MedianOf(*chosen_cluster);
         }
 
-        // Leftward col0 verification: if Stage-1 missed col 0 on multiple rows (e.g. '就位' fade or bright cliff),
-        // probe col0_cx - pitch_x directly via continuous NCC (+ shadow fallback)!
+        // Leftward col0 verification: walk all the way to x=1.0 (beyond scan_x0) so mid-slide arrows
+        // are recovered intact, and verify the column left of col0_cx is truly empty.
         std::sort(row_cys.begin(), row_cys.end());
-        for (int step = 0; step < 2; ++step) {
+        std::vector<float> probe_cys;
+        for (const auto* r : good_rows) {
+            const float rel = (r->arrows[0].cx - col0_cx) / pitch_x;
+            const float rr = std::round(rel);
+            if (rr >= 0.0f && std::fabs(rel - rr) <= 0.22f) {
+                probe_cys.push_back(r->mean_cy);
+            }
+        }
+        if (probe_cys.empty()) probe_cys = row_cys;
+        global_col0_left_verified = false;
+        for (int step = 0; step < 6; ++step) {
             const float prev_cx = col0_cx - pitch_x;
-            if (prev_cx - med_side * 0.5f < static_cast<float>(scan_x0)) break;
+            if (prev_cx - med_side * 0.5f < 1.0f) {
+                global_col0_left_verified = false;
+                break;
+            }
             int hits_left = 0;
-            for (float cy : row_cys) {
+            for (float cy : probe_cys) {
                 PatchEval ev{};
                 if (eval_slot_strong(prev_cx, cy, false, ev)) {
                     ++hits_left;
                 }
             }
-            if (hits_left >= std::max(1, static_cast<int>((row_cys.size() + 1) / 2))) {
+            if (hits_left >= std::max(1, static_cast<int>((probe_cys.size() + 1) / 2))) {
                 col0_cx = prev_cx;
             } else {
+                global_col0_left_verified = true;
                 break;
             }
         }
@@ -1617,6 +1633,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         pitch_x = last_grid_.pitch_x;
         pitch_y = last_grid_.pitch_y;
         col0_cx = last_grid_.col0_cx;
+        global_col0_left_verified = true;
         ref_core_cmin = last_grid_.ref_core_cmin;
         for (int k = -8; k <= 12; ++k) {
             const float cy = last_grid_.anchor_y + static_cast<float>(k) * pitch_y;
@@ -1653,6 +1670,9 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         bool orig_all_valid = false;
         bool orig_all_strong = false;
         bool orig_any_shadow = false;
+        bool row_left_verified = true;
+        bool icon_clipped = false;
+        bool shifted_left = false;
     };
 
     auto build_obs_vec = [](const std::vector<SlotRes>& src, size_t count) {
@@ -1678,11 +1698,50 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     int crisp_clean_exact_rows = 0;
 
     for (float cy : cand_cys) {
+        const ArrowRow* matched_row = nullptr;
+        float best_dy = pitch_y * 0.35f;
+        for (const auto* r : good_rows) {
+            const float dy = std::fabs(cy - r->mean_cy);
+            if (dy <= best_dy) {
+                best_dy = dy;
+                matched_row = r;
+            }
+        }
+
+        float row_col0_cx = col0_cx;
+        bool row_left_verified = global_col0_left_verified;
+        if (matched_row && !matched_row->arrows.empty()) {
+            const float r0_cx = matched_row->arrows[0].cx;
+            const float col_delta = (r0_cx - col0_cx) / pitch_x;
+            const float col_round = std::round(col_delta);
+            const bool in_phase = (std::fabs(r0_cx - col0_cx) <= 1.8f) ||
+                                  (col_round >= 0.0f && std::fabs(col_delta - col_round) <= 0.22f);
+            if (!in_phase) {
+                row_col0_cx = r0_cx;
+                row_left_verified = false;
+                for (int step = 0; step < 6; ++step) {
+                    const float prev_cx = row_col0_cx - pitch_x;
+                    if (prev_cx - med_side * 0.5f < 1.0f) {
+                        row_left_verified = false;
+                        break;
+                    }
+                    PatchEval ev{};
+                    if (eval_slot_strong(prev_cx, cy, false, ev) &&
+                        ev.shape_score >= 0.78f && ev.ortho_margin >= 0.30f) {
+                        row_col0_cx = prev_cx;
+                    } else {
+                        row_left_verified = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         std::vector<SlotRes> raw_slots;
         int consecutive_misses = 0;
 
         for (int k = 0; k < 12; ++k) {
-            const float cx = col0_cx + static_cast<float>(k) * pitch_x;
+            const float cx = row_col0_cx + static_cast<float>(k) * pitch_x;
             if (cx + med_side * 0.6f >= static_cast<float>(scan_x1)) break;
 
             PatchEval ev{};
@@ -1724,7 +1783,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         // Crop live stratagem icon to the left of column 0 using verified HD2 proportions:
         // icon_side ~ 2.82 * arrow_h, icon_right ~ first_arrow_x0 - 1.62 * arrow_h, icon_bottom ~ arrow_y1 + 0.14 * arrow_h.
         const float ha = med_side * static_cast<float>(ds);
-        const float first_arrow_x0 = (col0_cx - med_side * 0.5f) * static_cast<float>(ds);
+        const float first_arrow_x0 = (row_col0_cx - med_side * 0.5f) * static_cast<float>(ds);
         const float arrow_y1 = (refined_cy + med_side * 0.5f) * static_cast<float>(ds);
         const int icon_side = std::max(24, static_cast<int>(std::lround(ha * 2.82f)));
         const int icon_x1 = static_cast<int>(std::lround(first_arrow_x0 - ha * 1.62f));
@@ -1732,8 +1791,17 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         const int icon_x0 = icon_x1 - icon_side;
         const int icon_y0 = icon_y1 - icon_side;
 
-        BgraImage icon = CropAndResizeIcon(roi, icon_x0, icon_y0, icon_side, icon_side, 96);
-        const StratagemColor obs_color = ClassifyIconBorderColor(icon);
+        const bool icon_clipped = (icon_x0 < 2);
+        const bool shifted_left =
+            icon_clipped ||
+            (!using_fallback_grid && has_same_res_grid && row_col0_cx < last_grid_.col0_cx - pitch_x * 0.65f);
+
+        BgraImage icon{};
+        StratagemColor obs_color = StratagemColor::Unknown;
+        if (!icon_clipped) {
+            icon = CropAndResizeIcon(roi, icon_x0, icon_y0, icon_side, icon_side, 96);
+            obs_color = ClassifyIconBorderColor(icon);
+        }
 
         float orig_min_sc = 1.0f;
         float orig_min_margin = 10.0f;
@@ -1822,19 +1890,56 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         cr.orig_all_valid = orig_all_valid;
         cr.orig_all_strong = orig_all_strong;
         cr.orig_any_shadow = orig_any_shadow;
+        cr.row_left_verified = row_left_verified;
+        cr.icon_clipped = icon_clipped;
+        cr.shifted_left = shifted_left;
         cand_rows.push_back(std::move(cr));
+    }
+
+    bool any_unverified_left = false;
+    bool any_shifted_left = false;
+    bool all_rows_db_matched = !cand_rows.empty();
+    for (const auto& cr : cand_rows) {
+        if (!cr.row_left_verified) any_unverified_left = true;
+        if (cr.shifted_left) any_shifted_left = true;
+        if (!cr.bm.matched) all_rows_db_matched = false;
+    }
+
+    if (any_unverified_left) {
+        res.hud_sliding_in = true;
+        res.ok = false;
+        res.auto_disruptor_detected = false;
+        res.disruptor_detected = false;
+        res.items.clear();
+        res.elapsed_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0).count();
+        return res;
+    }
+
+    if (any_shifted_left) {
+        if (force_disruptor_mode || crisp_unknown_rows > 0 || color_conflict_rows > 0 || !all_rows_db_matched) {
+            res.hud_sliding_in = true;
+            res.ok = false;
+            res.auto_disruptor_detected = false;
+            res.disruptor_detected = false;
+            res.items.clear();
+            res.elapsed_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t0).count();
+            return res;
+        }
+        res.pre_recognized_mid_slide = true;
     }
 
     // Illuminate Cognitive Disruptor detection:
     // auto_disruptor_detected is true ONLY when this frame itself contains fresh scramble/color-conflict evidence
     // (used by the caller to refresh the 20s sticky window without self-renewing on low-CD/glare frames).
-    // disruptor_detected additionally stays true while force_disruptor_mode is active and <2 crisp DB+color rows match.
-    const bool auto_disruptor =
+    // Never trigger Cognitive Disruptor on a mid-slide frame.
+    const bool auto_disruptor = !any_shifted_left && (
         (crisp_unknown_rows >= 2) ||
         (crisp_unknown_rows >= 1 && color_conflict_rows >= 1) ||
-        (color_conflict_rows >= 2);
+        (color_conflict_rows >= 2));
     res.auto_disruptor_detected = auto_disruptor;
-    res.disruptor_detected = auto_disruptor || (force_disruptor_mode && crisp_clean_exact_rows < 2);
+    res.disruptor_detected = !any_shifted_left && (auto_disruptor || (force_disruptor_mode && crisp_clean_exact_rows < 2));
 
     std::vector<float> verified_row_cys;
     for (auto& cr : cand_rows) {
@@ -1940,8 +2045,8 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         }
     }
 
-    // Update cached same-resolution grid geometry whenever Stage 1+2 cleanly verified HUD rows.
-    if (!using_fallback_grid && !verified_row_cys.empty() &&
+    // Update cached same-resolution grid geometry whenever Stage 1+2 cleanly verified settled HUD rows.
+    if (!using_fallback_grid && !any_shifted_left && !verified_row_cys.empty() &&
         (verified_row_cys.size() >= 2 || !grid_fresh ||
          last_grid_.eff_w != eff_screen_w || last_grid_.eff_h != eff_screen_h)) {
         last_grid_.valid = true;
