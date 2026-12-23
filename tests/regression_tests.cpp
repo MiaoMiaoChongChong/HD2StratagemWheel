@@ -5,6 +5,7 @@
 #include "hud_recognizer.hpp"
 #include "input_engine.hpp"
 #include "loadout_auto_equip.hpp"
+#include "loadout_picker_overlay.hpp"
 #include "loadout_recognizer.hpp"
 #include "stratagem_db.hpp"
 #include "types.hpp"
@@ -2081,6 +2082,205 @@ void TestMidSlideHudPreRecognition(const hd2::StratagemDatabase& db) {
     }
 }
 
+void TestLoadoutShareCode(const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestLoadoutShareCode ---\n";
+
+    // 1. Canonical HD2L1 round-trip with UTF-8 Chinese name + 4 slots
+    {
+        hd2::LoadoutPreset src{};
+        src.id = "lp_bot";
+        src.name = "机器人反重甲";
+        src.slots = {
+            "eagle_500kg_bomb",
+            "orbital_laser",
+            "gr_8_recoilless_rifle",
+            "a_mls_4x_rocket_sentry",
+        };
+        const std::string code = hd2::EncodeLoadoutShareCode(src);
+        CHECK(code.rfind("HD2L1:", 0) == 0, "EncodeLoadoutShareCode starts with HD2L1:");
+        CHECK(code.size() < 220u, "Encoded share code stays compact");
+
+        const auto dec = hd2::DecodeLoadoutShareCode(code, &db);
+        CHECK(dec.ok, "DecodeLoadoutShareCode decodes canonical code cleanly");
+        CHECK(dec.name == src.name, "DecodeLoadoutShareCode preserves UTF-8 preset name");
+        CHECK(dec.valid_slot_count == 4, "DecodeLoadoutShareCode keeps all 4 valid slots");
+        CHECK(dec.slots == src.slots, "DecodeLoadoutShareCode round-trips exact slot order");
+        CHECK(dec.skipped_unknown == 0 && dec.skipped_mission == 0 && dec.skipped_duplicate == 0,
+              "Clean share code has zero skipped items");
+
+        // 2. Embedded inside noisy chat text (QQ / Discord / WeChat copy-paste)
+        const std::string noisy = "兄弟们这套打机器人超好用！分享码：「" + code + "」快来试试";
+        const auto dec_noisy = hd2::DecodeLoadoutShareCode(noisy, &db);
+        CHECK(dec_noisy.ok && dec_noisy.slots == src.slots && dec_noisy.name == src.name,
+              "DecodeLoadoutShareCode extracts HD2L1 token cleanly from noisy chat text");
+    }
+
+    // 3. Partial slots with middle gap preserves exact slot indices
+    {
+        hd2::LoadoutPreset partial{};
+        partial.name = "Partial Bot";
+        partial.slots = {"eagle_500kg_bomb", "", "b_1_supply_pack", ""};
+        const std::string code = hd2::EncodeLoadoutShareCode(partial);
+        const auto dec = hd2::DecodeLoadoutShareCode(code, &db);
+        CHECK(dec.ok && dec.valid_slot_count == 2 &&
+                  dec.slots[0] == "eagle_500kg_bomb" && dec.slots[1].empty() &&
+                  dec.slots[2] == "b_1_supply_pack" && dec.slots[3].empty(),
+              "Partial loadout preserves exact slot indices across round-trip");
+    }
+
+    // 4. Plain CSV fallback + mission/unknown/duplicate filtering
+    {
+        const auto dec = hd2::DecodeLoadoutShareCode(
+            "HD2L:eagle_500kg_bomb, reinforce, eagle_500kg_bomb, fake_missing_id | Bot Test", &db);
+        CHECK(dec.ok, "Plain HD2L: CSV fallback decodes valid slot");
+        CHECK(dec.name == "Bot Test", "Plain HD2L: CSV parses optional |Name suffix");
+        CHECK(dec.valid_slot_count == 1 && dec.slots[0] == "eagle_500kg_bomb",
+              "Plain CSV keeps only valid equippable non-duplicate slot");
+        CHECK(dec.skipped_mission == 1, "Mission/Yellow stratagem (reinforce) is filtered out");
+        CHECK(dec.skipped_duplicate == 1, "Duplicate stratagem ID is filtered out");
+        CHECK(dec.skipped_unknown == 1, "Unknown stratagem ID is filtered out");
+    }
+
+    // 5. Reject empty, invalid prefix, malformed base64, oversized, and mission-only inputs
+    CHECK(!hd2::DecodeLoadoutShareCode("", &db).ok, "Empty share code rejected");
+    CHECK(!hd2::DecodeLoadoutShareCode("not_a_share_code", &db).ok, "Missing prefix rejected");
+    CHECK(!hd2::DecodeLoadoutShareCode("HD2L1:!!!invalid!!!", &db).ok, "Malformed base64 rejected");
+    CHECK(!hd2::DecodeLoadoutShareCode("HD2L:reinforce,resupply", &db).ok,
+          "Mission-only loadout share code rejected (0 valid equippable slots)");
+    CHECK(!hd2::DecodeLoadoutShareCode("HD2L1:" + std::string(2100, 'A'), &db).ok,
+          "Oversized share code rejected");
+
+    // 6. Batch share encode & decode (multi-line labeled + empty-preset skipping + concatenated codes)
+    {
+        hd2::LoadoutPreset p1{};
+        p1.id = "lp_1";
+        p1.name = "虫族火海";
+        p1.slots = {"eagle_500kg_bomb", "orbital_napalm_barrage", "", ""};
+
+        hd2::LoadoutPreset p_empty{};
+        p_empty.id = "lp_empty";
+        p_empty.name = "空预设";
+
+        hd2::LoadoutPreset p2{};
+        p2.id = "lp_2";
+        p2.name = "Bot Sniper";
+        p2.slots = {"orbital_laser", "b_1_supply_pack", "apw_1_anti_materiel_rifle", ""};
+
+        int skipped_empty = 0;
+        const std::string batch_text = hd2::EncodeLoadoutShareCodes({&p1, &p_empty, &p2}, &skipped_empty);
+        CHECK(skipped_empty == 1, "EncodeLoadoutShareCodes skips empty presets");
+        CHECK(batch_text.find('\n') != std::string::npos, "Multi-preset share output emits one line per preset");
+
+        const auto dec_batch = hd2::DecodeLoadoutShareCodes(batch_text, &db);
+        CHECK(dec_batch.ok && dec_batch.items.size() == 2 && dec_batch.skipped_invalid == 0,
+              "DecodeLoadoutShareCodes decodes multi-line batch share codes");
+        CHECK(dec_batch.items[0].name == p1.name && dec_batch.items[0].slots == p1.slots,
+              "Batch decode preserves first preset name and slots");
+        CHECK(dec_batch.items[1].name == p2.name && dec_batch.items[1].slots == p2.slots,
+              "Batch decode preserves second preset name and slots");
+
+        // Concatenated tokens (no whitespace/newlines) + mixed invalid token
+        const std::string concat = hd2::EncodeLoadoutShareCode(p1) + hd2::EncodeLoadoutShareCode(p2) + " HD2L1:!!!bad!!!";
+        const auto dec_concat = hd2::DecodeLoadoutShareCodes(concat, &db);
+        CHECK(dec_concat.ok && dec_concat.items.size() == 2 && dec_concat.skipped_invalid == 1,
+              "DecodeLoadoutShareCodes splits concatenated HD2L1 tokens and counts invalid ones");
+    }
+
+    // 7. Batch preset deletion (always keeps at least 1 preset & updates active preset if removed)
+    {
+        hd2::AppConfig bcfg = hd2::DefaultConfig();
+        hd2::EnsureLoadoutPresetsInitialized(bcfg);
+        const std::string id0 = bcfg.loadout_presets[0].id;
+        const std::string id1 = hd2::CreateLoadoutPreset(bcfg, "Preset B", {"eagle_500kg_bomb", "", "", ""});
+        const std::string id2 = hd2::CreateLoadoutPreset(bcfg, "Preset C", {"orbital_laser", "", "", ""});
+        CHECK(bcfg.loadout_presets.size() == 3, "Three presets created for batch delete test");
+        CHECK(hd2::DeleteLoadoutPresets(bcfg, {id0, id1, id2}) == 0 && bcfg.loadout_presets.size() == 3,
+              "DeleteLoadoutPresets refuses to delete all presets");
+        CHECK(hd2::DeleteLoadoutPresets(bcfg, {id0, id2, id2}) == 2 && bcfg.loadout_presets.size() == 1,
+              "DeleteLoadoutPresets removes deduplicated subset and preserves last remaining preset");
+        CHECK(bcfg.active_loadout_preset_id == id1 && bcfg.loadout_presets[0].id == id1,
+              "DeleteLoadoutPresets reassigns active preset when active preset was deleted");
+    }
+}
+
+void TestLoadoutPickerLogic() {
+    std::cout << "--- TestLoadoutPickerLogic ---\n";
+
+    // Index wrapping & empty bounds
+    CHECK(hd2::LoadoutPickerOverlay::ComputeNextIndex(0, 1, 0) == -1, "ComputeNextIndex handles empty list");
+    CHECK(hd2::LoadoutPickerOverlay::ComputeNextIndex(0, -1, 4) == 3, "ComputeNextIndex wraps backward from 0 to N-1");
+    CHECK(hd2::LoadoutPickerOverlay::ComputeNextIndex(3, 1, 4) == 0, "ComputeNextIndex wraps forward from N-1 to 0");
+    CHECK(hd2::LoadoutPickerOverlay::ComputeNextIndex(1, 1, 4) == 2, "ComputeNextIndex advances cleanly");
+
+    // Independent viewport scroll clamping (wheel scroll never wraps or snaps back to selected index)
+    CHECK(hd2::LoadoutPickerOverlay::ClampScrollOffset(-3, 12, 7) == 0,
+          "ClampScrollOffset clamps negative scroll to 0");
+    CHECK(hd2::LoadoutPickerOverlay::ClampScrollOffset(3, 12, 7) == 3,
+          "ClampScrollOffset preserves valid viewport offset independently of selection");
+    CHECK(hd2::LoadoutPickerOverlay::ClampScrollOffset(99, 12, 7) == 5,
+          "ClampScrollOffset clamps bottom scroll to count - max_visible");
+    CHECK(hd2::LoadoutPickerOverlay::ClampScrollOffset(2, 5, 7) == 0,
+          "ClampScrollOffset stays 0 when all presets fit without scrolling");
+
+    // Scroll window tracking (for keyboard Up/Down & initial open)
+    CHECK(hd2::LoadoutPickerOverlay::ComputeScrollOffset(3, 0, 5, 7) == 0,
+          "No scroll needed when preset count <= max_visible");
+    CHECK(hd2::LoadoutPickerOverlay::ComputeScrollOffset(8, 0, 10, 7) == 2,
+          "Scroll window shifts down to keep selected item #8 visible");
+    CHECK(hd2::LoadoutPickerOverlay::ComputeScrollOffset(1, 3, 10, 7) == 1,
+          "Scroll window shifts up when moving above viewport");
+
+    // Number key mapping (top row + numpad)
+    CHECK(hd2::LoadoutPickerOverlay::MapNumberVkToSlot('1') == 0, "Key '1' maps to preset index 0");
+    CHECK(hd2::LoadoutPickerOverlay::MapNumberVkToSlot('9') == 8, "Key '9' maps to preset index 8");
+    CHECK(hd2::LoadoutPickerOverlay::MapNumberVkToSlot(VK_NUMPAD1) == 0, "Numpad 1 maps to preset index 0");
+    CHECK(hd2::LoadoutPickerOverlay::MapNumberVkToSlot(VK_NUMPAD9) == 8, "Numpad 9 maps to preset index 8");
+    CHECK(hd2::LoadoutPickerOverlay::MapNumberVkToSlot('0') == -1 &&
+              hd2::LoadoutPickerOverlay::MapNumberVkToSlot(VK_ESCAPE) == -1,
+          "Non-1..9 keys return -1");
+
+    // Config round-trip for unified loadout_equip_hotkey_vk (default F9, custom X2, cleared 0, legacy F10 migration)
+    hd2::AppConfig cfg = hd2::DefaultConfig();
+    CHECK(cfg.loadout_equip_hotkey_vk == VK_F9, "Default unified loadout_equip_hotkey_vk is F9");
+    cfg.loadout_equip_hotkey_vk = VK_XBUTTON2;
+    const auto j1 = hd2::ConfigToJson(cfg);
+    CHECK(!j1.contains("loadout_picker_hotkey_vk"), "Serialized config no longer emits deprecated F10 picker key");
+    hd2::AppConfig cfg2 = hd2::DefaultConfig();
+    hd2::ConfigFromJson(j1, cfg2);
+    CHECK(cfg2.loadout_equip_hotkey_vk == VK_XBUTTON2, "Config round-trips custom loadout_equip_hotkey_vk");
+    cfg2.loadout_equip_hotkey_vk = 0;
+    const auto j2 = hd2::ConfigToJson(cfg2);
+    hd2::AppConfig cfg3 = hd2::DefaultConfig();
+    hd2::ConfigFromJson(j2, cfg3);
+    CHECK(cfg3.loadout_equip_hotkey_vk == 0, "Config preserves cleared loadout_equip_hotkey_vk=0");
+
+    // Legacy migration: if old config cleared F9 (0) and kept legacy F10 picker key, carry it over
+    nlohmann::json j_legacy = j2;
+    j_legacy["loadout_equip_hotkey_vk"] = 0;
+    j_legacy["loadout_picker_hotkey_vk"] = static_cast<int>(VK_F10);
+    hd2::AppConfig cfg_legacy = hd2::DefaultConfig();
+    hd2::ConfigFromJson(j_legacy, cfg_legacy);
+    CHECK(cfg_legacy.loadout_equip_hotkey_vk == VK_F10,
+          "Legacy config with cleared F9 migrates non-zero loadout_picker_hotkey_vk to unified key");
+
+    // Display icon priority: clean badge-free Wiki icon first, falling back to in-game cache when Wiki is missing.
+    {
+        hd2::LoadoutRecognizer prio_rec;
+        hd2::BgraImage game_img{4, 4, std::vector<uint8_t>(4 * 4 * 4, 10)};
+        hd2::BgraImage wiki_img{4, 4, std::vector<uint8_t>(4 * 4 * 4, 220)};
+        prio_rec.RegisterInGameIcon("eagle_strafing_run", game_img, 0.95f);
+        prio_rec.RegisterWikiIcon("eagle_strafing_run", wiki_img);
+        prio_rec.RegisterInGameIcon("custom_only_strat", game_img, 0.90f);
+
+        const auto* got_both = prio_rec.GetCachedIcon("eagle_strafing_run");
+        CHECK(got_both != nullptr && !got_both->Empty() && got_both->bgra[0] == 220,
+              "GetCachedIcon prefers clean Wiki icon over in-game HUD cache when both exist");
+        const auto* got_fallback = prio_rec.GetCachedIcon("custom_only_strat");
+        CHECK(got_fallback != nullptr && !got_fallback->Empty() && got_fallback->bgra[0] == 10,
+              "GetCachedIcon falls back to in-game cache when Wiki icon is unavailable");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2110,6 +2310,8 @@ int main(int argc, char** argv) {
     TestWheelSyncStateLogic();
     TestHudSettleScheduleAndDefaults();
     TestMidSlideHudPreRecognition(db);
+    TestLoadoutShareCode(db);
+    TestLoadoutPickerLogic();
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

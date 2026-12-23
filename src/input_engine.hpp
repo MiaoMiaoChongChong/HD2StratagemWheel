@@ -29,6 +29,12 @@ enum class AimMouseEvent : uint8_t {
     MmbDown = 2,
 };
 
+enum class AutoEquipUserCancelReason : uint8_t {
+    Escape = 1,
+    Keyboard = 2,
+    RightClick = 3,
+};
+
 struct MacroJob {
     std::vector<Direction> code;
     UINT open_key_vk = VK_LCONTROL;
@@ -53,6 +59,8 @@ struct InputCallbacks {
     std::function<void(int custom_slot_index)> on_custom_hotkey;
     std::function<void()> on_loadout_scan_hotkey;
     std::function<void()> on_loadout_equip_hotkey;
+    std::function<void(UINT vk)> on_picker_key;
+    std::function<void(AutoEquipUserCancelReason reason)> on_auto_equip_user_cancel;
     std::function<void()> on_crosshair_toggle_hotkey;
     std::function<void()> on_repeat_last_hotkey;
     std::function<void(AimMouseEvent ev)> on_aim_mouse_event;
@@ -78,6 +86,13 @@ public:
 
     // Controls whether wheel-confirm click/key swallowing is currently active (with hard safety timeout).
     void SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom_vk, uint64_t max_duration_ms = 12000);
+
+    // Controls whether in-game loadout preset picker navigation keys (1-9, Up/Down, Enter/Space, Esc) are swallowed.
+    void SetLoadoutPickerGate(bool active, uint64_t max_duration_ms = 20000);
+
+    // Controls whether physical keyboard presses or mouse right-clicks immediately cancel an active auto-equip run.
+    // Moving the mouse or clicking LMB never cancels; ignore_vk_until_up prevents held launch keys from self-cancelling.
+    void SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up = 0, uint64_t max_duration_ms = 90000);
 
     // Enqueues a ScanCode SendInput stratagem call on the dedicated worker thread.
     void EnqueueMacro(MacroJob job);
@@ -146,6 +161,15 @@ private:
     std::atomic<uint64_t> wheel_gate_deadline_ms_{0};
     std::atomic<uint32_t> wheel_gate_gen_{0};
     uint32_t last_confirmed_gen_ = 0;  // Main-thread deduplication guard for LL vs Raw Input confirm
+
+    std::atomic<bool> picker_gate_active_{false};
+    std::atomic<uint64_t> picker_gate_deadline_ms_{0};
+    std::atomic<UINT> swallowed_picker_vk_{0};
+    std::atomic<uint64_t> swallowed_picker_tick_ms_{0};
+
+    std::atomic<bool> auto_equip_cancel_gate_active_{false};
+    std::atomic<uint64_t> auto_equip_cancel_gate_deadline_ms_{0};
+    std::atomic<UINT> auto_equip_ignore_vk_{0};
 
     // Paired confirm-up swallowing & LL-vs-Raw-Input deduplication state.
     std::atomic<UINT> swallowed_custom_confirm_vk_{0};

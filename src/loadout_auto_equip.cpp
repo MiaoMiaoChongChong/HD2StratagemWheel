@@ -1150,19 +1150,21 @@ enum class AbortReason : uint8_t {
     CancelRequested = 1,
     EscapePressed = 2,
     FocusLost = 3,
-    UserMouseTakeover = 4,
+    UserKeyPressed = 4,
+    UserRightClick = 5,
 };
 
 struct AutomationGuard {
     const std::atomic<bool>& cancel_flag;
+    const std::atomic<uint8_t>* cancel_source = nullptr;
     bool only_in_game = true;
-    bool has_last_pos = false;
-    POINT last_pos{0, 0};
     AbortReason abort_reason = AbortReason::None;
     bool input_blocked = false;
 
-    AutomationGuard(const std::atomic<bool>& cf, bool only_game)
-        : cancel_flag(cf), only_in_game(only_game) {}
+    AutomationGuard(const std::atomic<bool>& cf,
+                    bool only_game,
+                    const std::atomic<uint8_t>* src = nullptr)
+        : cancel_flag(cf), cancel_source(src), only_in_game(only_game) {}
     AutomationGuard(const AutomationGuard&) = delete;
     AutomationGuard& operator=(const AutomationGuard&) = delete;
 
@@ -1173,27 +1175,39 @@ struct AutomationGuard {
     bool CheckAbort() {
         if (abort_reason != AbortReason::None) return true;
         if (cancel_flag.load(std::memory_order_acquire)) {
-            abort_reason = AbortReason::CancelRequested;
+            const auto src = cancel_source
+                                 ? static_cast<AutoEquipCancelSource>(
+                                       cancel_source->load(std::memory_order_acquire))
+                                 : AutoEquipCancelSource::None;
+            switch (src) {
+                case AutoEquipCancelSource::EscapeKey:
+                    abort_reason = AbortReason::EscapePressed;
+                    break;
+                case AutoEquipCancelSource::KeyboardKey:
+                    abort_reason = AbortReason::UserKeyPressed;
+                    break;
+                case AutoEquipCancelSource::MouseRightClick:
+                    abort_reason = AbortReason::UserRightClick;
+                    break;
+                case AutoEquipCancelSource::HotkeyOrUi:
+                case AutoEquipCancelSource::None:
+                default:
+                    abort_reason = AbortReason::CancelRequested;
+                    break;
+            }
             return true;
         }
         if ((::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
             abort_reason = AbortReason::EscapePressed;
             return true;
         }
+        if ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+            abort_reason = AbortReason::UserRightClick;
+            return true;
+        }
         if (only_in_game && !InputEngine::IsForegroundHelldivers2()) {
             abort_reason = AbortReason::FocusLost;
             return true;
-        }
-        if (has_last_pos) {
-            POINT cur{};
-            if (::GetCursorPos(&cur)) {
-                const int64_t dx = static_cast<int64_t>(cur.x) - static_cast<int64_t>(last_pos.x);
-                const int64_t dy = static_cast<int64_t>(cur.y) - static_cast<int64_t>(last_pos.y);
-                if (dx * dx + dy * dy > 100LL * 100LL) {
-                    abort_reason = AbortReason::UserMouseTakeover;
-                    return true;
-                }
-            }
         }
         return false;
     }
@@ -1244,10 +1258,6 @@ struct AutomationGuard {
             input_blocked = true;
             return false;
         }
-
-        last_pos.x = clamped_x;
-        last_pos.y = clamped_y;
-        has_last_pos = true;
         return true;
     }
 
@@ -1813,11 +1823,14 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
         pt = clamp_pt(static_cast<int>(pt.x), static_cast<int>(pt.y));
         const int target_abs_x = cli_x + static_cast<int>(pt.x);
         const int target_abs_y = cli_y + static_cast<int>(pt.y);
+        POINT cur_pt{};
+        const bool cursor_still_at_target =
+            ::GetCursorPos(&cur_pt) &&
+            std::abs(cur_pt.x - target_abs_x) <= 2 &&
+            std::abs(cur_pt.y - target_abs_y) <= 2;
         const bool already_settled = allow_reuse_settled &&
                                      st.hover_settled &&
-                                     guard.has_last_pos &&
-                                     guard.last_pos.x == target_abs_x &&
-                                     guard.last_pos.y == target_abs_y;
+                                     cursor_still_at_target;
 
         BgraImage pre_frame;
         std::string cap_err;
@@ -1994,9 +2007,13 @@ std::string FormatAbortMessage(AbortReason reason, const AutoEquipResult& res, b
             msg = en ? "Auto-equip cancelled safely (Helldivers 2 is not in foreground)"
                      : "Helldivers 2 未在前台，已安全中止自动装备";
             break;
-        case AbortReason::UserMouseTakeover:
-            msg = en ? "Auto-equip cancelled safely (manual mouse movement detected)"
-                     : "检测到手动移动鼠标，已立即交还控制权并中止自动装备";
+        case AbortReason::UserKeyPressed:
+            msg = en ? "Auto-equip cancelled safely (keyboard input detected)"
+                     : "检测到键盘按键，已安全中止自动装备";
+            break;
+        case AbortReason::UserRightClick:
+            msg = en ? "Auto-equip cancelled safely (right-click detected)"
+                     : "检测到鼠标右键，已安全中止自动装备";
             break;
         case AbortReason::CancelRequested:
         case AbortReason::None:
@@ -2686,7 +2703,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         return res;
     }
 
-    AutomationGuard guard{cancel_flag, req.only_in_game};
+    AutomationGuard guard{cancel_flag, req.only_in_game, req.cancel_source};
     if (guard.CheckAbort()) {
         res.cancelled = true;
         res.message = FormatAbortMessage(guard.abort_reason, res, en);

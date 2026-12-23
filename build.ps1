@@ -1,12 +1,13 @@
 #Requires -Version 5.1
 param(
     [ValidateSet("Release", "Debug")]
-    [string]$Config = "Release"
+    [string]$Config = "Release",
+    [switch]$Asan
 )
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$BuildDir = Join-Path $RootDir "build"
+$BuildDir = Join-Path $RootDir $(if ($Asan) { "build-asan" } else { "build" })
 $ThirdPartyDir = Join-Path $RootDir "third_party"
 
 # 1. Ensure pinned third-party dependencies are present
@@ -80,9 +81,28 @@ $binAdd = "$sdkRoot\bin\$sdkVer\x64"
 
 Write-Host "[build] vcvars : $vcvars"
 Write-Host "[build] WinSDK : $sdkRoot ($sdkVer)"
-Write-Host "[build] Config : $Config"
+Write-Host "[build] Config : $Config$(if ($Asan) { ' (ASan Regression Suite)' } else { '' })"
 
 $acp = [System.Text.Encoding]::Default.CodePage
+if ($Asan) {
+    $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
+    $cmdBuild = "chcp $acp >nul && call `"$vcvars`" >nul && set `"INCLUDE=!INCLUDE!;$incAdd`" && set `"LIB=!LIB!;$libAdd`" && set `"PATH=!PATH!;$binAdd`" && cmake -S `"$RootDir`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config -DHD2_ENABLE_ASAN=ON && cmake --build `"$BuildDir`" --target HD2RegressionTests"
+    cmd /v:on /c $cmdBuild
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    $swBuild.Stop()
+    Write-Host ("[asan] Build OK in {0:F2}s -> {1}" -f $swBuild.Elapsed.TotalSeconds, (Join-Path $BuildDir "HD2RegressionTests.exe"))
+
+    $swRun = [System.Diagnostics.Stopwatch]::StartNew()
+    $cmdRun = "chcp $acp >nul && call `"$vcvars`" >nul && `"$BuildDir\HD2RegressionTests.exe`""
+    cmd /v:on /c $cmdRun
+    $runExit = $LASTEXITCODE
+    $swRun.Stop()
+    Write-Host ("[asan] Tests finished in {0:F2}s (exit={1})" -f $swRun.Elapsed.TotalSeconds, $runExit)
+    exit $runExit
+}
+
 $cmd = "chcp $acp >nul && call `"$vcvars`" >nul && set `"INCLUDE=!INCLUDE!;$incAdd`" && set `"LIB=!LIB!;$libAdd`" && set `"PATH=!PATH!;$binAdd`" && cmake -S `"$RootDir`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config && cmake --build `"$BuildDir`""
 
 cmd /v:on /c $cmd

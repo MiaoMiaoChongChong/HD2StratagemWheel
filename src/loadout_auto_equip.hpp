@@ -50,6 +50,14 @@ struct HellpodPickerLayout {
     float green_frac = 0.0f;    // Chromatic pixel fraction of Green (Defensive) icons in grid_roi
 };
 
+enum class AutoEquipCancelSource : uint8_t {
+    None = 0,
+    HotkeyOrUi = 1,
+    EscapeKey = 2,
+    KeyboardKey = 3,
+    MouseRightClick = 4,
+};
+
 struct AutoEquipRequest {
     HWND target_wnd = nullptr;
     CaptureBackend backend = CaptureBackend::GdiSafe;
@@ -62,6 +70,7 @@ struct AutoEquipRequest {
     std::shared_ptr<const LoadoutRecognizer> loadout_rec;
     bool save_debug_captures = false;
     std::filesystem::path debug_capture_dir;
+    const std::atomic<uint8_t>* cancel_source = nullptr;
 };
 
 struct AutoEquipResult {

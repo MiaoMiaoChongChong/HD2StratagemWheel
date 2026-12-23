@@ -1,5 +1,6 @@
 # Build outputs & release archives
 build/
+build-asan/
 release/
 *.exe
 *.obj

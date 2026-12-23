@@ -5,8 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(HD2_ENABLE_ASAN "Enable MSVC AddressSanitizer on HD2RegressionTests (for memory-safety checks)" OFF)
+
 add_executable(HD2StratagemWheel WIN32
     src/main.cpp
+    src/app_runtime_utils.cpp
+    src/hud_scan_service.cpp
     src/config.cpp
     src/hd2_settings.cpp
     src/stratagem_db.cpp
@@ -17,6 +21,7 @@ add_executable(HD2StratagemWheel WIN32
     src/wheel_overlay.cpp
     src/crosshair_overlay.cpp
     src/status_banner_overlay.cpp
+    src/loadout_picker_overlay.cpp
     src/wiki_icon_fetcher.cpp
     src/input_engine.cpp
     src/gamepad_engine.cpp
@@ -79,6 +84,7 @@ add_executable(HD2RegressionTests
     src/hud_recognizer.cpp
     src/loadout_recognizer.cpp
     src/loadout_auto_equip.cpp
+    src/loadout_picker_overlay.cpp
     src/input_engine.cpp
     src/wiki_icon_fetcher.cpp
     src/gamepad_engine.cpp
@@ -99,6 +105,10 @@ target_compile_definitions(HD2RegressionTests PRIVATE
 
 if (MSVC)
     target_compile_options(HD2RegressionTests PRIVATE /W4 /utf-8 /EHsc /permissive-)
+    if (HD2_ENABLE_ASAN)
+        target_compile_options(HD2RegressionTests PRIVATE /fsanitize=address /Zi)
+        target_link_options(HD2RegressionTests PRIVATE /DEBUG /INCREMENTAL:NO)
+    endif()
 endif()
 
 target_link_libraries(HD2RegressionTests PRIVATE
@@ -110,6 +120,7 @@ target_link_libraries(HD2RegressionTests PRIVATE
     dxgi
     runtimeobject
     d2d1
+    dwrite
     windowscodecs
     winhttp
     winmm

@@ -94,6 +94,31 @@ private:
 };
 
 template <typename Fn>
+class NavStartingHandler final : public ICoreWebView2NavigationStartingEventHandler {
+public:
+    explicit NavStartingHandler(Fn fn) : fn_(std::move(fn)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(--ref_);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NavigationStartingEventHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) override {
+        return fn_(sender, args);
+    }
+private:
+    std::atomic<long> ref_{1};
+    Fn fn_;
+};
+
+template <typename Fn>
 class NavCompletedHandler final : public ICoreWebView2NavigationCompletedEventHandler {
 public:
     explicit NavCompletedHandler(Fn fn) : fn_(std::move(fn)) {}
@@ -268,9 +293,13 @@ bool SettingsWindow::Initialize(HINSTANCE hinst,
                                 MessageHandler on_web_message,
                                 TrayForwarder on_tray_or_cmd,
                                 std::string& err_out,
-                                const std::wstring& initial_title) {
+                                const std::wstring& initial_title,
+                                const std::filesystem::path& data_dir) {
     hinst_ = hinst;
     html_path_ = html_path;
+    ui_dir_ = html_path_.parent_path();
+    data_dir_ = data_dir.empty() ? (ui_dir_.parent_path() / L"data") : data_dir;
+    virtual_host_mapped_ = false;
     on_web_message_ = std::move(on_web_message);
     on_tray_or_cmd_ = std::move(on_tray_or_cmd);
     taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
@@ -458,6 +487,31 @@ void SettingsWindow::InitWebView2() {
                     ctrl4->put_AllowExternalDrop(FALSE);
                 }
 
+                // Map local ui/ and data/ folders onto virtual HTTPS hosts so the Settings SPA can load
+                // modular CSS/JS assets and serve cached 96x96 stratagem icons directly with zero Base64 overhead.
+                virtual_host_mapped_ = false;
+                Microsoft::WRL::ComPtr<ICoreWebView2_3> webview3;
+                if (SUCCEEDED(webview_.As(&webview3)) && webview3) {
+                    std::error_code map_ec;
+                    if (!ui_dir_.empty() && std::filesystem::is_directory(ui_dir_, map_ec) && !map_ec) {
+                        const std::wstring ui_abs = std::filesystem::absolute(ui_dir_, map_ec).wstring();
+                        if (!map_ec &&
+                            SUCCEEDED(webview3->SetVirtualHostNameToFolderMapping(
+                                kUiVirtualHost, ui_abs.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW))) {
+                            virtual_host_mapped_ = true;
+                        }
+                    }
+                    if (!data_dir_.empty()) {
+                        std::filesystem::create_directories(data_dir_, map_ec);
+                        map_ec.clear();
+                        const std::wstring data_abs = std::filesystem::absolute(data_dir_, map_ec).wstring();
+                        if (!map_ec) {
+                            webview3->SetVirtualHostNameToFolderMapping(
+                                kDataVirtualHost, data_abs.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                        }
+                    }
+                }
+
                 auto* msg_handler = new WebMsgHandler(
                     [this, alive](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                         if (!alive->load(std::memory_order_acquire)) return S_OK;
@@ -471,6 +525,26 @@ void SettingsWindow::InitWebView2() {
                     });
                 webview_->add_WebMessageReceived(msg_handler, &web_msg_token_);
                 msg_handler->Release();
+
+                auto* nav_start_handler = new NavStartingHandler(
+                    [this, alive](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                        if (!alive->load(std::memory_order_acquire) || !args) return S_OK;
+                        LPWSTR uri_raw = nullptr;
+                        if (SUCCEEDED(args->get_Uri(&uri_raw)) && uri_raw) {
+                            std::wstring uri(uri_raw);
+                            CoTaskMemFree(uri_raw);
+                            const bool allowed =
+                                uri.rfind(L"https://hd2-ui.local/", 0) == 0 ||
+                                uri.rfind(L"about:", 0) == 0 ||
+                                uri.rfind(L"data:", 0) == 0;
+                            if (!allowed) {
+                                args->put_Cancel(TRUE);
+                            }
+                        }
+                        return S_OK;
+                    });
+                webview_->add_NavigationStarting(nav_start_handler, &nav_starting_token_);
+                nav_start_handler->Release();
 
                 auto* nav_handler = new NavCompletedHandler(
                     [this, alive](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
@@ -498,6 +572,10 @@ void SettingsWindow::InitWebView2() {
                                     webview_->remove_WebMessageReceived(web_msg_token_);
                                     web_msg_token_.value = 0;
                                 }
+                                if (nav_starting_token_.value != 0) {
+                                    webview_->remove_NavigationStarting(nav_starting_token_);
+                                    nav_starting_token_.value = 0;
+                                }
                                 if (nav_completed_token_.value != 0) {
                                     webview_->remove_NavigationCompleted(nav_completed_token_);
                                     nav_completed_token_.value = 0;
@@ -515,6 +593,7 @@ void SettingsWindow::InitWebView2() {
                             env_.Reset();
                             webview_ready_ = false;
                             navigation_completed_ = false;
+                            virtual_host_mapped_ = false;
                             InitWebView2();
                         } else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
                                    kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED) {
@@ -551,6 +630,16 @@ void SettingsWindow::InitWebView2() {
 void SettingsWindow::LoadHtmlIntoWebView() {
     if (!webview_) return;
     navigation_completed_ = false;
+    std::error_code ec;
+    const bool html_exists = std::filesystem::is_regular_file(html_path_, ec) && !ec;
+    if (html_exists && virtual_host_mapped_) {
+        const std::wstring entry = html_path_.filename().wstring();
+        const std::wstring url = L"https://" + std::wstring(kUiVirtualHost) + L"/" +
+                                 (entry.empty() ? L"index.html" : entry);
+        if (SUCCEEDED(webview_->Navigate(url.c_str()))) {
+            return;
+        }
+    }
     std::ifstream ifs(html_path_, std::ios::binary);
     if (ifs) {
         std::ostringstream oss;
@@ -643,6 +732,10 @@ void SettingsWindow::Shutdown() {
             webview_->remove_WebMessageReceived(web_msg_token_);
             web_msg_token_.value = 0;
         }
+        if (nav_starting_token_.value != 0) {
+            webview_->remove_NavigationStarting(nav_starting_token_);
+            nav_starting_token_.value = 0;
+        }
         if (nav_completed_token_.value != 0) {
             webview_->remove_NavigationCompleted(nav_completed_token_);
             nav_completed_token_.value = 0;
@@ -660,6 +753,7 @@ void SettingsWindow::Shutdown() {
     env_.Reset();
     webview_ready_ = false;
     navigation_completed_ = false;
+    virtual_host_mapped_ = false;
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;

@@ -1,0 +1,95 @@
+name: Release Build & Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.4.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if (-not ($tag -match '^v[0-9]+\.[0-9]+\.[0-9]+')) {
+            throw "Invalid release tag: $tag (expected vX.Y.Z)"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_name=HD2StratagemWheel-$tag-win64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Validate UI JavaScript syntax
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path ui\js\*.js -File | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Release
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Config Release
+
+      - name: Run Regression Tests & Smoke Check
+        shell: pwsh
+        run: |
+          .\build\HD2RegressionTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\HD2StratagemWheel.exe --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Release ZIP & SHA-256
+        id: pkg
+        shell: pwsh
+        run: |
+          $stageRoot = Join-Path $env:RUNNER_TEMP "hd2_release_stage"
+          $appDir = Join-Path $stageRoot "HD2StratagemWheel"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $appDir "data") | Out-Null
+
+          Copy-Item "build\HD2StratagemWheel.exe" (Join-Path $appDir "HD2StratagemWheel.exe")
+          Copy-Item "ui" (Join-Path $appDir "ui") -Recurse
+          Copy-Item "data\stratagems.json" (Join-Path $appDir "data\stratagems.json")
+          Copy-Item "LICENSE", "README.md", "README.en.md" $appDir
+
+          $zipPath = Join-Path $env:RUNNER_TEMP "${{ steps.meta.outputs.zip_name }}"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $appDir -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaLine = "$sha  ${{ steps.meta.outputs.zip_name }}"
+          $shaPath = "$zipPath.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$shaLine`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          Write-Host "Packaged: $zipPath"
+          Write-Host "SHA-256 : $sha"
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha_path=$shaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: HD2StratagemWheel ${{ steps.meta.outputs.tag }}
+          draft: true
+          generate_release_notes: true
+          body: |
+            ### Verification (SHA-256)
+            `${{ steps.meta.outputs.zip_name }}`: `${{ steps.pkg.outputs.sha256 }}`
+          files: |
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.sha_path }}

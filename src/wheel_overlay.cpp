@@ -47,6 +47,12 @@ bool WheelOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
             D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
             D2D1_LINE_JOIN_ROUND);
         d2d_factory_->CreateStrokeStyle(sp, nullptr, 0, &stroke_style_round_);
+        // Pre-build static scanning radar arc geometries once (rotated via transform at render time, 0 COM allocs/frame).
+        constexpr float kVirtCx = 640.0f * 0.5f;
+        constexpr float kVirtCy = 640.0f * 0.51f;
+        constexpr float kVirtInnerR = 92.0f;
+        scan_arc_glow_ = BuildStaticArcGeometry(kVirtCx, kVirtCy, kVirtInnerR, -2.05f, 2.05f);
+        scan_arc_core_ = BuildStaticArcGeometry(kVirtCx, kVirtCy, kVirtInnerR, -1.30f, 1.30f);
     }
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown**>(dwrite_factory_.GetAddressOf())))) {
@@ -232,18 +238,18 @@ ID2D1PathGeometry* WheelOverlay::GetOrCreateWedgeGeometry(int n, int active,
     return cached_wedge_.Get();
 }
 
-void WheelOverlay::DrawArcStroke(float cx, float cy, float radius, float start_rad, float sweep_rad,
-                                 ID2D1Brush* brush, float stroke_width) {
-    if (!d2d_factory_ || !rt_ || !brush || radius <= 1.0f || stroke_width <= 0.0f) return;
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> WheelOverlay::BuildStaticArcGeometry(
+    float cx, float cy, float radius, float start_rad, float sweep_rad) const {
+    if (!d2d_factory_ || radius <= 1.0f) return nullptr;
     const float clamped_sweep = std::clamp(sweep_rad, 0.02f, static_cast<float>(2.0 * kPi - 0.02));
     const float end_rad = start_rad + clamped_sweep;
     const D2D1_ARC_SIZE arc_sz =
         (clamped_sweep > static_cast<float>(kPi)) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
-    if (FAILED(d2d_factory_->CreatePathGeometry(&geo))) return;
+    if (FAILED(d2d_factory_->CreatePathGeometry(&geo))) return nullptr;
     Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(geo->Open(&sink))) return;
+    if (FAILED(geo->Open(&sink))) return nullptr;
 
     const D2D1_POINT_2F p0{cx + radius * std::cos(start_rad), cy + radius * std::sin(start_rad)};
     const D2D1_POINT_2F p1{cx + radius * std::cos(end_rad), cy + radius * std::sin(end_rad)};
@@ -251,9 +257,8 @@ void WheelOverlay::DrawArcStroke(float cx, float cy, float radius, float start_r
     sink->AddArc(D2D1::ArcSegment(p1, D2D1::SizeF(radius, radius), 0.0f,
                                   D2D1_SWEEP_DIRECTION_CLOCKWISE, arc_sz));
     sink->EndFigure(D2D1_FIGURE_END_OPEN);
-    if (FAILED(sink->Close())) return;
-
-    rt_->DrawGeometry(geo.Get(), brush, stroke_width, stroke_style_round_.Get());
+    if (FAILED(sink->Close())) return nullptr;
+    return geo;
 }
 
 void WheelOverlay::ClearBitmapCache() {
@@ -780,13 +785,21 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
             br_sync_->SetColor(make_sync_color(0.34f * alpha));
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r), br_sync_.Get(), 2.0f);
 
-            // 2-layer rotating tactical radar sweep arc on the inner ring (focal point of peripheral vision)
+            // 2-layer rotating tactical radar sweep arc on the inner ring (prebuilt geometry + transform, 0 COM allocs/frame)
             const float head_rad =
                 state.scan_anim_phase * static_cast<float>(2.0 * kPi) - static_cast<float>(kPi * 0.5);
-            br_sync_glow_->SetColor(make_sync_color(0.26f * alpha));
-            DrawArcStroke(cx, cy, inner_r, head_rad - 2.05f, 2.05f, br_sync_glow_.Get(), 6.8f);
-            br_sync_->SetColor(make_sync_color(0.98f * alpha));
-            DrawArcStroke(cx, cy, inner_r, head_rad - 1.30f, 1.30f, br_sync_.Get(), 3.2f);
+            const float head_deg = head_rad * static_cast<float>(180.0 / kPi);
+            rt_->SetTransform(D2D1::Matrix3x2F::Rotation(head_deg, D2D1::Point2F(cx, cy)) *
+                              D2D1::Matrix3x2F::Scale(ui_scale, ui_scale));
+            if (scan_arc_glow_) {
+                br_sync_glow_->SetColor(make_sync_color(0.26f * alpha));
+                rt_->DrawGeometry(scan_arc_glow_.Get(), br_sync_glow_.Get(), 6.8f, stroke_style_round_.Get());
+            }
+            if (scan_arc_core_) {
+                br_sync_->SetColor(make_sync_color(0.98f * alpha));
+                rt_->DrawGeometry(scan_arc_core_.Get(), br_sync_.Get(), 3.2f, stroke_style_round_.Get());
+            }
+            rt_->SetTransform(D2D1::Matrix3x2F::Scale(ui_scale, ui_scale));
 
             const float hx = cx + inner_r * std::cos(head_rad);
             const float hy = cy + inner_r * std::sin(head_rad);
@@ -1065,6 +1078,8 @@ void WheelOverlay::Shutdown() {
     Hide();
     bitmap_cache_.clear();
     cached_wedge_.Reset();
+    scan_arc_glow_.Reset();
+    scan_arc_core_.Reset();
     cached_wedge_n_ = 0;
     cached_wedge_active_ = -1;
     br_disc_.Reset();

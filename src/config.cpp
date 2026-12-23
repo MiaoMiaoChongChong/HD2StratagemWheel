@@ -408,6 +408,425 @@ bool DeleteLoadoutPreset(AppConfig& cfg, const std::string& preset_id) {
     return true;
 }
 
+int DeleteLoadoutPresets(AppConfig& cfg, const std::vector<std::string>& preset_ids) {
+    EnsureLoadoutPresetsInitialized(cfg);
+    if (cfg.loadout_presets.size() <= 1 || preset_ids.empty()) return 0;
+
+    std::vector<std::string> unique_ids;
+    unique_ids.reserve(preset_ids.size());
+    for (const auto& id : preset_ids) {
+        if (id.empty()) continue;
+        const bool exists = std::any_of(cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+                                        [&](const LoadoutPreset& p) { return p.id == id; });
+        const bool already = std::find(unique_ids.begin(), unique_ids.end(), id) != unique_ids.end();
+        if (exists && !already) unique_ids.push_back(id);
+    }
+    // Always preserve at least 1 preset.
+    if (unique_ids.empty() || unique_ids.size() >= cfg.loadout_presets.size()) return 0;
+
+    const auto old_size = cfg.loadout_presets.size();
+    cfg.loadout_presets.erase(
+        std::remove_if(cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+                       [&](const LoadoutPreset& p) {
+                           return std::find(unique_ids.begin(), unique_ids.end(), p.id) != unique_ids.end();
+                       }),
+        cfg.loadout_presets.end());
+    const int removed = static_cast<int>(old_size - cfg.loadout_presets.size());
+    const bool active_still_exists = std::any_of(
+        cfg.loadout_presets.begin(), cfg.loadout_presets.end(),
+        [&](const LoadoutPreset& p) { return p.id == cfg.active_loadout_preset_id; });
+    if (!active_still_exists && !cfg.loadout_presets.empty()) {
+        cfg.active_loadout_preset_id = cfg.loadout_presets.front().id;
+    }
+    return removed;
+}
+
+namespace {
+
+std::string Base64UrlEncode(std::string_view bytes) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    out.reserve(((bytes.size() + 2u) / 3u) * 4u);
+    size_t i = 0;
+    while (i + 3u <= bytes.size()) {
+        const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i])) << 16) |
+                           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i + 1])) << 8) |
+                           static_cast<uint32_t>(static_cast<uint8_t>(bytes[i + 2]));
+        out.push_back(kAlphabet[(v >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3Fu]);
+        out.push_back(kAlphabet[v & 0x3Fu]);
+        i += 3u;
+    }
+    const size_t rem = bytes.size() - i;
+    if (rem == 1u) {
+        const uint32_t v = static_cast<uint32_t>(static_cast<uint8_t>(bytes[i])) << 16;
+        out.push_back(kAlphabet[(v >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3Fu]);
+    } else if (rem == 2u) {
+        const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i])) << 16) |
+                           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[i + 1])) << 8);
+        out.push_back(kAlphabet[(v >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3Fu]);
+    }
+    return out;
+}
+
+bool Base64UrlDecode(std::string_view text, std::string& out) {
+    out.clear();
+    if (text.empty()) return false;
+    auto val_of = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+        if (c >= '0' && c <= '9') return 52 + (c - '0');
+        if (c == '-' || c == '+') return 62;
+        if (c == '_' || c == '/') return 63;
+        return -1;
+    };
+    while (!text.empty() && text.back() == '=') {
+        text.remove_suffix(1);
+    }
+    if ((text.size() % 4u) == 1u) return false;
+    out.reserve((text.size() * 3u) / 4u);
+
+    uint32_t buf = 0;
+    int bits = 0;
+    for (unsigned char c : text) {
+        const int v = val_of(c);
+        if (v < 0) return false;
+        buf = (buf << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((buf >> bits) & 0xFFu));
+        }
+    }
+    // Reject non-zero trailing padding bits.
+    if (bits > 0 && ((buf & ((1u << bits) - 1u)) != 0u)) return false;
+    return true;
+}
+
+std::string TrimSharePiece(std::string_view s) {
+    while (!s.empty() && (std::isspace(static_cast<unsigned char>(s.front())) ||
+                          s.front() == '"' || s.front() == '\'' || s.front() == '`')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (std::isspace(static_cast<unsigned char>(s.back())) ||
+                          s.back() == '"' || s.back() == '\'' || s.back() == '`')) {
+        s.remove_suffix(1);
+    }
+    return std::string(s);
+}
+
+bool IsBase64UrlChar(unsigned char c) {
+    return std::isalnum(c) || c == '-' || c == '_' || c == '+' || c == '/' || c == '=';
+}
+
+std::string ExtractShareToken(std::string_view raw, bool& out_is_v1_b64) {
+    out_is_v1_b64 = false;
+    // Scan case-insensitively for "HD2L1:" first, then plain "HD2L:".
+    std::string upper;
+    upper.reserve(raw.size());
+    for (unsigned char c : raw) {
+        upper.push_back(static_cast<char>((c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c));
+    }
+
+    const size_t pos_v1 = upper.find("HD2L1:");
+    if (pos_v1 != std::string::npos) {
+        const size_t start = pos_v1 + 6u;
+        // If there is a comma in the remainder (plain CSV with HD2L1: prefix), treat as CSV.
+        const std::string_view rest = raw.substr(start);
+        size_t end = 0;
+        while (end < rest.size() && rest[end] != '\r' && rest[end] != '\n') ++end;
+        const std::string_view line = rest.substr(0, end);
+        if (line.find(',') != std::string_view::npos) {
+            return TrimSharePiece(line);
+        }
+        size_t b64_end = 0;
+        while (b64_end < line.size() && IsBase64UrlChar(static_cast<unsigned char>(line[b64_end]))) {
+            ++b64_end;
+        }
+        out_is_v1_b64 = true;
+        return std::string(line.substr(0, b64_end));
+    }
+
+    const size_t pos_plain = upper.find("HD2L:");
+    if (pos_plain != std::string::npos) {
+        const std::string_view rest = raw.substr(pos_plain + 5u);
+        size_t end = 0;
+        while (end < rest.size() && rest[end] != '\r' && rest[end] != '\n') ++end;
+        return TrimSharePiece(rest.substr(0, end));
+    }
+
+    return {};
+}
+
+}  // namespace
+
+std::string EncodeLoadoutShareCode(const LoadoutPreset& preset) {
+    nlohmann::json slots_arr = nlohmann::json::array();
+    int last_non_empty = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (!preset.slots[static_cast<size_t>(i)].empty()) {
+            last_non_empty = i;
+        }
+    }
+    for (int i = 0; i <= last_non_empty; ++i) {
+        slots_arr.push_back(preset.slots[static_cast<size_t>(i)]);
+    }
+
+    nlohmann::json payload = nlohmann::json::object();
+    const std::string trimmed_name = TruncateUtf8Safe(TrimSharePiece(preset.name), 48);
+    if (!trimmed_name.empty()) {
+        payload["n"] = trimmed_name;
+    }
+    payload["s"] = std::move(slots_arr);
+    const std::string compact = payload.dump();
+    return "HD2L1:" + Base64UrlEncode(compact);
+}
+
+LoadoutShareDecodeResult DecodeLoadoutShareCode(std::string_view raw_text,
+                                                const StratagemDatabase* db) {
+    LoadoutShareDecodeResult res{};
+    if (raw_text.empty()) {
+        res.error = "empty_input";
+        return res;
+    }
+    if (raw_text.size() > 2048u) {
+        res.error = "input_too_long";
+        return res;
+    }
+
+    bool is_v1_b64 = false;
+    const std::string token = ExtractShareToken(raw_text, is_v1_b64);
+    if (token.empty()) {
+        res.error = "invalid_prefix";
+        return res;
+    }
+
+    std::array<std::string, 4> raw_slots{};
+    if (is_v1_b64) {
+        std::string decoded_json;
+        if (!Base64UrlDecode(token, decoded_json) || decoded_json.empty() || decoded_json.size() > 1536u) {
+            res.error = "invalid_encoding";
+            return res;
+        }
+        try {
+            const auto j = nlohmann::json::parse(decoded_json);
+            if (!j.is_object() || !j.contains("s") || !j["s"].is_array()) {
+                res.error = "invalid_payload";
+                return res;
+            }
+            if (j.contains("n") && j["n"].is_string()) {
+                res.name = TruncateUtf8Safe(TrimSharePiece(j["n"].get<std::string>()), 48);
+            }
+            const auto& s_arr = j["s"];
+            for (size_t i = 0; i < 4u && i < s_arr.size(); ++i) {
+                if (s_arr[i].is_string()) {
+                    raw_slots[i] = TrimSharePiece(s_arr[i].get<std::string>());
+                }
+            }
+        } catch (...) {
+            res.error = "invalid_payload";
+            return res;
+        }
+    } else {
+        // Plain CSV fallback: HD2L:id1,id2,id3,id4 (optional "|PresetName" suffix)
+        std::string_view sv = token;
+        const size_t pipe_pos = sv.find('|');
+        if (pipe_pos != std::string_view::npos) {
+            res.name = TruncateUtf8Safe(TrimSharePiece(sv.substr(pipe_pos + 1u)), 48);
+            sv = sv.substr(0, pipe_pos);
+        }
+        size_t idx = 0;
+        size_t start = 0;
+        while (start <= sv.size() && idx < 4u) {
+            const size_t comma = sv.find(',', start);
+            const std::string_view part = (comma == std::string_view::npos)
+                                              ? sv.substr(start)
+                                              : sv.substr(start, comma - start);
+            raw_slots[idx++] = TrimSharePiece(part);
+            if (comma == std::string_view::npos) break;
+            start = comma + 1u;
+        }
+    }
+
+    // Validate against database (if provided) and deduplicate while preserving slot indices.
+    for (size_t i = 0; i < 4u; ++i) {
+        const std::string& id = raw_slots[i];
+        if (id.empty()) continue;
+
+        bool dup = false;
+        for (size_t prev = 0; prev < i; ++prev) {
+            if (!res.slots[prev].empty() && res.slots[prev] == id) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            ++res.skipped_duplicate;
+            continue;
+        }
+
+        if (db != nullptr) {
+            const StratagemEntry* entry = db->FindById(id);
+            if (!entry) {
+                ++res.skipped_unknown;
+                continue;
+            }
+            if (entry->color == StratagemColor::Yellow) {
+                ++res.skipped_mission;
+                continue;
+            }
+        }
+
+        res.slots[i] = id;
+        ++res.valid_slot_count;
+    }
+
+    if (res.valid_slot_count <= 0) {
+        res.error = "no_valid_slots";
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+std::string EncodeLoadoutShareCodes(const std::vector<const LoadoutPreset*>& presets, int* out_skipped_empty) {
+    int skipped = 0;
+    std::vector<const LoadoutPreset*> non_empty;
+    non_empty.reserve(presets.size());
+    for (const LoadoutPreset* p : presets) {
+        if (!p) continue;
+        bool has_any = false;
+        for (const auto& s : p->slots) {
+            if (!s.empty()) {
+                has_any = true;
+                break;
+            }
+        }
+        if (has_any) {
+            non_empty.push_back(p);
+        } else {
+            ++skipped;
+        }
+    }
+    if (out_skipped_empty) *out_skipped_empty = skipped;
+    if (non_empty.empty()) return {};
+    if (non_empty.size() == 1u) {
+        return EncodeLoadoutShareCode(*non_empty.front());
+    }
+    std::string out;
+    for (size_t i = 0; i < non_empty.size(); ++i) {
+        if (i > 0) out += "\r\n";
+        const std::string label = TrimSharePiece(non_empty[i]->name);
+        if (!label.empty()) {
+            out += "[" + label + "] ";
+        }
+        out += EncodeLoadoutShareCode(*non_empty[i]);
+    }
+    return out;
+}
+
+LoadoutShareBatchDecodeResult DecodeLoadoutShareCodes(std::string_view raw_text,
+                                                      const StratagemDatabase* db) {
+    constexpr size_t kMaxBatchInputBytes = 32768u;
+    constexpr size_t kMaxBatchImportItems = 32u;
+
+    LoadoutShareBatchDecodeResult out{};
+    if (raw_text.empty()) {
+        out.error = "empty_input";
+        return out;
+    }
+    if (raw_text.size() > kMaxBatchInputBytes) {
+        out.error = "input_too_long";
+        return out;
+    }
+
+    std::string upper;
+    upper.reserve(raw_text.size());
+    for (unsigned char c : raw_text) {
+        upper.push_back(static_cast<char>((c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c));
+    }
+
+    auto find_next_prefix = [&](size_t from, bool& is_v1) -> size_t {
+        const size_t p1 = upper.find("HD2L1:", from);
+        const size_t p0 = upper.find("HD2L:", from);
+        if (p1 == std::string::npos && p0 == std::string::npos) return std::string::npos;
+        if (p1 != std::string::npos && (p0 == std::string::npos || p1 <= p0)) {
+            is_v1 = true;
+            return p1;
+        }
+        is_v1 = false;
+        return p0;
+    };
+
+    size_t pos = 0;
+    bool found_any_prefix = false;
+    std::string first_error;
+
+    while (pos < raw_text.size() && out.items.size() < kMaxBatchImportItems) {
+        bool is_v1 = false;
+        const size_t next_pos = find_next_prefix(pos, is_v1);
+        if (next_pos == std::string::npos) break;
+        found_any_prefix = true;
+
+        const size_t prefix_len = is_v1 ? 6u : 5u;
+        const size_t start = next_pos + prefix_len;
+
+        bool dummy_v1 = false;
+        const size_t following_prefix = find_next_prefix(start, dummy_v1);
+        size_t line_end = start;
+        while (line_end < raw_text.size() &&
+               raw_text[line_end] != '\r' &&
+               raw_text[line_end] != '\n' &&
+               (following_prefix == std::string::npos || line_end < following_prefix)) {
+            ++line_end;
+        }
+
+        const std::string_view seg = raw_text.substr(start, line_end - start);
+        std::string single_token;
+        if (is_v1) {
+            if (seg.find(',') != std::string_view::npos) {
+                single_token = "HD2L1:" + std::string(seg);
+                pos = line_end;
+            } else {
+                size_t b64_end = 0;
+                while (b64_end < seg.size() && IsBase64UrlChar(static_cast<unsigned char>(seg[b64_end]))) {
+                    ++b64_end;
+                }
+                single_token = "HD2L1:" + std::string(seg.substr(0, b64_end));
+                pos = start + b64_end;
+                if (b64_end == 0) pos = start;
+            }
+        } else {
+            single_token = "HD2L:" + std::string(seg);
+            pos = line_end;
+        }
+
+        LoadoutShareDecodeResult dec = DecodeLoadoutShareCode(single_token, db);
+        if (dec.ok) {
+            out.items.push_back(std::move(dec));
+        } else {
+            ++out.skipped_invalid;
+            if (first_error.empty()) first_error = dec.error;
+        }
+    }
+
+    if (!out.items.empty()) {
+        out.ok = true;
+        return out;
+    }
+    if (!found_any_prefix) {
+        out.error = "invalid_prefix";
+        return out;
+    }
+    out.error = first_error.empty() ? "invalid_payload" : first_error;
+    return out;
+}
+
 void EnsureProfilesInitialized(AppConfig& cfg) {
     if (cfg.profiles.empty()) {
         ConfigProfile def{};
@@ -740,6 +1159,15 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         const int64_t vk = j["loadout_equip_hotkey_vk"].get<int64_t>();
         if (vk >= 0 && vk <= 0xFF) {
             cfg.loadout_equip_hotkey_vk = static_cast<UINT>(vk);
+        }
+    }
+    // Legacy migration: if an older config cleared F9 (loadout_equip_hotkey_vk == 0) and only kept
+    // a custom loadout_picker_hotkey_vk, carry that hotkey over into the unified loadout_equip_hotkey_vk.
+    if (cfg.loadout_equip_hotkey_vk == 0 &&
+        j.contains("loadout_picker_hotkey_vk") && j["loadout_picker_hotkey_vk"].is_number_integer()) {
+        const int64_t legacy_picker_vk = j["loadout_picker_hotkey_vk"].get<int64_t>();
+        if (legacy_picker_vk > 0 && legacy_picker_vk <= 0xFF) {
+            cfg.loadout_equip_hotkey_vk = static_cast<UINT>(legacy_picker_vk);
         }
     }
     if (j.contains("loadout_equip_step_delay_ms") && j["loadout_equip_step_delay_ms"].is_number()) {

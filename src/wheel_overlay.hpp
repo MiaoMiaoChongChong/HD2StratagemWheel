@@ -73,8 +73,8 @@ private:
     D2D1_COLOR_F CategoryAccent(StratagemColor c, float alpha) const;
     ID2D1Bitmap* GetOrCreateIconBitmap(const std::string& key, const BgraImage& img);
     ID2D1PathGeometry* GetOrCreateWedgeGeometry(int n, int active, float cx, float cy, float inner_r, float outer_r);
-    void DrawArcStroke(float cx, float cy, float radius, float start_rad, float sweep_rad,
-                       ID2D1Brush* brush, float stroke_width);
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildStaticArcGeometry(float cx, float cy, float radius,
+                                                                     float start_rad, float sweep_rad) const;
     static uint64_t ComputeIconSignature(const BgraImage& img);
 
     HINSTANCE hinst_ = nullptr;
@@ -129,6 +129,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> stroke_style_round_;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> cached_wedge_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> scan_arc_glow_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> scan_arc_core_;
     int cached_wedge_n_ = 0;
     int cached_wedge_active_ = -1;
     float cached_wedge_cx_ = 0.0f;

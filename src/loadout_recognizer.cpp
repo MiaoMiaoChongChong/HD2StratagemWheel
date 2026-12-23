@@ -283,10 +283,10 @@ int LoadoutRecognizer::ClearIconCache(const std::filesystem::path& icon_cache_di
 }
 
 const BgraImage* LoadoutRecognizer::GetCachedIcon(const std::string& stratagem_id) const {
-    auto it = icon_cache_.find(stratagem_id);
-    if (it != icon_cache_.end()) return &it->second.img;
     auto wit = wiki_icon_cache_.find(stratagem_id);
     if (wit != wiki_icon_cache_.end()) return &wit->second.img;
+    auto it = icon_cache_.find(stratagem_id);
+    if (it != icon_cache_.end()) return &it->second.img;
     return nullptr;
 }
 

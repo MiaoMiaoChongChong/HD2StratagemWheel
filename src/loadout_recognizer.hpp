@@ -47,8 +47,14 @@ public:
     // Clears all cached in-game icons in memory and deletes cached .png files from icon_cache_dir.
     int ClearIconCache(const std::filesystem::path& icon_cache_dir);
 
-    // Returns best display icon: real in-game HUD capture first, falling back to Wiki-fetched icon.
+    // Returns best display icon: clean badge-free Wiki SVG icon first, falling back to in-game HUD capture.
     const BgraImage* GetCachedIcon(const std::string& stratagem_id) const;
+    bool HasInGameIcon(const std::string& stratagem_id) const {
+        return icon_cache_.find(stratagem_id) != icon_cache_.end();
+    }
+    bool HasWikiIcon(const std::string& stratagem_id) const {
+        return wiki_icon_cache_.find(stratagem_id) != wiki_icon_cache_.end();
+    }
     int InGameIconCount() const { return static_cast<int>(icon_cache_.size()); }
     int WikiIconCount() const { return static_cast<int>(wiki_icon_cache_.size()); }
 

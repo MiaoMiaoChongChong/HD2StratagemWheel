@@ -1,0 +1,52 @@
+name: CI Build & Regression Tests
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate modular UI JavaScript syntax
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path ui\js\*.js -File
+          if (-not $files) { throw "No UI JS modules found under ui/js/" }
+          foreach ($f in $files) {
+            Write-Host "[js-check] $($f.Name)"
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Release (MSVC + Ninja)
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Config Release
+
+      - name: Run Regression Test Suite
+        shell: pwsh
+        run: |
+          .\build\HD2RegressionTests.exe
+
+      - name: Run Headless Smoke Check
+        shell: pwsh
+        run: |
+          .\build\HD2StratagemWheel.exe --smoke
+
+  asan-tests:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & Run Regression Suite with MSVC AddressSanitizer
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Asan

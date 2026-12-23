@@ -25,13 +25,17 @@ public:
     SettingsWindow(const SettingsWindow&) = delete;
     SettingsWindow& operator=(const SettingsWindow&) = delete;
 
+    static constexpr wchar_t kUiVirtualHost[] = L"hd2-ui.local";
+    static constexpr wchar_t kDataVirtualHost[] = L"hd2-data.local";
+
     bool Initialize(HINSTANCE hinst,
                     HICON icon,
                     const std::filesystem::path& html_path,
                     MessageHandler on_web_message,
                     TrayForwarder on_tray_or_cmd,
                     std::string& err_out,
-                    const std::wstring& initial_title = L"HD2 战备轮盘助手 — 设置面板");
+                    const std::wstring& initial_title = L"HD2 战备轮盘助手 — 设置面板",
+                    const std::filesystem::path& data_dir = {});
 
     void SetTitle(const std::wstring& title);
     void ShowAndFocus();
@@ -59,6 +63,9 @@ private:
     bool class_registered_ = false;
     bool webview_error_shown_ = false;
     std::filesystem::path html_path_;
+    std::filesystem::path ui_dir_;
+    std::filesystem::path data_dir_;
+    bool virtual_host_mapped_ = false;
     MessageHandler on_web_message_;
     TrayForwarder on_tray_or_cmd_;
 
@@ -66,6 +73,7 @@ private:
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     EventRegistrationToken web_msg_token_{};
+    EventRegistrationToken nav_starting_token_{};
     EventRegistrationToken nav_completed_token_{};
     EventRegistrationToken process_failed_token_{};
     uint64_t last_process_recovery_tick_ = 0;

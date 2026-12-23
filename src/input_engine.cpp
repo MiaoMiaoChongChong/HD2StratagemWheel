@@ -21,6 +21,8 @@ constexpr UINT kWmCrosshairToggle = WM_APP + 14;
 constexpr UINT kWmRepeatLast = WM_APP + 15;
 constexpr UINT kWmLoadoutEquip = WM_APP + 16;
 constexpr UINT kWmMacroDone = WM_APP + 17;
+constexpr UINT kWmPickerKey = WM_APP + 19;
+constexpr UINT kWmAutoEquipUserCancel = WM_APP + 20;
 
 constexpr uint64_t kConfirmUpSwallowTimeoutMs = 2000u;
 constexpr uint64_t kLlRawConfirmDedupMs = 50u;
@@ -338,6 +340,8 @@ void InputEngine::HookThreadLoop(const std::function<void(bool ok, std::string e
 
 void InputEngine::Shutdown() {
     SetWheelConfirmGate(false, TriggerMode::ReleaseOpenKey, 0, 0);
+    SetLoadoutPickerGate(false, 0);
+    SetAutoEquipCancelGate(false, 0, 0);
 
     // 1. Stop & join the dedicated hook thread FIRST so both LL hooks are unhooked cleanly
     //    before tearing down worker state or destroying msg_hwnd_.
@@ -448,6 +452,7 @@ void InputEngine::ResetTransientKeyStates() {
         physical_wasd_down_[i].store(false, std::memory_order_release);
     }
     swallowed_custom_confirm_vk_.store(0, std::memory_order_release);
+    swallowed_picker_vk_.store(0, std::memory_order_release);
     swallowed_mouse_confirm_btn_.store(0, std::memory_order_release);
     last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
 }
@@ -467,6 +472,34 @@ void InputEngine::SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom
         wheel_gate_deadline_ms_.store(0, std::memory_order_release);
         wheel_trigger_mode_.store(static_cast<int>(mode), std::memory_order_relaxed);
         wheel_custom_vk_.store(custom_vk, std::memory_order_relaxed);
+    }
+}
+
+void InputEngine::SetLoadoutPickerGate(bool active, uint64_t max_duration_ms) {
+    if (active) {
+        const uint64_t clamped = std::min<uint64_t>(max_duration_ms, 25000);
+        picker_gate_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
+        picker_gate_active_.store(true, std::memory_order_release);
+    } else {
+        picker_gate_active_.store(false, std::memory_order_release);
+        picker_gate_deadline_ms_.store(0, std::memory_order_release);
+    }
+}
+
+void InputEngine::SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up, uint64_t max_duration_ms) {
+    if (active) {
+        UINT eff_ignore = ignore_vk_until_up;
+        if (eff_ignore != 0 && (::GetAsyncKeyState(static_cast<int>(eff_ignore)) & 0x8000) == 0) {
+            eff_ignore = 0;
+        }
+        const uint64_t clamped = std::min<uint64_t>(max_duration_ms, 120000);
+        auto_equip_ignore_vk_.store(eff_ignore, std::memory_order_release);
+        auto_equip_cancel_gate_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
+        auto_equip_cancel_gate_active_.store(true, std::memory_order_release);
+    } else {
+        auto_equip_cancel_gate_active_.store(false, std::memory_order_release);
+        auto_equip_cancel_gate_deadline_ms_.store(0, std::memory_order_release);
+        auto_equip_ignore_vk_.store(0, std::memory_order_release);
     }
 }
 
@@ -539,6 +572,14 @@ LRESULT CALLBACK InputEngine::MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         case kWmLoadoutEquip:
             if (self && self->cb_.on_loadout_equip_hotkey) self->cb_.on_loadout_equip_hotkey();
+            return 0;
+        case kWmPickerKey:
+            if (self && self->cb_.on_picker_key) self->cb_.on_picker_key(static_cast<UINT>(wp));
+            return 0;
+        case kWmAutoEquipUserCancel:
+            if (self && self->cb_.on_auto_equip_user_cancel) {
+                self->cb_.on_auto_equip_user_cancel(static_cast<AutoEquipUserCancelReason>(wp));
+            }
             return 0;
         case kWmCrosshairToggle:
             if (self && self->cb_.on_crosshair_toggle_hotkey) self->cb_.on_crosshair_toggle_hotkey();
@@ -701,6 +742,20 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
             bool is_down = false;
             bool is_up = false;
             if (DecodeMouseButtonMsg(wp, info->mouseData, btn_vk, is_down, is_up)) {
+                // Physical mouse right-click during Hellpod auto-equip cancels immediately
+                // (moving the mouse or clicking LMB never cancels).
+                if (is_down && btn_vk == VK_RBUTTON &&
+                    self->auto_equip_cancel_gate_active_.load(std::memory_order_acquire)) {
+                    if (GetTickCount64() < self->auto_equip_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                        if (self->auto_equip_cancel_gate_active_.exchange(false, std::memory_order_acq_rel)) {
+                            PostMessageW(self->msg_hwnd_, kWmAutoEquipUserCancel,
+                                         static_cast<WPARAM>(AutoEquipUserCancelReason::RightClick), 0);
+                        }
+                    } else {
+                        self->auto_equip_cancel_gate_active_.store(false, std::memory_order_release);
+                    }
+                }
+
                 // Swallow the paired button-up of a swallowed confirm click even after
                 // wheel_gate_active_ has been disarmed (with 2000ms safety timeout).
                 if (is_up) {
@@ -771,14 +826,72 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
             const bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
             const UINT vk = info->vkCode;
 
-            // Swallow the paired KEYUP of a swallowed custom confirm key even after
-            // CloseWheel() has already disarmed wheel_gate_active_ (with 2000ms safety timeout).
+            // Swallow the paired KEYUP of a swallowed custom confirm key or picker nav key even after
+            // CloseWheel()/CloseLoadoutPicker() has disarmed the gate (with 2000ms safety timeout).
             if (is_up) {
+                const UINT ign_ae = self->auto_equip_ignore_vk_.load(std::memory_order_acquire);
+                if (ign_ae != 0 && MatchesVk(vk, ign_ae)) {
+                    self->auto_equip_ignore_vk_.store(0, std::memory_order_release);
+                }
                 const UINT sw_vk = self->swallowed_custom_confirm_vk_.load(std::memory_order_acquire);
                 if (sw_vk != 0 && vk == sw_vk) {
                     const uint64_t sw_tick = self->swallowed_custom_confirm_tick_ms_.load(std::memory_order_acquire);
                     self->swallowed_custom_confirm_vk_.store(0, std::memory_order_release);
                     if (WithinMs(GetTickCount64(), sw_tick, kConfirmUpSwallowTimeoutMs)) {
+                        return 1;
+                    }
+                }
+                const UINT sw_pk = self->swallowed_picker_vk_.load(std::memory_order_acquire);
+                if (sw_pk != 0 && vk == sw_pk) {
+                    const uint64_t sw_tick = self->swallowed_picker_tick_ms_.load(std::memory_order_acquire);
+                    self->swallowed_picker_vk_.store(0, std::memory_order_release);
+                    if (WithinMs(GetTickCount64(), sw_tick, kConfirmUpSwallowTimeoutMs)) {
+                        return 1;
+                    }
+                }
+            }
+
+            // While Hellpod auto-equip is running, any non-injected physical keyboard press cancels immediately
+            // (ignoring key-repeats of the key that launched auto-equip until it is released).
+            if (self->auto_equip_cancel_gate_active_.load(std::memory_order_acquire)) {
+                if (GetTickCount64() < self->auto_equip_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                    const UINT ign = self->auto_equip_ignore_vk_.load(std::memory_order_acquire);
+                    if (is_up && ign != 0 && MatchesVk(vk, ign)) {
+                        self->auto_equip_ignore_vk_.store(0, std::memory_order_release);
+                    } else if (is_down && !(ign != 0 && MatchesVk(vk, ign))) {
+                        if (self->auto_equip_cancel_gate_active_.exchange(false, std::memory_order_acq_rel)) {
+                            const auto reason = (vk == VK_ESCAPE)
+                                                    ? AutoEquipUserCancelReason::Escape
+                                                    : AutoEquipUserCancelReason::Keyboard;
+                            PostMessageW(self->msg_hwnd_, kWmAutoEquipUserCancel,
+                                         static_cast<WPARAM>(reason), 0);
+                            // If this key is also the auto-equip hotkey (e.g. F9), consume edge so we don't double-toggle.
+                            const UINT equip_vk = self->loadout_equip_vk_.load(std::memory_order_relaxed);
+                            if (MatchesVk(vk, equip_vk)) {
+                                self->loadout_equip_down_.store(true, std::memory_order_release);
+                            }
+                            return CallNextHookEx(nullptr, code, wp, lp);
+                        }
+                    }
+                } else {
+                    self->auto_equip_cancel_gate_active_.store(false, std::memory_order_release);
+                }
+            }
+
+            // While the in-game Loadout Quick-Pick overlay is open, swallow navigation/confirm/cancel keys
+            // (1-9, Numpad 1-9, Up/Down, PageUp/PageDown, Enter/Space, Esc) so they never switch weapons or open pause menu.
+            if (is_down && self->picker_gate_active_.load(std::memory_order_acquire)) {
+                const uint64_t now = GetTickCount64();
+                if (now < self->picker_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                    const bool is_picker_nav =
+                        vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE ||
+                        vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT ||
+                        (vk >= '1' && vk <= '9') ||
+                        (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9);
+                    if (is_picker_nav) {
+                        self->swallowed_picker_tick_ms_.store(now, std::memory_order_release);
+                        self->swallowed_picker_vk_.store(vk, std::memory_order_release);
+                        PostMessageW(self->msg_hwnd_, kWmPickerKey, static_cast<WPARAM>(vk), 0);
                         return 1;
                     }
                 }
@@ -837,7 +950,7 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                         self->loadout_key_down_.store(false, std::memory_order_release);
                     }
                 }
-                // Hellpod loadout auto-equip hotkey (default F9, clearable)
+                // Hellpod loadout auto-equip / quick-pick hotkey (default F9, clearable)
                 const UINT equip_vk = self->loadout_equip_vk_.load(std::memory_order_relaxed);
                 if (MatchesVk(vk, equip_vk)) {
                     if (is_down) {
