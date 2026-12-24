@@ -108,6 +108,8 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_sector_en_compact_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_badge_en_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_cd_timer_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_cd_timer_compact_;
 
     // Reusable D2D brushes, cached active wedge & icon bitmap cache (avoids per-frame COM allocations during 40Hz mouse sweep).
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br_disc_;

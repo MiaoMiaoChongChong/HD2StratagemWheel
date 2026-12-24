@@ -1992,6 +1992,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 item.fuzzy_repaired = cr.bm.fuzzy_repaired;
                 item.unknown_new = false;
                 res.items.push_back(std::move(item));
+                res.item_row_cys.push_back(cr.refined_cy);
                 verified_row_cys.push_back(cr.refined_cy);
             } else if (cr.raw_slots.size() >= 3 && !using_fallback_grid &&
                        !cr.orig_any_shadow && cr.orig_all_strong && cr.orig_min_sc >= 0.75f) {
@@ -2005,6 +2006,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 item.db_verified = false;
                 item.unknown_new = true;
                 res.items.push_back(std::move(item));
+                res.item_row_cys.push_back(cr.refined_cy);
                 verified_row_cys.push_back(cr.refined_cy);
             }
         } else {
@@ -2041,6 +2043,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             item.db_verified = false;
             item.unknown_new = true;
             res.items.push_back(std::move(item));
+            res.item_row_cys.push_back(cr.refined_cy);
             verified_row_cys.push_back(cr.refined_cy);
         }
     }
@@ -2059,6 +2062,32 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         last_grid_.col0_cx = col0_cx;
         last_grid_.anchor_y = verified_row_cys.front();
         last_grid_.ref_core_cmin = ref_core_cmin;
+    }
+
+    // Export grid geometry for Phase-2 async cooldown calibration (including all-cooldown fallback frames
+    // when a fresh same-resolution grid is available).
+    if (!any_shifted_left && !verified_row_cys.empty()) {
+        res.grid.valid = true;
+        res.grid.used_fallback_grid = using_fallback_grid;
+        res.grid.ds = ds;
+        res.grid.eff_w = eff_screen_w;
+        res.grid.eff_h = eff_screen_h;
+        res.grid.med_side = med_side;
+        res.grid.pitch_x = pitch_x;
+        res.grid.pitch_y = pitch_y;
+        res.grid.col0_cx = col0_cx;
+        res.grid.anchor_y = verified_row_cys.front();
+    } else if (!any_shifted_left && has_same_res_grid) {
+        res.grid.valid = true;
+        res.grid.used_fallback_grid = true;
+        res.grid.ds = ds;
+        res.grid.eff_w = eff_screen_w;
+        res.grid.eff_h = eff_screen_h;
+        res.grid.med_side = last_grid_.med_side;
+        res.grid.pitch_x = last_grid_.pitch_x;
+        res.grid.pitch_y = last_grid_.pitch_y;
+        res.grid.col0_cx = last_grid_.col0_cx;
+        res.grid.anchor_y = last_grid_.anchor_y;
     }
 
     res.elapsed_ms = std::chrono::duration<double, std::milli>(

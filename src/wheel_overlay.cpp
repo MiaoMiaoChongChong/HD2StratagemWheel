@@ -16,6 +16,15 @@ std::wstring TruncateWide(const std::wstring& s, size_t max_chars) {
     return s.substr(0, max_chars - 1) + L"…";
 }
 
+std::wstring FormatCooldownMmSsW(int sec, bool estimated) {
+    const int s_clamped = std::max(0, sec);
+    const int mins = s_clamped / 60;
+    const int rem = s_clamped % 60;
+    wchar_t buf[24];
+    std::swprintf(buf, _countof(buf), estimated ? L"~%d:%02d" : L"%d:%02d", mins, rem);
+    return buf;
+}
+
 }  // namespace
 
 WheelOverlay::~WheelOverlay() {
@@ -93,7 +102,9 @@ bool WheelOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
         !make_fmt(L"Segoe UI", L"en-US", 10.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, 11.4f, font_sector_en_) ||
         !make_fmt(L"Segoe UI", L"en-US", 9.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, 10.2f, font_sector_en_compact_) ||
         !make_fmt(L"Microsoft YaHei UI", L"zh-CN", 12.0f, DWRITE_FONT_WEIGHT_NORMAL, false, 0.0f, font_badge_) ||
-        !make_fmt(L"Segoe UI", L"en-US", 11.8f, DWRITE_FONT_WEIGHT_NORMAL, false, 0.0f, font_badge_en_)) {
+        !make_fmt(L"Segoe UI", L"en-US", 11.8f, DWRITE_FONT_WEIGHT_NORMAL, false, 0.0f, font_badge_en_) ||
+        !make_fmt(L"Segoe UI", L"en-US", 13.5f, DWRITE_FONT_WEIGHT_BOLD, false, 13.5f, font_cd_timer_) ||
+        !make_fmt(L"Segoe UI", L"en-US", 11.0f, DWRITE_FONT_WEIGHT_BOLD, false, 11.2f, font_cd_timer_compact_)) {
         err_out = "CreateTextFormat failed";
         return false;
     }
@@ -728,8 +739,73 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                 }
 
                 if (cd) {
-                    const wchar_t* cd_lbl = is_en ? L"CD" : L"冷却";
-                    rt_->DrawTextW(cd_lbl, static_cast<UINT32>(wcslen(cd_lbl)), badge_fmt, icon_rc, br_sub_.Get());
+                    // Lightweight outer-rim cooldown progress arc along this sector's perimeter.
+                    const bool has_arc =
+                        (item.cooldown_kind == CooldownStateKind::CooldownCalibrated ||
+                         item.cooldown_kind == CooldownStateKind::CooldownEstimated ||
+                         item.cooldown_kind == CooldownStateKind::InboundOrActive) &&
+                        item.cooldown_progress > 0.01f;
+                    if (has_arc) {
+                        const float arc_r = outer_r - 5.0f;
+                        const float pad_rad = (n == 1) ? 0.04f : std::min(0.06f, static_cast<float>(span * 0.10));
+                        const float full_start = static_cast<float>(mid - span * 0.5) + pad_rad;
+                        const float avail_sweep = std::max(0.04f, static_cast<float>(span) - 2.0f * pad_rad);
+                        const float prog = std::clamp(item.cooldown_progress, 0.0f, 1.0f);
+
+                        if (auto track_geo = BuildStaticArcGeometry(cx, cy, arc_r, full_start, avail_sweep)) {
+                            br_fill_->SetColor(D2D1::ColorF(0.60f, 0.66f, 0.75f, 0.18f * alpha));
+                            rt_->DrawGeometry(track_geo.Get(), br_fill_.Get(), 2.6f, stroke_style_round_.Get());
+                        }
+                        const float prog_sweep = avail_sweep * prog;
+                        if (prog_sweep >= 0.025f) {
+                            if (auto prog_geo = BuildStaticArcGeometry(cx, cy, arc_r, full_start, prog_sweep)) {
+                                if (item.cooldown_kind == CooldownStateKind::InboundOrActive) {
+                                    br_fill_->SetColor(D2D1::ColorF(0.28f, 0.88f, 1.00f, 0.86f * alpha));
+                                } else if (item.cooldown_kind == CooldownStateKind::CooldownCalibrated) {
+                                    br_fill_->SetColor(CategoryAccent(item.color, 0.82f * alpha));
+                                } else {
+                                    br_fill_->SetColor(CategoryAccent(item.color, 0.45f * alpha));
+                                }
+                                rt_->DrawGeometry(prog_geo.Get(), br_fill_.Get(), 3.2f, stroke_style_round_.Get());
+                            }
+                        }
+                    }
+
+                    IDWriteTextFormat* cd_timer_fmt =
+                        (n >= 9) ? font_cd_timer_compact_.Get() : font_cd_timer_.Get();
+                    std::wstring cd_lbl;
+                    IDWriteTextFormat* lbl_fmt = badge_fmt;
+                    ID2D1SolidColorBrush* cd_lbl_br = br_sub_.Get();
+                    if (item.cooldown_kind == CooldownStateKind::CooldownCalibrated &&
+                        item.cooldown_remaining_sec >= 0) {
+                        cd_lbl = FormatCooldownMmSsW(item.cooldown_remaining_sec, false);
+                        lbl_fmt = cd_timer_fmt;
+                        cd_lbl_br = br_text_.Get();
+                    } else if (item.cooldown_kind == CooldownStateKind::CooldownEstimated &&
+                               item.cooldown_remaining_sec > 0) {
+                        cd_lbl = FormatCooldownMmSsW(item.cooldown_remaining_sec, true);
+                        lbl_fmt = cd_timer_fmt;
+                        cd_lbl_br = br_sub_.Get();
+                    } else if (item.cooldown_kind == CooldownStateKind::InboundOrActive) {
+                        br_fill_->SetColor(D2D1::ColorF(0.32f, 0.90f, 1.00f, 0.95f * alpha));
+                        cd_lbl_br = br_fill_.Get();
+                        if (item.cooldown_remaining_sec > 0) {
+                            cd_lbl = (n >= 9)
+                                         ? FormatCooldownMmSsW(item.cooldown_remaining_sec, false)
+                                         : ((is_en ? L"IN\n" : L"部署\n") +
+                                            FormatCooldownMmSsW(item.cooldown_remaining_sec, false));
+                            lbl_fmt = (n >= 9) ? cd_timer_fmt : font_cd_timer_compact_.Get();
+                        } else {
+                            cd_lbl = is_en ? L"ACTIVE" : L"部署中";
+                            lbl_fmt = (n >= 9) ? font_cd_timer_compact_.Get() : badge_fmt;
+                        }
+                    } else if (item.cooldown_kind == CooldownStateKind::Depleted) {
+                        cd_lbl = is_en ? L"EMPTY" : L"已耗尽";
+                    } else {
+                        cd_lbl = is_en ? L"CD" : L"冷却";
+                    }
+                    rt_->DrawTextW(cd_lbl.c_str(), static_cast<UINT32>(cd_lbl.size()),
+                                   lbl_fmt, icon_rc, cd_lbl_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
 
                 const std::wstring raw_name = Utf8ToWide(item.LocalizedName(state.language));
@@ -899,13 +975,40 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
             if (IsWheelItemBlockedByCooldown(sel)) {
                 rt_->DrawTextW(name_w.c_str(), static_cast<UINT32>(name_w.size()), center_title_fmt,
                                title_rc, br_sub_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                const wchar_t* cd_msg = is_en ? L"On Cooldown" : L"冷却中 / 不可用";
-                rt_->DrawTextW(cd_msg, static_cast<UINT32>(wcslen(cd_msg)),
-                               is_en ? font_sector_en_.Get() : font_sector_.Get(),
-                               D2D1::RectF(cx - 84.0f, cy - 4.0f, cx + 84.0f, cy + 28.0f), br_sub_.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+                std::wstring cd_msg;
                 const wchar_t* cd_sub = is_en ? L"Slot pinned" : L"固定扇区占位";
+                ID2D1SolidColorBrush* msg_br = br_sub_.Get();
                 ID2D1SolidColorBrush* sub_br = br_sub_.Get();
+
+                if (sel.cooldown_kind == CooldownStateKind::CooldownCalibrated &&
+                    sel.cooldown_remaining_sec >= 0) {
+                    cd_msg = (is_en ? L"CD " : L"冷却 ") + FormatCooldownMmSsW(sel.cooldown_remaining_sec, false);
+                    cd_sub = is_en ? L"HUD Calibrated" : L"HUD 实时校准";
+                    msg_br = br_text_.Get();
+                } else if (sel.cooldown_kind == CooldownStateKind::CooldownEstimated &&
+                           sel.cooldown_remaining_sec > 0) {
+                    cd_msg = (is_en ? L"CD " : L"冷却 ") + FormatCooldownMmSsW(sel.cooldown_remaining_sec, true);
+                    cd_sub = is_en ? L"Est · Pending Sync" : L"本地估算 · 待校准";
+                } else if (sel.cooldown_kind == CooldownStateKind::InboundOrActive) {
+                    cd_msg = (sel.cooldown_remaining_sec > 0)
+                                 ? ((is_en ? L"Inbound " : L"部署中 ") +
+                                    FormatCooldownMmSsW(sel.cooldown_remaining_sec, false))
+                                 : (is_en ? L"Deploying / Active" : L"正在部署 / 生效中");
+                    cd_sub = is_en ? L"Awaiting Cooldown" : L"等待进入冷却";
+                    br_fill_->SetColor(D2D1::ColorF(0.32f, 0.90f, 1.00f, 0.96f * alpha));
+                    msg_br = br_fill_.Get();
+                } else if (sel.cooldown_kind == CooldownStateKind::Depleted) {
+                    cd_msg = is_en ? L"Uses Depleted" : L"次数已耗尽";
+                    cd_sub = is_en ? L"Unavailable" : L"本局不可用";
+                } else {
+                    cd_msg = is_en ? L"On Cooldown" : L"冷却中 / 不可用";
+                }
+
+                rt_->DrawTextW(cd_msg.c_str(), static_cast<UINT32>(cd_msg.size()),
+                               is_en ? font_sector_en_.Get() : font_sector_.Get(),
+                               D2D1::RectF(cx - 84.0f, cy - 4.0f, cx + 84.0f, cy + 28.0f), msg_br,
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 if (is_scanning) {
                     cd_sub = is_en ? L"Cached · Scanning" : L"缓存冷却 · 识别中";
                     br_sync_->SetColor(make_sync_color(0.95f * alpha));
@@ -1111,6 +1214,8 @@ void WheelOverlay::Shutdown() {
     font_sector_en_compact_.Reset();
     font_badge_.Reset();
     font_badge_en_.Reset();
+    font_cd_timer_.Reset();
+    font_cd_timer_compact_.Reset();
     dwrite_factory_.Reset();
     d2d_factory_.Reset();
     if (hwnd_) {

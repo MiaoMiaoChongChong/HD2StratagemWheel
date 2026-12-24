@@ -19,6 +19,19 @@ struct HudDebugBlob {
     float margin = 0.0f;
 };
 
+struct HudGridInfo {
+    bool valid = false;
+    bool used_fallback_grid = false;
+    int ds = 1;            // Working downsample factor (2 on >=1800p, 1 otherwise)
+    int eff_w = 0;         // full_screen_w / ds
+    int eff_h = 0;         // full_screen_h / ds
+    float med_side = 0.0f; // Arrow height in working-res pixels
+    float pitch_x = 0.0f;  // Horizontal arrow pitch (working-res pixels)
+    float pitch_y = 0.0f;  // Vertical row pitch (working-res pixels)
+    float col0_cx = 0.0f;  // Column-0 arrow center X (working-res pixels)
+    float anchor_y = 0.0f; // Reference ready-row center Y (working-res pixels)
+};
+
 struct HudRecognitionResult {
     bool ok = false;
     bool auto_disruptor_detected = false;  // True ONLY when this frame itself shows fresh scramble/color-conflict evidence
@@ -34,8 +47,10 @@ struct HudRecognitionResult {
     int p50_lum = 0;
     int p90_lum = 0;
     int p99_lum = 0;
+    HudGridInfo grid{};
     std::vector<HudDebugBlob> debug_blobs;
-    std::vector<WheelItem> items;  // Top-to-bottom ordered currently callable stratagems
+    std::vector<WheelItem> items;       // Top-to-bottom ordered currently callable stratagems
+    std::vector<float> item_row_cys;    // Parallel to items: refined working-res Y center per ready row
 };
 
 class HudStratagemRecognizer {

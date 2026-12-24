@@ -16,6 +16,7 @@ add_executable(HD2StratagemWheel WIN32
     src/stratagem_db.cpp
     src/capture.cpp
     src/hud_recognizer.cpp
+    src/hud_cooldown_reader.cpp
     src/loadout_recognizer.cpp
     src/loadout_auto_equip.cpp
     src/wheel_overlay.cpp
@@ -82,6 +83,7 @@ add_executable(HD2RegressionTests
     src/stratagem_db.cpp
     src/capture.cpp
     src/hud_recognizer.cpp
+    src/hud_cooldown_reader.cpp
     src/loadout_recognizer.cpp
     src/loadout_auto_equip.cpp
     src/loadout_picker_overlay.cpp

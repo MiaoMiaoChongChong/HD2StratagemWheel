@@ -349,8 +349,8 @@
         </div>
         <div class="row">
           <div class="row-label">
-            <div class="name"><span data-i18n="pinSectorsName">战局固定扇区角度（冷却灰显占位）</span><span style="color:var(--muted);font-weight:400;margin-left:6px;font-size:12px;">(<span data-i18n="pinnedCountPrefix">当前锁定 </span><span id="lblPinnedCount">0</span>)</span></div>
-            <div class="sub" data-i18n="pinSectorsSub">仅固定红/蓝/绿携带战备与增援/补给的角度，冷却时灰显不可选；地狱火/钻机/SEAF/飞鹰重装等一次性任务黄战备仍按实时出现与消失，绝不占格</div>
+            <div class="name"><span data-i18n="pinSectorsName">战局固定扇区角度（冷却倒计时 + 进度弧）</span><span style="color:var(--muted);font-weight:400;margin-left:6px;font-size:12px;">(<span data-i18n="pinnedCountPrefix">当前锁定 </span><span id="lblPinnedCount">0</span>)</span></div>
+            <div class="sub" data-i18n="pinSectorsSub">仅固定红/蓝/绿携带战备与增援/补给的角度，冷却时灰显并自动从 HUD 异步读秒校准倒计时与外缘进度弧（零呼叫延迟，自动区分部署中/真冷却/已耗尽，增援始终可选）；地狱火/钻机/SEAF/飞鹰重装等一次性任务黄战备仍按实时出现与消失，绝不占格</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
             <button class="btn" onclick="postNative({type:'reset_mission_pins'})" data-i18n="btnResetPins">重置本局</button>

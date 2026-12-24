@@ -105,6 +105,13 @@ std::deque<HudScanResponse> HudScanService::DrainHudResponses() {
     return out;
 }
 
+std::deque<HudCooldownScanResponse> HudScanService::DrainCooldownResponses() {
+    std::deque<HudCooldownScanResponse> out;
+    std::lock_guard<std::mutex> lk(hud_mtx_);
+    out.swap(completed_cooldown_resps_);
+    return out;
+}
+
 std::deque<LoadoutScanResponse> HudScanService::DrainLoadoutResponses() {
     std::deque<LoadoutScanResponse> out;
     std::lock_guard<std::mutex> lk(hud_mtx_);
@@ -240,6 +247,7 @@ void HudScanService::HudWorkerLoop() {
     RoMtaScope ro_mta;
     FastScreenCapturer worker_cap;
     HudStratagemRecognizer worker_rec;
+    HudCooldownReader worker_cd_reader;
     HANDLE wait_timer = CreateHudHighResWaitTimer();
 
     auto wait_until_capture_deadline = [&](uint64_t expected_session,
@@ -377,9 +385,28 @@ void HudScanService::HudWorkerLoop() {
         bool queue_debug = false;
         DebugCaptureJob dbg{};
 
+        bool run_phase2_cooldown = false;
+        HudGridInfo phase2_grid{};
+        std::vector<float> phase2_ready_cys;
+        std::vector<std::string> phase2_ready_ids;
+        std::vector<StratagemColor> phase2_ready_colors;
+
         if (resp.cap_ok && req.db) {
             resp.rec = worker_rec.Recognize(cap.image, cap.full_width, cap.full_height,
                                             *req.db, req.force_disruptor_mode);
+
+            if (req.read_cooldowns && !resp.rec.hud_sliding_in && !resp.rec.disruptor_detected &&
+                resp.rec.grid.valid && req.cooldown_candidates && !req.cooldown_candidates->empty()) {
+                run_phase2_cooldown = true;
+                phase2_grid = resp.rec.grid;
+                phase2_ready_cys = resp.rec.item_row_cys;
+                phase2_ready_ids.reserve(resp.rec.items.size());
+                phase2_ready_colors.reserve(resp.rec.items.size());
+                for (const auto& it : resp.rec.items) {
+                    phase2_ready_ids.push_back(it.stratagem_id);
+                    phase2_ready_colors.push_back(it.color);
+                }
+            }
 
             if (req.save_debug_capture) {
                 const uint64_t now_tick = ::GetTickCount64();
@@ -413,7 +440,6 @@ void HudScanService::HudWorkerLoop() {
                     dbg.p99_lum = resp.rec.p99_lum;
                     dbg.detected_arrow_blobs = resp.rec.detected_arrow_blobs;
                     dbg.candidate_rows = resp.rec.candidate_rows;
-                    dbg.image = std::move(cap.image);
                     dbg.debug_blobs = std::move(resp.rec.debug_blobs);
                     dbg.items.reserve(resp.rec.items.size());
                     for (const auto& it : resp.rec.items) {
@@ -434,7 +460,7 @@ void HudScanService::HudWorkerLoop() {
             }
         }
 
-        // Deliver recognition result to main thread FIRST (zero wait for PNG compression!).
+        // Phase 1: Deliver ready stratagems to main thread IMMEDIATELY (0ms added to stratagem callability!).
         {
             std::lock_guard<std::mutex> lk(hud_mtx_);
             completed_hud_resps_.push_back(std::move(resp));
@@ -443,7 +469,43 @@ void HudScanService::HudWorkerLoop() {
             ::PostMessageW(notify_.hwnd, notify_.wm_hud_scan_done, 0, 0);
         }
 
+        // Phase 2: Reuse the exact same captured ROI on the background worker to calibrate MM:SS cooldowns!
+        if (run_phase2_cooldown && !hud_stop_atomic_.load(std::memory_order_acquire)) {
+            std::vector<HudCooldownCandidate> active_cands;
+            active_cands.reserve(req.cooldown_candidates->size());
+            for (const auto& c : *req.cooldown_candidates) {
+                const bool already_ready = std::any_of(
+                    phase2_ready_ids.begin(), phase2_ready_ids.end(),
+                    [&](const std::string& rid) { return rid == c.stratagem_id; });
+                if (!already_ready) {
+                    active_cands.push_back(c);
+                }
+            }
+            if (!active_cands.empty()) {
+                static const std::unordered_map<std::string, int> kEmptySlots;
+                const auto& slots_map = req.known_hud_slots ? *req.known_hud_slots : kEmptySlots;
+                HudCooldownScanResponse cd_resp{};
+                cd_resp.wheel_session_id = req.wheel_session_id;
+                cd_resp.from_wheel_open = req.from_wheel_open;
+                cd_resp.capture_start_tick = cap_start_tick;
+                cd_resp.result = worker_cd_reader.Analyze(
+                    cap.image, phase2_grid,
+                    phase2_ready_cys, phase2_ready_ids, phase2_ready_colors,
+                    active_cands, slots_map);
+                if (cd_resp.result.ok && !cd_resp.result.rows.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(hud_mtx_);
+                        completed_cooldown_resps_.push_back(std::move(cd_resp));
+                    }
+                    if (notify_.hwnd && notify_.wm_hud_cooldown_done) {
+                        ::PostMessageW(notify_.hwnd, notify_.wm_hud_cooldown_done, 0, 0);
+                    }
+                }
+            }
+        }
+
         if (queue_debug) {
+            dbg.image = std::move(cap.image);
             EnqueueDebugCapture(std::move(dbg));
         }
     }

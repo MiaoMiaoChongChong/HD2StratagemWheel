@@ -4,6 +4,7 @@
 #include "crosshair_overlay.hpp"
 #include "gamepad_engine.hpp"
 #include "hd2_settings.hpp"
+#include "hud_cooldown_reader.hpp"
 #include "hud_recognizer.hpp"
 #include "hud_scan_service.hpp"
 #include "input_engine.hpp"
@@ -56,6 +57,7 @@ constexpr UINT kWmUpdateCheckDone = WM_APP + 70;
 constexpr UINT kWmUpdateProgress = WM_APP + 71;
 constexpr UINT kWmUpdateStageDone = WM_APP + 72;
 constexpr UINT kWmIconSaved = WM_APP + 73;
+constexpr UINT kWmHudCooldownDone = WM_APP + 74;
 constexpr UINT_PTR kTimerMainTick = 1;
 constexpr UINT_PTR kTimerHudPoll = 2;
 
@@ -225,8 +227,16 @@ public:
     std::vector<hd2::WheelItem> mission_pinned_items;
     uint64_t cached_hud_tick = 0;
     uint64_t mission_pinned_tick = 0;
+    hd2::StratagemCooldownTracker cooldown_tracker;
+    uint64_t last_cd_render_sec_bucket = 0;
+    struct CachedCurtainIconFeats {
+        int count = 0;
+        std::array<std::array<float, 16 * 16>, 2> feats{};
+    };
+    std::unordered_map<std::string, CachedCurtainIconFeats> curtain_icon_feat_cache;
 
     std::vector<hd2::Direction> last_called_code;
+    std::string last_called_id;
     std::string last_called_name_zh;
     std::string last_called_name_en;
 
@@ -296,6 +306,7 @@ public:
         hd2::HudScanServiceNotify notify{};
         notify.hwnd = settings_wnd.Handle();
         notify.wm_hud_scan_done = kWmHudScanDone;
+        notify.wm_hud_cooldown_done = kWmHudCooldownDone;
         notify.wm_loadout_scan_done = kWmLoadoutScanDone;
         notify.wm_debug_save_done = kWmDebugSaveDone;
         notify.wm_icon_saved = kWmIconSaved;
@@ -554,6 +565,12 @@ public:
         req.roi_h = roi_h;
         req.hud_settle_delay_ms = cfg.hud_settle_delay_ms;
         req.db = db_snapshot;
+        if (cfg.pin_mission_sectors && !req.force_disruptor_mode) {
+            req.read_cooldowns = true;
+            req.cooldown_candidates = BuildCooldownCandidatesSnapshot();
+            req.known_hud_slots = std::make_shared<std::unordered_map<std::string, int>>(
+                cooldown_tracker.KnownHudSlots());
+        }
 
         if (from_wheel_open) {
             ++hud_scan_attempts;
@@ -732,10 +749,36 @@ public:
             if (added_any_icon) {
                 // Invalidate snapshot lazily; F8 scan / F9 auto-equip rebuilds it on demand without blocking the UI thread.
                 loadout_snapshot.reset();
+                curtain_icon_feat_cache.clear();
             }
 
             if (cfg.pin_mission_sectors && !in_disruptor) {
-                cached_hud_items = MergePinnedMissionItems(resp.rec.items, now);
+                // Detect if MergePinnedMissionItems resets the mission pin list (new mission loadout / idle timeout)
+                // so cooldown timers and relative HUD slot memory reset in lockstep.
+                std::vector<std::string> prev_non_yellow_pins;
+                for (const auto& p : mission_pinned_items) {
+                    if (p.color != hd2::StratagemColor::Yellow && !p.stratagem_id.empty()) {
+                        prev_non_yellow_pins.push_back(p.stratagem_id);
+                    }
+                }
+                const auto live_items_copy = resp.rec.items;
+                cached_hud_items = MergePinnedMissionItems(live_items_copy, now);
+                if (prev_non_yellow_pins.size() >= 2) {
+                    bool any_kept = false;
+                    for (const auto& old_id : prev_non_yellow_pins) {
+                        if (std::any_of(mission_pinned_items.begin(), mission_pinned_items.end(),
+                                        [&](const hd2::WheelItem& p) { return p.stratagem_id == old_id; })) {
+                            any_kept = true;
+                            break;
+                        }
+                    }
+                    if (!any_kept) {
+                        cooldown_tracker.Clear();
+                    }
+                }
+                cooldown_tracker.OnHudReadyItems(live_items_copy, resp.rec.item_row_cys, resp.rec.grid,
+                                                 mission_pinned_items, db, now);
+                cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
             } else {
                 cached_hud_items = std::move(resp.rec.items);
             }
@@ -807,9 +850,204 @@ public:
         }
     }
 
+    std::shared_ptr<const std::vector<hd2::HudCooldownCandidate>> BuildCooldownCandidatesSnapshot() {
+        auto cands = std::make_shared<std::vector<hd2::HudCooldownCandidate>>();
+        const auto& slots_map = cooldown_tracker.KnownHudSlots();
+
+        auto fill_feats = [&](const std::string& id, hd2::HudCooldownCandidate& c) {
+            auto cit = curtain_icon_feat_cache.find(id);
+            if (cit == curtain_icon_feat_cache.end()) {
+                CachedCurtainIconFeats built{};
+                std::array<const hd2::BgraImage*, 2> imgs{};
+                const int n_imgs = loadout_rec.GetIconImages(id, imgs);
+                for (int i = 0; i < n_imgs && built.count < 2; ++i) {
+                    if (imgs[i] && !imgs[i]->Empty() &&
+                        hd2::HudCooldownReader::BuildCurtainIconFeature16(
+                            *imgs[i], 0.0f, 0.0f,
+                            static_cast<float>(imgs[i]->width), static_cast<float>(imgs[i]->height),
+                            built.feats[static_cast<size_t>(built.count)])) {
+                        ++built.count;
+                    }
+                }
+                cit = curtain_icon_feat_cache.emplace(id, std::move(built)).first;
+            }
+            c.feat_count = cit->second.count;
+            c.feats = cit->second.feats;
+        };
+
+        auto add_candidate = [&](const std::string& id, hd2::StratagemColor color, bool preloaded_only) {
+            if (id.empty() || id == "reinforce") return;
+            for (const auto& existing : *cands) {
+                if (existing.stratagem_id == id) return;
+            }
+            hd2::HudCooldownCandidate c{};
+            c.stratagem_id = id;
+            c.color = color;
+            c.is_preloaded_only = preloaded_only;
+            if (const auto* dbe = db.FindById(id)) {
+                c.base_cooldown_sec = hd2::ParseCooldownSeconds(dbe->cooldown);
+                if (c.color == hd2::StratagemColor::Unknown) c.color = dbe->color;
+            }
+            const auto sit = slots_map.find(id);
+            if (sit != slots_map.end()) {
+                c.has_last_hud_slot = true;
+                c.last_hud_slot = sit->second;
+            }
+            fill_feats(id, c);
+            cands->push_back(std::move(c));
+        };
+
+        // 1. All currently pinned mission stratagems (primary candidates).
+        for (const auto& p : mission_pinned_items) {
+            if (!p.db_verified || p.stratagem_id.empty()) continue;
+            add_candidate(p.stratagem_id, p.color, false);
+        }
+
+        // 2. Preloaded loadout_slots (A/B/C/D) + universal Resupply as verified-on-sight candidates:
+        //    only promoted if the live HUD displays a high-confidence matching cooldown/inbound icon (zero ghosts!).
+        add_candidate("resupply", hd2::StratagemColor::Yellow, true);
+        for (const auto& lid : cfg.loadout_slots) {
+            if (lid.empty()) continue;
+            if (const auto* dbe = db.FindById(lid)) {
+                add_candidate(dbe->id, dbe->color, true);
+            }
+        }
+        return cands;
+    }
+
+    void FinishHudCooldownScanOnMainThread() {
+        std::deque<hd2::HudCooldownScanResponse> resps = scan_service.DrainCooldownResponses();
+        const uint64_t now = GetTickCount64();
+        if (!cfg.pin_mission_sectors || disruptor_state.IsStickyActive(now) ||
+            disruptor_state.cached_hud_is_disruptor) {
+            return;
+        }
+
+        bool any_changed = false;
+        bool layout_changed = false;
+        for (const auto& cd_resp : resps) {
+            if (!cd_resp.result.ok || cd_resp.result.rows.empty()) continue;
+
+            const auto promoted = cooldown_tracker.OnHudCooldownObservations(
+                cd_resp.result.rows, db, cd_resp.capture_start_tick, now);
+
+            int matched_cnt = 0;
+            for (const auto& r : cd_resp.result.rows) {
+                if (r.matched_stratagem_id.empty()) continue;
+                ++matched_cnt;
+                // Even if Phase 1 found 0 ready rows (all-cooldown screen), sync on_cooldown=true
+                // for any pinned stratagem Phase 2 confirmed as Cooldown / InboundOrActive / Depleted.
+                if (r.kind == hd2::HudRowTimerKind::Cooldown ||
+                    r.kind == hd2::HudRowTimerKind::InboundOrActive ||
+                    r.kind == hd2::HudRowTimerKind::Depleted) {
+                    auto mark_cd = [&](std::vector<hd2::WheelItem>& vec) {
+                        for (auto& it : vec) {
+                            if (it.stratagem_id == r.matched_stratagem_id && !hd2::IsCooldownExemptStratagem(it)) {
+                                it.on_cooldown = true;
+                            }
+                        }
+                    };
+                    mark_cd(mission_pinned_items);
+                    mark_cd(cached_hud_items);
+                    if (wheel_active && !wheel_preview_mode && !active_items_are_disruptor) {
+                        mark_cd(active_items);
+                    }
+                }
+            }
+            if (matched_cnt > 0) {
+                any_changed = true;
+                char diag[224];
+                std::snprintf(diag, sizeof(diag),
+                              "HUD cooldown phase2: rows=%zu matched=%d promoted=%zu rec=%.2fms",
+                              cd_resp.result.rows.size(), matched_cnt, promoted.size(),
+                              cd_resp.result.elapsed_ms);
+                AppendDiskLog(diag);
+            }
+
+            // Promote verified preloaded loadout_slots stratagems into mission_pinned_items (never ghosts!).
+            for (const auto& promo_id : promoted) {
+                if (mission_pinned_items.size() >= 12) break;
+                const bool exists = std::any_of(
+                    mission_pinned_items.begin(), mission_pinned_items.end(),
+                    [&](const hd2::WheelItem& p) { return p.stratagem_id == promo_id; });
+                if (exists) continue;
+                const auto* dbe = db.FindById(promo_id);
+                if (!dbe || dbe->code.empty()) continue;
+
+                hd2::WheelItem item{};
+                item.stratagem_id = dbe->id;
+                item.name_zh = dbe->name_zh;
+                item.name_en = dbe->name_en;
+                item.display_name = dbe->DisplayName(cfg.language);
+                item.code = dbe->code;
+                item.color = dbe->color;
+                item.db_verified = true;
+                item.on_cooldown = true;
+                if (const auto* cached_ic = loadout_rec.GetCachedIcon(dbe->id)) {
+                    item.icon = *cached_ic;
+                }
+                if (!hd2::IsPinnableMissionStratagem(item)) continue;
+
+                if (promo_id == "resupply") {
+                    // Keep Resupply near top (right after Reinforce if present).
+                    auto ins = mission_pinned_items.begin();
+                    if (ins != mission_pinned_items.end() && ins->stratagem_id == "reinforce") ++ins;
+                    mission_pinned_items.insert(ins, item);
+                } else {
+                    mission_pinned_items.push_back(item);
+                }
+                mission_pinned_tick = now;
+
+                // Keep cached_hud_items aligned (pinned items first, dynamic contextual yellows after).
+                const bool in_cache = std::any_of(
+                    cached_hud_items.begin(), cached_hud_items.end(),
+                    [&](const hd2::WheelItem& x) { return x.stratagem_id == promo_id; });
+                if (!in_cache) {
+                    if (promo_id == "resupply") {
+                        auto ins = cached_hud_items.begin();
+                        if (ins != cached_hud_items.end() && ins->stratagem_id == "reinforce") ++ins;
+                        cached_hud_items.insert(ins, std::move(item));
+                    } else {
+                        cached_hud_items.push_back(std::move(item));
+                    }
+                    cached_hud_tick = now;
+                }
+                layout_changed = true;
+                any_changed = true;
+            }
+        }
+
+        if (!any_changed) return;
+
+        cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
+
+        if (wheel_active && !wheel_preview_mode && !active_items_are_disruptor) {
+            if (layout_changed) {
+                const bool user_already_aiming = !active_items.empty() && (tracker.Evaluate().sector >= 0);
+                if (!user_already_aiming) {
+                    active_items = cached_hud_items;
+                    tracker.Configure(static_cast<int>(active_items.size()),
+                                      cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
+                } else {
+                    cooldown_tracker.ApplyToWheelItems(active_items, db, now);
+                    deferred_live_update = true;
+                    wheel_sync_state = hd2::WheelSyncState::UpdatePending;
+                }
+            } else {
+                cooldown_tracker.ApplyToWheelItems(active_items, db, now);
+            }
+            force_render = true;
+            dirty_render = true;
+            if (!wheel_hidden_for_scan) {
+                RenderWheel();
+            }
+        }
+    }
+
     void ResetMissionPins() {
         mission_pinned_items.clear();
         mission_pinned_tick = 0;
+        cooldown_tracker.Clear();
     }
 
     void ClearMissionHudCache() {
@@ -830,6 +1068,10 @@ public:
         }
         active_items = cached_hud_items;
         active_items_are_disruptor = disruptor_state.cached_hud_is_disruptor;
+        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
+            cfg.pin_mission_sectors && !active_items_are_disruptor) {
+            cooldown_tracker.ApplyToWheelItems(active_items, db, now);
+        }
         tracker.Configure(static_cast<int>(active_items.size()),
                           cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
         gp_last_valid_stick_tick = 0;
@@ -1151,6 +1393,11 @@ public:
         crosshair.ClearToTransparent();
 
         const bool was_shown = overlay.IsWindowShown();
+        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
+            cfg.pin_mission_sectors && !active_items_are_disruptor) {
+            cooldown_tracker.ApplyToWheelItems(active_items, db, wheel_opened_tick);
+            last_cd_render_sec_bucket = wheel_opened_tick / 1000ULL;
+        }
         tracker.Configure(static_cast<int>(active_items.size()), cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
         overlay.CenterOnMonitorOf(fg, cfg.wheel_scale);
 
@@ -1247,8 +1494,12 @@ public:
 
         if (valid_sel && !chosen.code.empty()) {
             last_called_code = chosen.code;
+            last_called_id = chosen.stratagem_id;
             last_called_name_zh = !chosen.name_zh.empty() ? chosen.name_zh : chosen.display_name;
             last_called_name_en = !chosen.name_en.empty() ? chosen.name_en : chosen.display_name;
+            if (!chosen.stratagem_id.empty()) {
+                cooldown_tracker.OnStratagemCalled(chosen.stratagem_id, now);
+            }
 
             const std::string chosen_name = chosen.LocalizedName(cfg.language);
             hd2::MacroJob job = MakeBaseMacroJob(chosen.code, chosen_name);
@@ -1304,8 +1555,10 @@ public:
         if (!e || e->code.empty()) return;
 
         last_called_code = e->code;
+        last_called_id = e->id;
         last_called_name_zh = !e->name_zh.empty() ? e->name_zh : e->name_en;
         last_called_name_en = !e->name_en.empty() ? e->name_en : e->name_zh;
+        cooldown_tracker.OnStratagemCalled(e->id, GetTickCount64());
 
         const std::string strat_name = e->DisplayName(cfg.language);
         hd2::MacroJob job = MakeBaseMacroJob(
@@ -1324,6 +1577,9 @@ public:
         if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
         if (!IsGameAllowed()) return;
         if (last_called_code.empty()) return;
+        if (!last_called_id.empty()) {
+            cooldown_tracker.OnStratagemCalled(last_called_id, GetTickCount64());
+        }
 
         const std::string name = IsEn() ? last_called_name_en : last_called_name_zh;
         hd2::MacroJob job = MakeBaseMacroJob(last_called_code, std::string(Tr("重呼:", "Repeat:")) + name);
@@ -1984,6 +2240,7 @@ public:
             overlay.ClearBitmapCache();
             loadout_picker.ClearBitmapCache();
             loadout_snapshot.reset();
+            curtain_icon_feat_cache.clear();
         }
 
         if (res.ok) {
@@ -3026,6 +3283,7 @@ public:
                 const int removed = scan_service.ClearIconCacheSafe(loadout_rec, icon_cache_dir, cached_icon_count);
                 ++ui_icon_version;
                 loadout_snapshot.reset();
+                curtain_icon_feat_cache.clear();
                 overlay.ClearBitmapCache();
                 loadout_picker.ClearBitmapCache();
                 ClearMissionHudCache();
@@ -3285,6 +3543,27 @@ public:
                         dirty_render = true;
                     } else if ((now - last_render_tick) >= 24u) {
                         anim_needs_render = true;
+                    }
+                }
+
+                // 1Hz live countdown refresh while wheel stays open and at least one pinned sector is cooling down.
+                if (!wheel_preview_mode && cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
+                    cfg.pin_mission_sectors && !active_items_are_disruptor) {
+                    const uint64_t sec_bucket = now / 1000ULL;
+                    if (sec_bucket != last_cd_render_sec_bucket) {
+                        last_cd_render_sec_bucket = sec_bucket;
+                        bool any_cd_before = false;
+                        for (const auto& it : active_items) {
+                            if (it.cooldown_remaining_sec > 0) {
+                                any_cd_before = true;
+                                break;
+                            }
+                        }
+                        const bool any_cd_now = cooldown_tracker.ApplyToWheelItems(active_items, db, now);
+                        if (any_cd_before || any_cd_now) {
+                            force_render = true;
+                            dirty_render = true;
+                        }
                     }
                 }
 
@@ -3702,6 +3981,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             app.FinishWikiSyncOnMainThread();
         } else if (msg == kWmHudScanDone) {
             app.FinishHudScanOnMainThread();
+        } else if (msg == kWmHudCooldownDone) {
+            app.FinishHudCooldownScanOnMainThread();
         } else if (msg == kWmDebugSaveDone) {
             app.FinishDebugSaveOnMainThread();
         } else if (msg == kWmLoadoutScanDone) {

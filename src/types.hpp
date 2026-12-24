@@ -285,6 +285,41 @@ struct AppConfig {
     std::vector<ConfigProfile> profiles;
 };
 
+enum class CooldownStateKind : uint8_t {
+    Ready = 0,
+    CalledPending = 1,      // Recently called via wheel/hotkey; awaiting throw/HUD confirmation
+    InboundOrActive = 2,    // Arriving / activating / barrage firing (bright name on HUD)
+    CooldownCalibrated = 3, // HUD MM:SS calibrated exact countdown
+    CooldownEstimated = 4,  // Fallback estimate from stratagems.json cooldown
+    Depleted = 5,           // Exhausted uses (e.g. 0/3 Orbital Laser / 0/2 Exosuit)
+};
+
+inline int ParseCooldownSeconds(std::string_view s) noexcept {
+    if (s.empty()) return 0;
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') return 0;
+    double val = 0.0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        val = val * 10.0 + static_cast<double>(s[i] - '0');
+        ++i;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        double frac = 0.1;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            val += static_cast<double>(s[i] - '0') * frac;
+            frac *= 0.1;
+            ++i;
+        }
+    }
+    if (i < s.size() && (s[i] == 'm' || s[i] == 'M')) {
+        val *= 60.0;
+    }
+    const long rounded = std::lround(val);
+    return (rounded > 0 && rounded <= 3600) ? static_cast<int>(rounded) : 0;
+}
+
 struct WheelItem {
     std::string stratagem_id;
     std::string display_name;
@@ -298,6 +333,12 @@ struct WheelItem {
     bool unknown_new = false;
     bool on_cooldown = false;  // Dimmed non-selectable placeholder in pinned-sector mode
     float min_arrow_score = 0.0f;
+    // Live visual countdown metadata (refreshed in-place from StratagemCooldownTracker;
+    // ignored by DidWheelItemsChange so ticking seconds never trigger UpdatePending).
+    CooldownStateKind cooldown_kind = CooldownStateKind::Ready;
+    int cooldown_remaining_sec = -1;
+    int cooldown_total_sec = 0;
+    float cooldown_progress = 0.0f;  // [0, 1] fraction remaining (1.0 = full CD, 0.0 = done)
 
     std::string LocalizedName(UiLanguage lang) const;
 };

@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "gamepad_engine.hpp"
 #include "hd2_settings.hpp"
+#include "hud_cooldown_reader.hpp"
 #include "hud_recognizer.hpp"
 #include "input_engine.hpp"
 #include "loadout_auto_equip.hpp"
@@ -2281,6 +2282,303 @@ void TestLoadoutPickerLogic() {
     }
 }
 
+void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestHudCooldownCalibration ---\n";
+
+    // 1. ParseCooldownSeconds edge cases
+    CHECK(hd2::ParseCooldownSeconds("180s") == 180, "ParseCooldownSeconds('180s') == 180");
+    CHECK(hd2::ParseCooldownSeconds("480s") == 480, "ParseCooldownSeconds('480s') == 480");
+    CHECK(hd2::ParseCooldownSeconds("27.5s") == 28, "ParseCooldownSeconds('27.5s') == 28");
+    CHECK(hd2::ParseCooldownSeconds("3m") == 180, "ParseCooldownSeconds('3m') == 180");
+    CHECK(hd2::ParseCooldownSeconds("0s") == 0, "ParseCooldownSeconds('0s') == 0");
+    CHECK(hd2::ParseCooldownSeconds("N/A") == 0, "ParseCooldownSeconds('N/A') == 0");
+    CHECK(hd2::ParseCooldownSeconds("") == 0, "ParseCooldownSeconds('') == 0");
+
+    // 2. Real committed regression samples (4K GDI captures with cooldown + inbound timers)
+    hd2::FastScreenCapturer cap;
+    hd2::HudStratagemRecognizer hud_rec;
+    hd2::HudCooldownReader cd_reader;
+
+    auto run_sample = [&](const std::filesystem::path& png_path,
+                          int full_w, int full_h,
+                          const std::vector<hd2::HudCooldownCandidate>& cands,
+                          const std::unordered_map<std::string, int>& slots) -> hd2::HudCooldownScanResult {
+        hd2::BgraImage img;
+        std::string err;
+        if (!cap.LoadPng(png_path, img, err) || img.Empty()) return {};
+        const auto r1 = hud_rec.Recognize(img, full_w, full_h, db, false);
+        std::vector<std::string> rids;
+        std::vector<hd2::StratagemColor> rcols;
+        for (const auto& it : r1.items) {
+            rids.push_back(it.stratagem_id);
+            rcols.push_back(it.color);
+        }
+        return cd_reader.Analyze(img, r1.grid, r1.item_row_cys, rids, rcols, cands, slots);
+    };
+
+    auto has_timer = [](const hd2::HudCooldownScanResult& r, int sec, hd2::HudRowTimerKind kind) -> bool {
+        for (const auto& row : r.rows) {
+            if (row.seconds_remaining == sec && row.kind == kind) return true;
+        }
+        return false;
+    };
+
+    {
+        const auto p1 = repo_root / L"probe" / L"regression_samples" / L"hud_20261213_225130_024_gdi_items2_blobs8.png";
+        const auto res = run_sample(p1, 3840, 2160, {}, {});
+        CHECK(res.ok, "HudCooldownReader succeeds on 225130 GDI regression capture");
+        CHECK(has_timer(res, 4 * 60 + 21, hd2::HudRowTimerKind::Cooldown),
+              "225130 reads Grenade Launcher cooldown 04:21");
+        CHECK(has_timer(res, 3 * 60 + 32, hd2::HudRowTimerKind::Cooldown),
+              "225130 reads Supply Pack cooldown 03:32");
+        CHECK(has_timer(res, 1 * 60 + 23, hd2::HudRowTimerKind::Cooldown),
+              "225130 reads Flame Sentry cooldown 01:23");
+        int timer_cnt = 0;
+        for (const auto& row : res.rows) {
+            if (row.seconds_remaining >= 0) ++timer_cnt;
+        }
+        CHECK(timer_cnt == 3, "225130 detects exactly 3 timers (zero false positives on Reinforce/SOS/ready rows)");
+        std::cout << "  225130 GDI phase2 elapsed: " << res.elapsed_ms << " ms\n";
+    }
+
+    {
+        const auto p2 = repo_root / L"probe" / L"regression_samples" / L"hud_20261213_225303_071_gdi_items1_blobs7.png";
+        const auto res = run_sample(p2, 3840, 2160, {}, {});
+        CHECK(res.ok, "HudCooldownReader succeeds on 225303 GDI regression capture (reusing last_grid pitch_y)");
+        CHECK(has_timer(res, 3, hd2::HudRowTimerKind::InboundOrActive),
+              "225303 distinguishes Resupply 抵达倒计时 00:03 as InboundOrActive (NOT Cooldown!)");
+        CHECK(has_timer(res, 2 * 60 + 48, hd2::HudRowTimerKind::Cooldown),
+              "225303 reads Grenade Launcher cooldown 02:48");
+        CHECK(has_timer(res, 1 * 60 + 59, hd2::HudRowTimerKind::Cooldown),
+              "225303 reads Supply Pack cooldown 01:59");
+        CHECK(has_timer(res, 19, hd2::HudRowTimerKind::Cooldown),
+              "225303 reads Gas Mines cooldown 00:19 (NOT confused with Inbound!)");
+        std::cout << "  225303 GDI phase2 elapsed: " << res.elapsed_ms << " ms\n";
+    }
+
+    // 3. Optional local WGC HDR captures (when present under build/debug_captures & build/data/wiki_icons)
+    const auto dbg_dir = repo_root / L"build" / L"debug_captures";
+    const auto wiki_dir = repo_root / L"build" / L"data" / L"wiki_icons";
+    std::error_code ec;
+    const auto hdr_011217 = dbg_dir / L"hud_20261224_011217_328_wgc_hdr_items4_blobs19.png";
+    const auto hdr_011302 = dbg_dir / L"hud_20261224_011302_002_wgc_hdr_items3_blobs16.png";
+    const auto hdr_005300 = dbg_dir / L"hud_20261224_005300_176_wgc_hdr_items5_blobs31.png";
+    if (std::filesystem::exists(hdr_011217, ec) && std::filesystem::exists(hdr_011302, ec) &&
+        std::filesystem::exists(wiki_dir, ec)) {
+        hd2::LoadoutRecognizer lrec;
+        lrec.LoadWikiIconCache(cap, wiki_dir);
+
+        auto make_cand = [&](const std::string& id, bool preloaded, bool has_slot, int slot) {
+            hd2::HudCooldownCandidate c{};
+            c.stratagem_id = id;
+            c.is_preloaded_only = preloaded;
+            c.has_last_hud_slot = has_slot;
+            c.last_hud_slot = slot;
+            if (const auto* e = db.FindById(id)) {
+                c.color = e->color;
+                c.base_cooldown_sec = hd2::ParseCooldownSeconds(e->cooldown);
+            }
+            std::array<const hd2::BgraImage*, 2> imgs{};
+            const int ni = lrec.GetIconImages(id, imgs);
+            for (int i = 0; i < ni && c.feat_count < 2; ++i) {
+                if (imgs[i] && hd2::HudCooldownReader::BuildCurtainIconFeature16(
+                                   *imgs[i], 0.0f, 0.0f,
+                                   static_cast<float>(imgs[i]->width), static_cast<float>(imgs[i]->height),
+                                   c.feats[static_cast<size_t>(c.feat_count)])) {
+                    ++c.feat_count;
+                }
+            }
+            return c;
+        };
+
+        // 011217: Inbound 00:06 (380mm) vs Cooldown 00:33 / 02:42 (120mm) / 07:00 (Supply Pack)
+        {
+            std::vector<hd2::HudCooldownCandidate> cands = {
+                make_cand("orbital_380mm_he_barrage", false, true, 0),
+                make_cand("orbital_120mm_he_barrage", false, true, 5),
+                make_cand("eagle_strafing_run", false, true, 6),
+                make_cand("b_1_supply_pack", true, false, 0),  // Preloaded-only test!
+            };
+            std::unordered_map<std::string, int> slots = {
+                {"orbital_380mm_he_barrage", 0},
+                {"orbital_120mm_he_barrage", 5},
+                {"eagle_strafing_run", 6},
+                {"di_2_shield_piercer", 7},
+            };
+            const auto res = run_sample(hdr_011217, 3840, 2160, cands, slots);
+            CHECK(res.ok, "011217 WGC HDR phase2 succeeds");
+            CHECK(has_timer(res, 6, hd2::HudRowTimerKind::InboundOrActive),
+                  "011217 WGC HDR classifies 抵达倒计时 00:06 as InboundOrActive");
+            CHECK(has_timer(res, 33, hd2::HudRowTimerKind::Cooldown),
+                  "011217 WGC HDR classifies 冷却倒计时 00:33 as Cooldown");
+            CHECK(has_timer(res, 2 * 60 + 42, hd2::HudRowTimerKind::Cooldown),
+                  "011217 WGC HDR reads 120mm cooldown 02:42");
+            CHECK(has_timer(res, 7 * 60, hd2::HudRowTimerKind::Cooldown),
+                  "011217 WGC HDR reads Supply Pack cooldown 07:00");
+            bool matched_120 = false, promoted_pack = false;
+            for (const auto& r : res.rows) {
+                if (r.matched_stratagem_id == "orbital_120mm_he_barrage" && r.seconds_remaining == 162) {
+                    matched_120 = true;
+                }
+                if (r.matched_stratagem_id == "b_1_supply_pack" && r.seconds_remaining == 420 &&
+                    r.matched_from_preload) {
+                    promoted_pack = true;
+                }
+            }
+            CHECK(matched_120, "011217 assigns 02:42 to orbital_120mm_he_barrage via anchor + icon");
+            CHECK(promoted_pack, "011217 verifies & promotes preloaded b_1_supply_pack (07:00) from live HUD icon");
+            std::cout << "  011217 WGC HDR phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        }
+
+        // 011302: 6 cooldown timers in a 10-row HUD with Resupply + 380mm + 120mm + Eagle Rearm + Supply Pack
+        {
+            std::vector<hd2::HudCooldownCandidate> cands = {
+                make_cand("resupply", false, false, 0),
+                make_cand("orbital_380mm_he_barrage", false, true, 0),
+                make_cand("orbital_120mm_he_barrage", false, true, 4),
+                make_cand("eagle_strafing_run", false, true, 5),
+                make_cand("b_1_supply_pack", false, true, 7),
+                // Bogus preloaded stratagem NOT carried in this mission: must NEVER ghost-match!
+                make_cand("a_g_16_gatling_sentry", true, false, 0),
+            };
+            std::unordered_map<std::string, int> slots = {
+                {"orbital_380mm_he_barrage", 0},
+                {"buzzard_napalm_barrage", 2},
+                {"orbital_120mm_he_barrage", 4},
+                {"eagle_strafing_run", 5},
+                {"di_2_shield_piercer", 6},
+                {"b_1_supply_pack", 7},
+            };
+            const auto res = run_sample(hdr_011302, 3840, 2160, cands, slots);
+            CHECK(res.ok, "011302 WGC HDR phase2 succeeds");
+            CHECK(has_timer(res, 2 * 60 + 58, hd2::HudRowTimerKind::Cooldown), "011302 reads Resupply 02:58");
+            CHECK(has_timer(res, 3 * 60 + 38, hd2::HudRowTimerKind::Cooldown), "011302 reads 380mm 03:38");
+            CHECK(has_timer(res, 47, hd2::HudRowTimerKind::Cooldown), "011302 reads 00:47");
+            CHECK(has_timer(res, 1 * 60 + 58, hd2::HudRowTimerKind::Cooldown), "011302 reads 120mm 01:58");
+            CHECK(has_timer(res, 1 * 60 + 40, hd2::HudRowTimerKind::Cooldown), "011302 reads Eagle Rearm 01:40");
+            CHECK(has_timer(res, 6 * 60 + 15, hd2::HudRowTimerKind::Cooldown), "011302 reads Supply Pack 06:15");
+            bool ghost_gatling = false;
+            bool ok_resupply = false, ok_120 = false, ok_380 = false, ok_eagle = false, ok_pack = false;
+            for (const auto& r : res.rows) {
+                if (r.matched_stratagem_id == "a_g_16_gatling_sentry") ghost_gatling = true;
+                if (r.matched_stratagem_id == "resupply" && r.seconds_remaining == 178) ok_resupply = true;
+                if (r.matched_stratagem_id == "orbital_380mm_he_barrage" && r.seconds_remaining == 218) ok_380 = true;
+                if (r.matched_stratagem_id == "orbital_120mm_he_barrage" && r.seconds_remaining == 118) ok_120 = true;
+                if (r.matched_stratagem_id == "eagle_strafing_run" && r.seconds_remaining == 100) ok_eagle = true;
+                if (r.matched_stratagem_id == "b_1_supply_pack" && r.seconds_remaining == 375) ok_pack = true;
+            }
+            CHECK(!ghost_gatling, "011302 does NOT falsely promote uncarried preloaded Gatling Sentry");
+            CHECK(ok_resupply && ok_380 && ok_120 && ok_eagle && ok_pack,
+                  "011302 maps Resupply(2:58), 380mm(3:38), 120mm(1:58), Eagle(1:40), SupplyPack(6:15) accurately");
+            std::cout << "  011302 WGC HDR phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        }
+
+        if (std::filesystem::exists(hdr_005300, ec)) {
+            const auto res = run_sample(hdr_005300, 3840, 2160, {}, {});
+            CHECK(has_timer(res, 27, hd2::HudRowTimerKind::Cooldown), "005300 reads 00:27 (Nyquist colon search)");
+            CHECK(has_timer(res, 7 * 60 + 12, hd2::HudRowTimerKind::Cooldown), "005300 reads 07:12");
+            CHECK(has_timer(res, 7 * 60 + 21, hd2::HudRowTimerKind::Cooldown), "005300 reads 07:21");
+            std::cout << "  005300 WGC HDR phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        }
+    }
+
+    // 4. StratagemCooldownTracker deterministic state machine tests
+    {
+        hd2::StratagemCooldownTracker tracker;
+        hd2::WheelItem w120{};
+        w120.stratagem_id = "orbital_120mm_he_barrage";
+        w120.color = hd2::StratagemColor::Red;
+        w120.db_verified = true;
+        w120.on_cooldown = false;
+
+        hd2::WheelItem wreinf{};
+        wreinf.stratagem_id = "reinforce";
+        wreinf.color = hd2::StratagemColor::Yellow;
+        wreinf.db_verified = true;
+        wreinf.on_cooldown = false;
+
+        // Step A: User calls 120mm -> CalledPending does NOT prematurely block ready item.
+        tracker.OnStratagemCalled("orbital_120mm_he_barrage", 10000ULL);
+        std::vector<hd2::WheelItem> items = {wreinf, w120};
+        tracker.ApplyToWheelItems(items, db, 11000ULL);
+        CHECK(items[1].cooldown_kind == hd2::CooldownStateKind::Ready,
+              "Calling stratagem does not show bogus cooldown while item is not blocked");
+
+        // Step B: Ball lands -> HUD shows Inbound 00:06
+        items[1].on_cooldown = true;
+        hd2::HudCooldownObservation obs_in{};
+        obs_in.matched_stratagem_id = "orbital_120mm_he_barrage";
+        obs_in.kind = hd2::HudRowTimerKind::InboundOrActive;
+        obs_in.seconds_remaining = 6;
+        obs_in.min_digit_score = 0.92f;
+        obs_in.min_digit_margin = 0.35f;
+        tracker.OnHudCooldownObservations({obs_in}, db, 15000ULL, 15000ULL);
+        CHECK(tracker.ApplyToWheelItems(items, db, 17000ULL), "Inbound countdown is ticking at t+2s");
+        CHECK(items[1].cooldown_kind == hd2::CooldownStateKind::InboundOrActive &&
+                  items[1].cooldown_remaining_sec == 4,
+              "Inbound ticks down accurately from 6s -> 4s");
+        tracker.ApplyToWheelItems(items, db, 25000ULL);
+        CHECK(items[1].cooldown_kind == hd2::CooldownStateKind::InboundOrActive &&
+                  items[1].cooldown_remaining_sec == -1,
+              "After inbound hits 0 (barrage active), stays InboundOrActive without falsely flipping Ready");
+
+        // Step C: Barrage finishes -> HUD shows true cooldown 02:33 (153s, ship-upgraded!)
+        hd2::HudCooldownObservation obs_cd{};
+        obs_cd.matched_stratagem_id = "orbital_120mm_he_barrage";
+        obs_cd.kind = hd2::HudRowTimerKind::Cooldown;
+        obs_cd.seconds_remaining = 153;
+        obs_cd.min_digit_score = 0.93f;
+        obs_cd.min_digit_margin = 0.38f;
+        tracker.OnHudCooldownObservations({obs_cd}, db, 40000ULL, 40000ULL);
+        CHECK(tracker.ApplyToWheelItems(items, db, 50000ULL), "Calibrated cooldown ticks locally");
+        CHECK(items[1].cooldown_kind == hd2::CooldownStateKind::CooldownCalibrated &&
+                  items[1].cooldown_remaining_sec == 143 &&
+                  items[1].cooldown_total_sec == 153,
+              "Auto-learns upgraded total_sec=153 after Inbound->Cooldown and ticks accurately to 143s");
+
+        // Step D: Anti-glitch guard rejects single non-crisp occlusion jump (e.g. P2 makes 143 look like 193)
+        hd2::HudCooldownObservation obs_glitch{};
+        obs_glitch.matched_stratagem_id = "orbital_120mm_he_barrage";
+        obs_glitch.kind = hd2::HudRowTimerKind::Cooldown;
+        obs_glitch.seconds_remaining = 193;
+        obs_glitch.min_digit_score = 0.79f;
+        obs_glitch.min_digit_margin = 0.17f;
+        tracker.OnHudCooldownObservations({obs_glitch}, db, 50000ULL, 50000ULL);
+        tracker.ApplyToWheelItems(items, db, 50000ULL);
+        CHECK(items[1].cooldown_remaining_sec == 143,
+              "Anti-glitch guard rejects single non-crisp large jump during occlusion");
+
+        // Step E: Ready arrows return on HUD -> instant calibration to Ready!
+        hd2::HudGridInfo g{};
+        g.valid = true;
+        g.pitch_y = 45.0f;
+        g.anchor_y = 200.0f;
+        hd2::WheelItem ready_120 = w120;
+        ready_120.on_cooldown = false;
+        tracker.OnHudReadyItems({ready_120}, {200.0f}, g, {wreinf, ready_120}, db, 200000ULL);
+        items[1].on_cooldown = false;
+        tracker.ApplyToWheelItems(items, db, 200000ULL);
+        CHECK(items[1].cooldown_kind == hd2::CooldownStateKind::Ready &&
+                  items[1].cooldown_remaining_sec == -1,
+              "Ready arrows on HUD immediately reset cooldown tracker to Ready");
+
+        // Step F: Depleted state (0/3 Orbital Laser)
+        hd2::WheelItem wlaser{};
+        wlaser.stratagem_id = "orbital_laser";
+        wlaser.color = hd2::StratagemColor::Red;
+        wlaser.db_verified = true;
+        wlaser.on_cooldown = true;
+        hd2::HudCooldownObservation obs_dep{};
+        obs_dep.matched_stratagem_id = "orbital_laser";
+        obs_dep.kind = hd2::HudRowTimerKind::Depleted;
+        tracker.OnHudCooldownObservations({obs_dep}, db, 210000ULL, 210000ULL);
+        std::vector<hd2::WheelItem> litems = {wlaser};
+        CHECK(!tracker.ApplyToWheelItems(litems, db, 211000ULL), "Depleted does not trigger 1Hz timer");
+        CHECK(litems[0].cooldown_kind == hd2::CooldownStateKind::Depleted,
+              "Depleted stratagem displays Depleted state cleanly");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2312,6 +2610,7 @@ int main(int argc, char** argv) {
     TestMidSlideHudPreRecognition(db);
     TestLoadoutShareCode(db);
     TestLoadoutPickerLogic();
+    TestHudCooldownCalibration(repo, db);
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

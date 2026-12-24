@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture.hpp"
+#include "hud_cooldown_reader.hpp"
 #include "hud_recognizer.hpp"
 #include "loadout_recognizer.hpp"
 #include "stratagem_db.hpp"
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace hd2 {
@@ -62,6 +64,17 @@ struct HudScanRequest {
     float roi_h = 0.66f;
     int hud_settle_delay_ms = 130;
     std::shared_ptr<const StratagemDatabase> db;
+    // Phase-2 async cooldown calibration inputs (runs AFTER Phase-1 ready items are delivered; 0ms call delay).
+    bool read_cooldowns = false;
+    std::shared_ptr<const std::vector<HudCooldownCandidate>> cooldown_candidates;
+    std::shared_ptr<const std::unordered_map<std::string, int>> known_hud_slots;
+};
+
+struct HudCooldownScanResponse {
+    uint64_t wheel_session_id = 0;
+    bool from_wheel_open = false;
+    uint64_t capture_start_tick = 0;
+    HudCooldownScanResult result;
 };
 
 struct HudScanResponse {
@@ -128,6 +141,7 @@ struct DebugSaveDoneEvent {
 struct HudScanServiceNotify {
     HWND hwnd = nullptr;
     UINT wm_hud_scan_done = 0;
+    UINT wm_hud_cooldown_done = 0;
     UINT wm_loadout_scan_done = 0;
     UINT wm_debug_save_done = 0;
     UINT wm_icon_saved = 0;
@@ -154,6 +168,7 @@ public:
     void RequestReleaseCaptureSession();
 
     std::deque<HudScanResponse> DrainHudResponses();
+    std::deque<HudCooldownScanResponse> DrainCooldownResponses();
     std::deque<LoadoutScanResponse> DrainLoadoutResponses();
 
     void EnqueueIconSave(std::string stratagem_id, std::filesystem::path path, BgraImage image);
@@ -189,6 +204,7 @@ private:
     HudScanRequest pending_hud_req_{};
     LoadoutScanRequest pending_loadout_req_{};
     std::deque<HudScanResponse> completed_hud_resps_;
+    std::deque<HudCooldownScanResponse> completed_cooldown_resps_;
     std::deque<LoadoutScanResponse> completed_loadout_resps_;
     uint64_t last_poll_debug_save_tick_ = 0;
     int last_poll_debug_item_count_ = -1;
