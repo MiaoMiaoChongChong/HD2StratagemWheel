@@ -2323,43 +2323,100 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
         return false;
     };
 
+    std::error_code ec;
+
+    // 1b. Self-contained synthetic curtain-invariance & blank-HUD zero-false-positive checks (always run in CI)
     {
-        const auto p1 = repo_root / L"probe" / L"regression_samples" / L"hud_20261213_225130_024_gdi_items2_blobs8.png";
-        const auto res = run_sample(p1, 3840, 2160, {}, {});
-        CHECK(res.ok, "HudCooldownReader succeeds on 225130 GDI regression capture");
-        CHECK(has_timer(res, 4 * 60 + 21, hd2::HudRowTimerKind::Cooldown),
-              "225130 reads Grenade Launcher cooldown 04:21");
-        CHECK(has_timer(res, 3 * 60 + 32, hd2::HudRowTimerKind::Cooldown),
-              "225130 reads Supply Pack cooldown 03:32");
-        CHECK(has_timer(res, 1 * 60 + 23, hd2::HudRowTimerKind::Cooldown),
-              "225130 reads Flame Sentry cooldown 01:23");
-        int timer_cnt = 0;
-        for (const auto& row : res.rows) {
-            if (row.seconds_remaining >= 0) ++timer_cnt;
+        hd2::BgraImage clean_icon{64, 64, std::vector<uint8_t>(64 * 64 * 4, 0)};
+        hd2::BgraImage wiped_icon{64, 64, std::vector<uint8_t>(64 * 64 * 4, 0)};
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const bool glyph = ((x >= 18 && x <= 45 && y >= 14 && y <= 24) ||
+                                    (x >= 26 && x <= 37 && y >= 24 && y <= 50));
+                const uint8_t b = glyph ? 235 : 35;
+                const uint8_t g = glyph ? 235 : 42;
+                const uint8_t r = glyph ? 240 : 120;
+                const size_t o = static_cast<size_t>((y * 64 + x) * 4);
+                clean_icon.bgra[o + 0] = b;
+                clean_icon.bgra[o + 1] = g;
+                clean_icon.bgra[o + 2] = r;
+                clean_icon.bgra[o + 3] = 255;
+
+                // Simulate HD2 horizontal cooldown wipe: top half dimmed, bottom half washed white-grey
+                const float lum = 0.114f * b + 0.587f * g + 0.299f * r;
+                const float wv = (y < 32) ? (lum * 0.42f + 10.0f) : (lum * 0.45f + 130.0f);
+                const uint8_t u = static_cast<uint8_t>(std::clamp(wv, 0.0f, 255.0f));
+                wiped_icon.bgra[o + 0] = u;
+                wiped_icon.bgra[o + 1] = u;
+                wiped_icon.bgra[o + 2] = u;
+                wiped_icon.bgra[o + 3] = 255;
+            }
         }
-        CHECK(timer_cnt == 3, "225130 detects exactly 3 timers (zero false positives on Reinforce/SOS/ready rows)");
-        std::cout << "  225130 GDI phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        std::array<float, 16 * 16> f_clean{}, f_wiped{};
+        const bool ok_c = hd2::HudCooldownReader::BuildCurtainIconFeature16(clean_icon, 0.0f, 0.0f, 64.0f, 64.0f, f_clean);
+        const bool ok_w = hd2::HudCooldownReader::BuildCurtainIconFeature16(wiped_icon, 0.0f, 0.0f, 64.0f, 64.0f, f_wiped);
+        float dot = 0.0f;
+        for (size_t i = 0; i < f_clean.size(); ++i) dot += f_clean[i] * f_wiped[i];
+        CHECK(ok_c && ok_w && dot >= 0.85f,
+              "BuildCurtainIconFeature16 stays invariant under horizontal greyscale cooldown curtain");
+
+        hd2::BgraImage blank_roi{480, 480, std::vector<uint8_t>(480 * 480 * 4, 24)};
+        hd2::HudGridInfo synth_grid{};
+        synth_grid.valid = true;
+        synth_grid.ds = 1;
+        synth_grid.eff_w = 1920;
+        synth_grid.eff_h = 1080;
+        synth_grid.col0_cx = 120.0f;
+        synth_grid.pitch_x = 22.0f;
+        synth_grid.pitch_y = 50.0f;
+        synth_grid.anchor_y = 120.0f;
+        synth_grid.med_side = 15.0f;
+        const auto blank_res = cd_reader.Analyze(blank_roi, synth_grid, {}, {}, {}, {}, {});
+        CHECK(blank_res.ok && blank_res.rows.empty(),
+              "HudCooldownReader::Analyze produces zero false positives on blank HUD frame");
     }
 
-    {
-        const auto p2 = repo_root / L"probe" / L"regression_samples" / L"hud_20261213_225303_071_gdi_items1_blobs7.png";
-        const auto res = run_sample(p2, 3840, 2160, {}, {});
-        CHECK(res.ok, "HudCooldownReader succeeds on 225303 GDI regression capture (reusing last_grid pitch_y)");
-        CHECK(has_timer(res, 3, hd2::HudRowTimerKind::InboundOrActive),
-              "225303 distinguishes Resupply 抵达倒计时 00:03 as InboundOrActive (NOT Cooldown!)");
-        CHECK(has_timer(res, 2 * 60 + 48, hd2::HudRowTimerKind::Cooldown),
-              "225303 reads Grenade Launcher cooldown 02:48");
-        CHECK(has_timer(res, 1 * 60 + 59, hd2::HudRowTimerKind::Cooldown),
-              "225303 reads Supply Pack cooldown 01:59");
-        CHECK(has_timer(res, 19, hd2::HudRowTimerKind::Cooldown),
-              "225303 reads Gas Mines cooldown 00:19 (NOT confused with Inbound!)");
-        std::cout << "  225303 GDI phase2 elapsed: " << res.elapsed_ms << " ms\n";
+    // 2. Local regression samples (when probe/regression_samples is present locally; gitignored in CI)
+    const auto p1 = repo_root / L"probe" / L"regression_samples" / L"hud_20261213_225130_024_gdi_items2_blobs8.png";
+    const auto p2 = repo_root / L"probe" / L"regression_samples" / L"hud_20261213_225303_071_gdi_items1_blobs7.png";
+    if (std::filesystem::exists(p1, ec) && std::filesystem::exists(p2, ec)) {
+        {
+            const auto res = run_sample(p1, 3840, 2160, {}, {});
+            CHECK(res.ok, "HudCooldownReader succeeds on 225130 GDI regression capture");
+            CHECK(has_timer(res, 4 * 60 + 21, hd2::HudRowTimerKind::Cooldown),
+                  "225130 reads Grenade Launcher cooldown 04:21");
+            CHECK(has_timer(res, 3 * 60 + 32, hd2::HudRowTimerKind::Cooldown),
+                  "225130 reads Supply Pack cooldown 03:32");
+            CHECK(has_timer(res, 1 * 60 + 23, hd2::HudRowTimerKind::Cooldown),
+                  "225130 reads Flame Sentry cooldown 01:23");
+            int timer_cnt = 0;
+            for (const auto& row : res.rows) {
+                if (row.seconds_remaining >= 0) ++timer_cnt;
+            }
+            CHECK(timer_cnt == 3, "225130 detects exactly 3 timers (zero false positives on Reinforce/SOS/ready rows)");
+            std::cout << "  225130 GDI phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        }
+
+        {
+            const auto res = run_sample(p2, 3840, 2160, {}, {});
+            CHECK(res.ok, "HudCooldownReader succeeds on 225303 GDI regression capture (reusing last_grid pitch_y)");
+            CHECK(has_timer(res, 3, hd2::HudRowTimerKind::InboundOrActive),
+                  "225303 distinguishes Resupply 抵达倒计时 00:03 as InboundOrActive (NOT Cooldown!)");
+            CHECK(has_timer(res, 2 * 60 + 48, hd2::HudRowTimerKind::Cooldown),
+                  "225303 reads Grenade Launcher cooldown 02:48");
+            CHECK(has_timer(res, 1 * 60 + 59, hd2::HudRowTimerKind::Cooldown),
+                  "225303 reads Supply Pack cooldown 01:59");
+            CHECK(has_timer(res, 19, hd2::HudRowTimerKind::Cooldown),
+                  "225303 reads Gas Mines cooldown 00:19 (NOT confused with Inbound!)");
+            std::cout << "  225303 GDI phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        }
+    } else {
+        std::cout << "  [SKIP] local probe/regression_samples not present\n";
     }
 
     // 3. Optional local WGC HDR captures (when present under build/debug_captures & build/data/wiki_icons)
     const auto dbg_dir = repo_root / L"build" / L"debug_captures";
     const auto wiki_dir = repo_root / L"build" / L"data" / L"wiki_icons";
-    std::error_code ec;
     const auto hdr_011217 = dbg_dir / L"hud_20261224_011217_328_wgc_hdr_items4_blobs19.png";
     const auto hdr_011302 = dbg_dir / L"hud_20261224_011302_002_wgc_hdr_items3_blobs16.png";
     const auto hdr_005300 = dbg_dir / L"hud_20261224_005300_176_wgc_hdr_items5_blobs31.png";
