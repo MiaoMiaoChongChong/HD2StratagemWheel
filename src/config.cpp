@@ -1001,6 +1001,7 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"only_in_game", synced.only_in_game},
         {"hud_always_visible_poll", synced.hud_always_visible_poll},
         {"pin_mission_sectors", synced.pin_mission_sectors},
+        {"disruptor_auto_defer_call", synced.disruptor_auto_defer_call},
         {"auto_sync_wiki_on_start", synced.auto_sync_wiki_on_start},
         {"auto_check_updates_on_start", synced.auto_check_updates_on_start},
         {"debug_save_hud_captures", synced.debug_save_hud_captures},
@@ -1114,6 +1115,7 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     cfg.only_in_game = JsonBool(j, "only_in_game", cfg.only_in_game);
     cfg.hud_always_visible_poll = JsonBool(j, "hud_always_visible_poll", cfg.hud_always_visible_poll);
     cfg.pin_mission_sectors = JsonBool(j, "pin_mission_sectors", cfg.pin_mission_sectors);
+    cfg.disruptor_auto_defer_call = JsonBool(j, "disruptor_auto_defer_call", cfg.disruptor_auto_defer_call);
     cfg.auto_sync_wiki_on_start = JsonBool(j, "auto_sync_wiki_on_start", cfg.auto_sync_wiki_on_start);
     cfg.auto_check_updates_on_start = JsonBool(j, "auto_check_updates_on_start", cfg.auto_check_updates_on_start);
     cfg.debug_save_hud_captures = JsonBool(j, "debug_save_hud_captures", cfg.debug_save_hud_captures);

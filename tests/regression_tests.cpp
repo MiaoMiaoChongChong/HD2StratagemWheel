@@ -572,16 +572,40 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
               "LocateAnyTargetInFrame strictly prioritizes Red -> Blue -> Green on multi-match frames");
     }
 
-    // Poisoned HUD icon_cache cross-validation test:
-    // Register a mismatched red icon (eagle_500kg_bomb) inside icon_cache under eagle_airstrike's ID while
-    // wiki_icons holds the authoritative eagle_airstrike SVG -> EdgeBankCache must reject the poisoned HUD crop
-    // and still match the true eagle_airstrike (and refuse to match eagle_500kg_bomb as eagle_airstrike!).
+    // Poisoned HUD icon_cache cross-validation & GetIconImages index contract tests:
+    // 1) Verify GetIconImages returns [0]=in-game, [1]=wiki (matching GetIconFeatures & EdgeBankCache!).
+    // 2) Verify PurgeMismatchedInGameIcons cross-Wiki dominance check catches same-color mislabeled cache
+    //    entries even when self_sim clears a loose floor (min_sim = 0.0f).
+    // 3) Verify EdgeBankCache + RegisterInGameIcon keep LocateAnyTargetInFrame locked on the true Wiki icon.
     {
+        hd2::LoadoutRecognizer order_rec;
+        const hd2::BgraImage hud_copy =
+            hd2::HudStratagemRecognizer::CropAndResizeIcon(icons[0], 0, 0, icons[0].width, icons[0].height, 64);
+        order_rec.RegisterWikiIcon(samples[0].first, icons[0]);
+        CHECK(order_rec.RegisterInGameIcon(samples[0].first, hud_copy, 0.90f),
+              "RegisterInGameIcon accepts consistent HUD copy");
+        std::array<const hd2::BgraImage*, 2> imgs{};
+        const int n_imgs = order_rec.GetIconImages(samples[0].first, imgs);
+        CHECK(n_imgs == 2 && imgs[0] && imgs[1] && imgs[0]->width == 64 && imgs[1]->width == 96,
+              "GetIconImages preserves [0]=in-game, [1]=wiki order matching GetIconFeatures & EdgeBankCache");
+
+        // Cross-Wiki purge test: load mismatched icons[0] under samples[1] BEFORE Wiki is loaded, then purge
+        // with min_sim=0.0f so ONLY the cross-Wiki dominance rule (+0.10 margin) can trigger the purge.
+        hd2::LoadoutRecognizer cross_rec;
+        CHECK(cross_rec.RegisterInGameIcon(samples[1].first, icons[0], 0.90f),
+              "Pre-Wiki RegisterInGameIcon accepts legacy unvalidated cache entry");
+        cross_rec.RegisterWikiIcon(samples[0].first, icons[0]);
+        cross_rec.RegisterWikiIcon(samples[1].first, icons[1]);
+        const int purged_cross = cross_rec.PurgeMismatchedInGameIcons({}, 0.0f);
+        CHECK(purged_cross == 1 && cross_rec.InGameIconCount() == 0,
+              "PurgeMismatchedInGameIcons purges same-color cross-Wiki poisoned cache entry");
+
         hd2::LoadoutRecognizer poisoned_rec;
         for (int i = 0; i < 4; ++i) {
             poisoned_rec.RegisterWikiIcon(samples[i].first, icons[i]);
         }
-        poisoned_rec.RegisterInGameIcon(samples[1].first, icons[0], 0.90f);  // Poison eagle_airstrike with 500kg!
+        CHECK(!poisoned_rec.RegisterInGameIcon(samples[1].first, icons[0], 0.90f),
+              "RegisterInGameIcon refuses poisoned eagle_500kg_bomb under eagle_airstrike");
         hd2::IconMatchLocation ploc{};
         const int phit = hd2::LoadoutAutoEquipper::LocateAnyTargetInFrame(
             frame, {samples[1].first}, poisoned_rec, db, search_roi, bar_exclude, 64, ploc, 0.58f);
@@ -616,6 +640,13 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
         one_red_four_blue.red_frac = 0.0084f;
         one_red_four_blue.blue_frac = 0.0202f;
         one_red_four_blue.green_frac = 0.0012f;
+
+        hd2::HellpodPickerLayout one_green_four_blue{};
+        one_green_four_blue.open = true;
+        one_green_four_blue.dominant_category = 1;
+        one_green_four_blue.red_frac = 0.0005f;
+        one_green_four_blue.blue_frac = 0.0200f;
+        one_green_four_blue.green_frac = 0.0085f;
 
         hd2::HellpodPickerLayout pure_blue{};
         pure_blue.open = true;
@@ -663,6 +694,12 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
               "Overshoot guard: stops down-sweep for Red/Blue once inside pure Green");
         CHECK(!hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_blue, true, 2, 2),
               "Overshoot guard: never stops down-sweep while approaching Green");
+        CHECK(!hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(one_green_four_blue, false, 2, 2),
+              "Overshoot guard: does NOT stop up-sweep for Green while 1 row of Green is still visible");
+        CHECK(hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_blue, false, 2, 2),
+              "Overshoot guard: stops up-sweep for Green immediately once inside pure Blue (never climbs into Red)");
+        CHECK(hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_red, false, 2, 2),
+              "Overshoot guard: stops up-sweep for Green inside pure Red");
         CHECK(hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_red, false, 1, 2),
               "Overshoot guard: stops up-sweep for Blue/Green once inside pure Red");
         CHECK(!hd2::LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(pure_green, false, 0, 0),
@@ -2633,6 +2670,305 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
         CHECK(!tracker.ApplyToWheelItems(litems, db, 211000ULL), "Depleted does not trigger 1Hz timer");
         CHECK(litems[0].cooldown_kind == hd2::CooldownStateKind::Depleted,
               "Depleted stratagem displays Depleted state cleanly");
+
+        // Step G: Short Eagle single-charge cooldown (<=20s) after a prior 120s Eagle Rearm resets total_sec cleanly!
+        hd2::WheelItem weagle{};
+        weagle.stratagem_id = "eagle_500kg_bomb";
+        weagle.color = hd2::StratagemColor::Red;
+        weagle.db_verified = true;
+        weagle.on_cooldown = true;
+        hd2::HudCooldownObservation obs_rearm{};
+        obs_rearm.matched_stratagem_id = "eagle_500kg_bomb";
+        obs_rearm.kind = hd2::HudRowTimerKind::Cooldown;
+        obs_rearm.seconds_remaining = 120;
+        obs_rearm.min_digit_score = 0.94f;
+        obs_rearm.min_digit_margin = 0.40f;
+        tracker.OnHudCooldownObservations({obs_rearm}, db, 300000ULL, 300000ULL);
+        std::vector<hd2::WheelItem> eitems = {weagle};
+        tracker.ApplyToWheelItems(eitems, db, 305000ULL);
+        CHECK(eitems[0].cooldown_total_sec >= 120, "Eagle Rearm sets total_sec >= 120s");
+
+        // Eagle returns to Ready -> clears stale 120s total_sec
+        hd2::WheelItem ready_eagle = weagle;
+        ready_eagle.on_cooldown = false;
+        tracker.OnHudReadyItems({ready_eagle}, {245.0f}, g, {wreinf, ready_eagle}, db, 430000ULL);
+        // Next single-charge throw enters short 12s cooldown
+        hd2::HudCooldownObservation obs_short{};
+        obs_short.matched_stratagem_id = "eagle_500kg_bomb";
+        obs_short.kind = hd2::HudRowTimerKind::Cooldown;
+        obs_short.seconds_remaining = 12;
+        obs_short.min_digit_score = 0.94f;
+        obs_short.min_digit_margin = 0.40f;
+        tracker.OnHudCooldownObservations({obs_short}, db, 440000ULL, 440000ULL);
+        eitems[0].on_cooldown = true;
+        tracker.ApplyToWheelItems(eitems, db, 442000ULL);
+        CHECK(eitems[0].cooldown_remaining_sec == 10 && eitems[0].cooldown_total_sec <= 20,
+              "Short Eagle single-charge cooldown resets total_sec cleanly (not stuck at 120s rearm)");
+    }
+}
+
+void TestDisruptorPhaseAndUpgrades(const std::filesystem::path& repo, const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestDisruptorPhaseAndUpgrades ---\n";
+
+    // 1. DisruptorPhaseTracker (2.004s period, 215ms wipe, first-arrow-freeze timing)
+    {
+        hd2::DisruptorPhaseTracker pt{};
+        CHECK(!pt.IsPhaseFresh(10000ULL), "Phase tracker starts unlocked");
+        CHECK(pt.SafeWindowRemainingFraction(10000ULL) < 0.0f, "Unlocked phase returns negative safe fraction");
+        CHECK(pt.NextCleanCaptureTickMs(10000ULL) == 10000ULL + hd2::DisruptorPhaseTracker::kUnlockedPollIntervalMs,
+              "Unlocked phase schedules 420ms poll");
+
+        // Exact wipe observation at t=10000ms (observed mid-wipe at t=10080ms)
+        pt.ObserveExactWipeStart(10000ULL, 10080ULL);
+        CHECK(pt.IsPhaseFresh(10500ULL), "Exact wipe observation locks phase");
+        CHECK(pt.IsInWipeWindow(10100ULL), "t+100ms is inside 215ms wipe window");
+        CHECK(pt.IsInWipeWindow(12104ULL), "Next cycle t+2004+100ms is also inside 215ms wipe window");
+        CHECK(!pt.IsInWipeWindow(10500ULL), "t+500ms is inside clean safe window");
+        CHECK(pt.IsInWipeWindow(11990ULL), "14ms before next wipe is inside 25ms lead guard");
+        CHECK(pt.SafeWindowRemainingFraction(10100ULL) == 0.0f, "Safe fraction is 0.0 during wipe");
+        const float frac_start = pt.SafeWindowRemainingFraction(10250ULL);
+        const float frac_mid = pt.SafeWindowRemainingFraction(11100ULL);
+        CHECK(frac_start > 0.90f && frac_start <= 1.0f, "Safe fraction starts near 1.0 right after wipe");
+        CHECK(frac_mid > 0.40f && frac_mid < 0.60f, "Safe fraction reaches ~0.5 halfway through cycle");
+        CHECK(pt.NextCleanCaptureTickMs(10100ULL) == 10240ULL, "Mid-wipe schedules current cycle +240ms capture");
+        CHECK(pt.NextCleanCaptureTickMs(10500ULL) == 12244ULL, "Clean window schedules next cycle +240ms capture");
+
+        // EMA drift absorption (+10ms drift -> +5ms smooth shift)
+        pt.ObserveExactWipeStart(12014ULL, 12220ULL);
+        CHECK(pt.anchor_wipe_ms == 10005ULL, "EMA drift smoothing absorbs half of small phase drift");
+
+        // First-arrow-freeze EvaluateCallTiming:
+        // Anchor is now 10005ms -> current wipe at 12009ms, next wipe at 14013ms.
+        const auto d_clean = pt.EvaluateCallTiming(12600ULL, 12260ULL, /*reopens=*/true, 45, 45);
+        CHECK(d_clean.fire_immediately, "Clean safe window fires immediately with 0ms delay");
+
+        // 120ms before next wipe (13893ms): click-confirm (lead=85ms) fires immediately, reopen (lead=185ms) defers!
+        const auto d_click_ok = pt.EvaluateCallTiming(13893ULL, 12260ULL, /*reopens=*/false, 0, 45);
+        const auto d_reopen_defer = pt.EvaluateCallTiming(13893ULL, 12260ULL, /*reopens=*/true, 45, 45);
+        CHECK(d_click_ok.fire_immediately, "Click-confirm beats imminent wipe with 120ms margin (>85ms)");
+        CHECK(!d_reopen_defer.fire_immediately && d_reopen_defer.wait_until_capture_ms == 14013ULL + 240ULL,
+              "Reopen call defers cleanly to next wipe +240ms when margin < 185ms");
+
+        // 50ms before next wipe (13963ms): even click-confirm defers cleanly
+        const auto d_click_defer = pt.EvaluateCallTiming(13963ULL, 12260ULL, /*reopens=*/false, 0, 45);
+        CHECK(!d_click_defer.fire_immediately && d_click_defer.wait_until_capture_ms == 14013ULL + 240ULL,
+              "Click-confirm defers cleanly when <85ms before next wipe");
+
+        // Mid-wipe call (14100ms): defers to 14013 + 240
+        const auto d_mid_wipe = pt.EvaluateCallTiming(14100ULL, 12260ULL, /*reopens=*/false, 0, 45);
+        CHECK(!d_mid_wipe.fire_immediately && d_mid_wipe.wait_until_capture_ms == 14013ULL + 240ULL,
+              "Mid-wipe call defers until wipe settles");
+
+        // Stale capture from before the 14013ms wipe called at 14500ms: triggers immediate fresh recapture
+        const auto d_stale = pt.EvaluateCallTiming(14500ULL, 12260ULL, /*reopens=*/false, 0, 45);
+        CHECK(!d_stale.fire_immediately && d_stale.wait_until_capture_ms == 14500ULL,
+              "Stale pre-wipe capture triggers immediate recapture");
+
+        // Input freeze invalidates phase lock; unlocked fallback honors 1350ms freshness
+        pt.MarkInputFreezeOccurred();
+        CHECK(!pt.IsPhaseFresh(14600ULL), "MarkInputFreezeOccurred invalidates locked phase");
+        CHECK(pt.EvaluateCallTiming(15000ULL, 14200ULL, false, 0, 45).fire_immediately,
+              "Unlocked fallback fires immediately on fresh <=1350ms capture");
+        CHECK(!pt.EvaluateCallTiming(16000ULL, 14200ULL, false, 0, 45).fire_immediately,
+              "Unlocked fallback recaptures when capture >1350ms old");
+
+        // ObserveWipeTransition ignores coarse >900ms bracket and locks tight bracket
+        pt.ObserveWipeTransition(20000ULL, 21200ULL);
+        CHECK(!pt.IsPhaseFresh(21200ULL), "Coarse >900ms transition span does not lock phase");
+        pt.ObserveWipeTransition(22000ULL, 22420ULL);
+        CHECK(pt.IsPhaseFresh(22500ULL) && pt.anchor_wipe_ms == 22210ULL,
+              "Tight transition span locks phase at midpoint");
+    }
+
+    // 2. BuildDisruptorPinnedWheelItems, IsWheelItemBlockedByCooldown, DidDisruptorCodesRotate
+    {
+        hd2::WheelItem p_reinf{};
+        p_reinf.stratagem_id = "reinforce";
+        p_reinf.name_zh = "增援";
+        p_reinf.name_en = "Reinforce";
+        p_reinf.code = hd2::StringToCode("UDRLU");
+        p_reinf.color = hd2::StratagemColor::Yellow;
+        p_reinf.db_verified = true;
+
+        hd2::WheelItem p_500{};
+        p_500.stratagem_id = "eagle_500kg_bomb";
+        p_500.name_zh = "飞鹰500kg炸弹";
+        p_500.name_en = "Eagle 500kg Bomb";
+        p_500.code = hd2::StringToCode("URDDD");
+        p_500.color = hd2::StratagemColor::Red;
+        p_500.db_verified = true;
+
+        const std::vector<hd2::WheelItem> pinned = {p_reinf, p_500};
+
+        hd2::WheelItem live_500 = p_500;
+        live_500.code = hd2::StringToCode("LLUDR");
+        live_500.db_verified = false;
+        live_500.scrambled_live = true;
+
+        hd2::WheelItem live_extra{};
+        live_extra.stratagem_id = "";
+        live_extra.display_name = "干扰实时码";
+        live_extra.code = hd2::StringToCode("RRUU");
+        live_extra.color = hd2::StratagemColor::Yellow;
+        live_extra.unknown_new = true;
+        live_extra.scrambled_live = true;
+
+        const auto merged = hd2::BuildDisruptorPinnedWheelItems(pinned, {live_500, live_extra});
+        CHECK(merged.size() == 3, "BuildDisruptorPinnedWheelItems keeps pinned order and appends extra row");
+        CHECK(merged[0].stratagem_id == "reinforce" && merged[0].on_cooldown && merged[0].scrambled_live,
+              "Absent Reinforce under Disruptor is marked on_cooldown & scrambled_live");
+        CHECK(hd2::IsWheelItemBlockedByCooldown(merged[0]),
+              "Absent scrambled Reinforce is blocked so static DB code is never fired");
+        hd2::WheelItem normal_reinf = p_reinf;
+        normal_reinf.on_cooldown = true;
+        CHECK(!hd2::IsWheelItemBlockedByCooldown(normal_reinf),
+              "Normal non-scrambled Reinforce remains cooldown-exempt");
+        CHECK(merged[1].stratagem_id == "eagle_500kg_bomb" && !merged[1].on_cooldown &&
+                  merged[1].code == hd2::StringToCode("LLUDR") && merged[1].scrambled_live,
+              "Icon-matched pinned stratagem receives live scrambled code at original sector angle");
+        CHECK(pinned[1].code == hd2::StringToCode("URDDD"),
+              "Canonical mission_pinned_items is NEVER mutated by Disruptor overlay");
+        CHECK(merged[2].unknown_new && merged[2].code == hd2::StringToCode("RRUU"),
+              "Unmatched extra live row is appended after pinned sectors");
+
+        // DidDisruptorCodesRotate
+        auto next_live = merged;
+        CHECK(!hd2::DidDisruptorCodesRotate(merged, next_live), "Identical scrambled codes report no rotation");
+        next_live[1].code = hd2::StringToCode("DDUUL");
+        CHECK(hd2::DidDisruptorCodesRotate(merged, next_live), "Changed icon-matched code reports rotation");
+    }
+
+    // 3. Real 4K HUD recognizer tests: icon identity recovery, icon-vs-code DB-collision detection, red header sanity
+    const auto dir = repo / L"probe" / L"regression_samples";
+    std::error_code ec;
+    if (std::filesystem::exists(dir, ec) && !ec) {
+        hd2::FastScreenCapturer loader;
+        std::string err;
+        hd2::BgraImage two_row_img;
+        const auto two_row_png = dir / L"hud_20261213_225130_024_gdi_items2_blobs8.png";
+        if (loader.LoadPng(two_row_png, two_row_img, err) && !two_row_img.Empty()) {
+            hd2::HudStratagemRecognizer rec;
+            const auto baseline = rec.Recognize(two_row_img, 3840, 2160, db, /*force_disruptor_mode=*/false);
+            CHECK(baseline.ok && baseline.items.size() == 2, "Baseline 4K 2-row sample recognizes 2 items");
+            CHECK(!baseline.red_header_detected, "Normal 4K HUD does not false-trigger DetectDisruptorRedHeader");
+            CHECK(!baseline.wipe_in_progress_detected, "Normal 4K HUD does not false-trigger wipe detection");
+
+            // Build exact HudIconCandidates from the 2 recognized icons
+            std::vector<hd2::HudIconCandidate> real_cands;
+            std::vector<hd2::HudIconCandidate> swapped_cands;
+            for (size_t i = 0; i < baseline.items.size(); ++i) {
+                const auto& it = baseline.items[i];
+                if (it.icon.Empty()) continue;
+                std::array<float, 16 * 16> feat{};
+                if (hd2::HudStratagemRecognizer::BuildCurtainIconFeature16(
+                        it.icon, 0.0f, 0.0f,
+                        static_cast<float>(it.icon.width), static_cast<float>(it.icon.height),
+                        feat)) {
+                    hd2::HudIconCandidate c{};
+                    c.stratagem_id = it.stratagem_id;
+                    c.name_zh = it.name_zh;
+                    c.name_en = it.name_en;
+                    c.canonical_code = it.code;
+                    c.color = it.color;
+                    c.is_mission_known = true;
+                    c.feat_count = 1;
+                    c.feats[0] = feat;
+                    real_cands.push_back(c);
+
+                    // Construct a DB-collision test candidate: exact same icon & color, but DIFFERENT stratagem ID!
+                    hd2::HudIconCandidate wrong = c;
+                    wrong.stratagem_id = "synthetic_other_" + std::to_string(i);
+                    wrong.name_zh = "干扰测试战备" + std::to_string(i);
+                    wrong.name_en = "Synthetic Test " + std::to_string(i);
+                    wrong.canonical_code = hd2::StringToCode("LLLLL");
+                    swapped_cands.push_back(std::move(wrong));
+                }
+            }
+            CHECK(real_cands.size() == 2, "Built 16x16 curtain icon features for both 4K HUD rows");
+
+            if (real_cands.size() == 2) {
+                // 3a. Icon identity recovery under Disruptor (empty DB simulates scrambled codes)
+                hd2::StratagemDatabase empty_db;
+                hd2::HudStratagemRecognizer rec_dis;
+                const auto dis_res = rec_dis.Recognize(
+                    two_row_img, 3840, 2160, empty_db, /*force_disruptor_mode=*/false, &real_cands);
+                CHECK(dis_res.ok && dis_res.auto_disruptor_detected && dis_res.disruptor_detected,
+                      "Scrambled 4K frame with icon candidates detects Disruptor");
+                CHECK(dis_res.items.size() == 2 &&
+                          dis_res.items[0].stratagem_id == baseline.items[0].stratagem_id &&
+                          dis_res.items[1].stratagem_id == baseline.items[1].stratagem_id &&
+                          !dis_res.items[0].unknown_new && !dis_res.items[1].unknown_new &&
+                          dis_res.items[0].scrambled_live && dis_res.items[1].scrambled_live,
+                      "Icon-based identity recovery restores both real stratagem IDs & names under Disruptor");
+
+                // 3b. Icon-vs-code conflict catches 100% DB-collision scrambled frames!
+                hd2::HudStratagemRecognizer rec_conflict;
+                const auto conf_res = rec_conflict.Recognize(
+                    two_row_img, 3840, 2160, db, /*force_disruptor_mode=*/false, &swapped_cands);
+                CHECK(conf_res.icon_code_conflict_rows >= 1,
+                      "Icon-vs-code conflict detects real-DB-code collision on scrambled rows");
+                CHECK(conf_res.auto_disruptor_detected && conf_res.disruptor_detected,
+                      "Icon-vs-code conflict triggers auto_disruptor_detected even when 100% codes exist in DB");
+            }
+
+            // 3c. ResetGridHint clears cached grid geometry without breaking subsequent recognition
+            rec.ResetGridHint();
+            const auto after_reset = rec.Recognize(two_row_img, 3840, 2160, db, false);
+            CHECK(after_reset.ok && after_reset.items.size() == 2,
+                  "ResetGridHint cleanly allows fresh grid re-calibration");
+
+            // 3d. LoadoutRecognizer self-healing: rejects/purges poisoned in-game icons contradicting Wiki icon
+            if (baseline.items.size() == 2 && !baseline.items[0].icon.Empty() && !baseline.items[1].icon.Empty()) {
+                hd2::LoadoutRecognizer lr;
+                lr.RegisterWikiIcon(baseline.items[0].stratagem_id, baseline.items[0].icon);
+                CHECK(!lr.RegisterInGameIcon(baseline.items[0].stratagem_id, baseline.items[1].icon, 0.95f),
+                      "RegisterInGameIcon rejects poisoned icon contradicting authoritative Wiki icon");
+                CHECK(lr.RegisterInGameIcon(baseline.items[0].stratagem_id, baseline.items[0].icon, 0.95f),
+                      "RegisterInGameIcon accepts clean icon matching authoritative Wiki icon");
+
+                // Simulate pre-existing poisoned disk cache loaded BEFORE Wiki icons
+                hd2::LoadoutRecognizer lr2;
+                CHECK(lr2.RegisterInGameIcon(baseline.items[0].stratagem_id, baseline.items[1].icon, 0.90f),
+                      "Pre-existing poisoned in-game icon registers before Wiki cache exists");
+                lr2.RegisterWikiIcon(baseline.items[0].stratagem_id, baseline.items[0].icon);
+                CHECK(lr2.PurgeMismatchedInGameIcons() == 1 && !lr2.HasInGameIcon(baseline.items[0].stratagem_id),
+                      "PurgeMismatchedInGameIcons auto-purges pre-existing poisoned icon against Wiki");
+            }
+        }
+    }
+
+    // 4. Config serialization & ShouldArmDeferHoldGuard for zero-close Disruptor auto-defer
+    {
+        hd2::AppConfig def_cfg{};
+        CHECK(def_cfg.disruptor_auto_defer_call, "AppConfig::disruptor_auto_defer_call defaults to true");
+        def_cfg.disruptor_auto_defer_call = false;
+        const auto j = hd2::ConfigToJson(def_cfg);
+        hd2::AppConfig roundtrip{};
+        hd2::ConfigFromJson(j, roundtrip);
+        CHECK(!roundtrip.disruptor_auto_defer_call,
+              "AppConfig::disruptor_auto_defer_call round-trips false through JSON");
+
+        hd2::DisruptorPhaseTracker ph;
+        // Unlocked + initial scan still running (only pre-open code cached) -> arm hold-extend
+        CHECK(ph.ShouldArmDeferHoldGuard(/*now=*/10100, /*cap=*/9500, /*scanning=*/true, /*opened=*/10000, 35),
+              "Unlocked initial scan arms zero-close Disruptor hold guard");
+        // Unlocked + fresh post-open scan -> do NOT arm hold guard (0ms immediate release)
+        CHECK(!ph.ShouldArmDeferHoldGuard(/*now=*/10400, /*cap=*/10180, /*scanning=*/false, /*opened=*/10000, 35),
+              "Unlocked fresh post-open scan does not arm hold guard");
+        // Unlocked + stale (>1.35s) scan -> arm hold guard so we refresh before firing
+        CHECK(ph.ShouldArmDeferHoldGuard(/*now=*/11600, /*cap=*/10180, /*scanning=*/false, /*opened=*/10000, 35),
+              "Unlocked stale (>1.35s) scan arms hold guard");
+
+        // Phase locked at wipe=20000 (next wipe=22004, clean window starts at 20215)
+        ph.ObserveExactWipeStart(20000, 20240);
+        CHECK(!ph.ShouldArmDeferHoldGuard(/*now=*/20600, /*cap=*/20250, false, 20200, 35),
+              "Phase-locked middle of clean window leaves Ctrl UP untouched (0ms path)");
+        CHECK(ph.ShouldArmDeferHoldGuard(/*now=*/21900, /*cap=*/20250, false, 20200, 35),
+              "Phase-locked approaching wipe (<145ms left) arms zero-close hold guard");
+        CHECK(ph.ShouldArmDeferHoldGuard(/*now=*/22080, /*cap=*/20250, false, 20200, 35),
+              "Phase-locked mid-wipe animation arms zero-close hold guard");
+        CHECK(ph.ShouldArmDeferHoldGuard(/*now=*/22500, /*cap=*/20250, false, 20200, 35),
+              "Phase-locked stale pre-wipe codes arm zero-close hold guard");
     }
 }
 
@@ -2668,6 +3004,7 @@ int main(int argc, char** argv) {
     TestLoadoutShareCode(db);
     TestLoadoutPickerLogic();
     TestHudCooldownCalibration(repo, db);
+    TestDisruptorPhaseAndUpgrades(repo, db);
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";

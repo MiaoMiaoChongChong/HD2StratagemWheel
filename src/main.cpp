@@ -206,6 +206,32 @@ public:
     std::chrono::steady_clock::time_point last_hud_capture_tp{};
     bool last_hud_capture_from_wheel = false;
     hd2::DisruptorRuntimeState disruptor_state{};
+    hd2::DisruptorPhaseTracker disruptor_phase{};
+    uint64_t last_disruptor_scan_tick = 0;
+    std::vector<hd2::WheelItem> last_disruptor_live_items;
+    struct PendingDisruptorCall {
+        bool active = false;
+        uint64_t call_id = 0;
+        uint64_t created_tick = 0;
+        uint64_t deadline_tick = 0;
+        bool was_gamepad = false;
+        bool triggered_by_release_or_2nd_tap = false;
+        bool holding_menu_open = false;
+        bool toggle_menu_opened_by_us = false;
+        bool needs_menu_preopen = false;
+        uint64_t preopen_tick = 0;
+        std::string stratagem_id;
+        std::string name_zh;
+        std::string name_en;
+        std::string display_name;
+        hd2::StratagemColor color = hd2::StratagemColor::Unknown;
+        bool allow_index_fallback = false;
+        int fallback_index = -1;
+        size_t expected_live_count = 0;
+    };
+    PendingDisruptorCall pending_disruptor_call{};
+    uint64_t next_disruptor_call_id = 0;
+    bool status_banner_is_disruptor_defer = false;
     bool active_items_are_disruptor = false;
     hd2::WheelSyncState wheel_sync_state = hd2::WheelSyncState::StaticReady;
     uint64_t sync_pulse_start_tick = 0;
@@ -234,11 +260,14 @@ public:
         std::array<std::array<float, 16 * 16>, 2> feats{};
     };
     std::unordered_map<std::string, CachedCurtainIconFeats> curtain_icon_feat_cache;
+    std::shared_ptr<const std::vector<hd2::HudIconCandidate>> hud_icon_candidates_cache;
+    bool hud_icon_candidates_dirty = true;
 
     std::vector<hd2::Direction> last_called_code;
     std::string last_called_id;
     std::string last_called_name_zh;
     std::string last_called_name_en;
+    bool last_called_was_scrambled = false;
 
     double last_capture_ms = 0.0;
     double last_hud_ms = 0.0;
@@ -251,6 +280,7 @@ public:
     bool last_settings_visible = false;
     uint64_t game_fg_since_tick = 0;
     uint64_t game_bg_since_tick = 0;
+    uint64_t last_hd2_settings_poll_tick = 0;
     bool wgc_idle_released = false;
 
     std::vector<DiscoveredUnknown> unknown_discovered;
@@ -291,6 +321,7 @@ public:
 
     void RefreshDbSnapshot() {
         db_snapshot = std::make_shared<hd2::StratagemDatabase>(db);
+        hud_icon_candidates_dirty = true;
     }
 
     void RefreshLoadoutSnapshot() {
@@ -324,15 +355,19 @@ public:
     void RefreshHd2SettingsHot() {
         const hd2::Hd2UserSettings latest = hd2::ReadHd2UserSettings();
         if (!latest.found) return;
-        const bool changed = !hd2_settings.found ||
-                             latest.screen_w != hd2_settings.screen_w ||
-                             latest.screen_h != hd2_settings.screen_h ||
+        const bool geom_changed = !hd2_settings.found ||
+                                  latest.screen_w != hd2_settings.screen_w ||
+                                  latest.screen_h != hd2_settings.screen_h ||
+                                  std::fabs(latest.hud_scale - hd2_settings.hud_scale) > 0.01f;
+        const bool changed = geom_changed ||
                              latest.fullscreen != hd2_settings.fullscreen ||
                              latest.borderless_fullscreen != hd2_settings.borderless_fullscreen ||
-                             latest.hdr_enabled != hd2_settings.hdr_enabled ||
-                             std::fabs(latest.hud_scale - hd2_settings.hud_scale) > 0.01f;
+                             latest.hdr_enabled != hd2_settings.hdr_enabled;
         if (changed) {
             hd2_settings = latest;
+            if (geom_changed) {
+                scan_service.RequestResetGridHint();
+            }
             AddLog(std::string(Tr("检测到游戏配置变更: ", "Detected updated HD2 config: ")) + hd2_settings.Summary());
             if (settings_wnd.IsVisible()) PushStatusToUi();
         }
@@ -534,8 +569,9 @@ public:
         // where the centered wheel actually overlaps the top-left HUD region.
         // Schedule one 16ms tick instead of calling Sleep(16) so the hook thread never stalls.
         if (overlaps_hud) {
-            if (wheel_sync_state == hd2::WheelSyncState::Unverified) {
-                // Avoid periodic wheel flicker during calm jammer-recovery polls on narrow aspect ratios.
+            if (wheel_sync_state == hd2::WheelSyncState::Unverified ||
+                (active_items_are_disruptor && wheel_sync_state == hd2::WheelSyncState::Synced)) {
+                // Avoid periodic wheel flicker during calm jammer-recovery or 2s Disruptor polls on narrow screens.
                 pending_hud_refresh = false;
                 return;
             }
@@ -561,11 +597,19 @@ public:
         req.attempt_num = from_wheel_open ? (hud_scan_attempts + 1) : 0;
         req.save_debug_capture = cfg.debug_save_hud_captures;
         req.force_disruptor_mode = disruptor_state.IsStickyActive(now);
+        // On normal frames (disruptor_detected == false) the worker skips verification completely (0ms overhead).
+        // Under Disruptor, verify 38ms later whenever phase isn't freshly locked, near a wipe boundary, or on
+        // periodic 2s live refreshes while the wheel stays held open so Frankenstein mid-wipe hybrids are eliminated.
+        req.verify_disruptor_stable =
+            !disruptor_phase.IsPhaseFresh(now) ||
+            disruptor_phase.IsInWipeWindow(now) ||
+            (from_wheel_open && hud_scan_attempts > 0);
         req.roi_w = roi_w;
         req.roi_h = roi_h;
         req.hud_settle_delay_ms = cfg.hud_settle_delay_ms;
         req.db = db_snapshot;
-        if (cfg.pin_mission_sectors && !req.force_disruptor_mode) {
+        req.icon_candidates = BuildHudIconCandidatesSnapshot();
+        if (cfg.pin_mission_sectors) {
             req.read_cooldowns = true;
             req.cooldown_candidates = BuildCooldownCandidatesSnapshot();
             req.known_hud_slots = std::make_shared<std::unordered_map<std::string, int>>(
@@ -586,6 +630,15 @@ public:
         const uint64_t now = GetTickCount64();
         const auto now_tp = std::chrono::steady_clock::now();
         for (auto& resp : resps) {
+            if (resp.is_disruptor_call_capture) {
+                if (resp.capture_attempted) {
+                    last_hud_capture_tp = resp.capture_start_tp;
+                    has_last_hud_capture_tp = true;
+                    last_hud_capture_from_wheel = false;
+                }
+                HandlePendingDisruptorCallResponse(resp, now);
+                continue;
+            }
             hud_scan_in_flight = false;
             if (wheel_hidden_for_scan) {
                 wheel_hidden_for_scan = false;
@@ -648,9 +701,9 @@ public:
             last_hud_ms = resp.rec.elapsed_ms;
 
             if (resp.from_wheel_open) {
-                char diag[256];
+                char diag[320];
                 std::snprintf(diag, sizeof(diag),
-                              "HUD scan [%s] attempt=%d wait=%.1fms items=%zu blobs=%d slide=%d mid=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
+                              "HUD scan [%s] attempt=%d wait=%.1fms items=%zu blobs=%d slide=%d mid=%d dis=%d red=%d wipe=%d dfv=%d icc=%d cap=%.1fms rec=%.1fms p50=%d p90=%d",
                               resp.used_hdr ? "wgc_hdr" : "gdi",
                               resp.attempt_num,
                               resp.settle_waited_ms,
@@ -658,6 +711,11 @@ public:
                               resp.rec.detected_arrow_blobs,
                               resp.rec.hud_sliding_in ? 1 : 0,
                               resp.rec.pre_recognized_mid_slide ? 1 : 0,
+                              resp.rec.disruptor_detected ? 1 : 0,
+                              resp.rec.red_header_detected ? 1 : 0,
+                              resp.rec.wipe_in_progress_detected ? 1 : 0,
+                              resp.disruptor_double_frame_verified ? 1 : 0,
+                              resp.rec.icon_code_conflict_rows,
                               resp.cap_elapsed_ms,
                               resp.rec.elapsed_ms,
                               resp.rec.p50_lum,
@@ -750,11 +808,33 @@ public:
                 // Invalidate snapshot lazily; F8 scan / F9 auto-equip rebuilds it on demand without blocking the UI thread.
                 loadout_snapshot.reset();
                 curtain_icon_feat_cache.clear();
+                hud_icon_candidates_dirty = true;
+            }
+
+            if (in_disruptor) {
+                const bool rotated_vs_prev =
+                    !last_disruptor_live_items.empty() &&
+                    hd2::DidDisruptorCodesRotate(last_disruptor_live_items, resp.rec.items);
+                if (resp.disruptor_wipe_observed && resp.observed_wipe_start_tick > 0 &&
+                    (last_disruptor_live_items.empty() || rotated_vs_prev)) {
+                    disruptor_phase.ObserveExactWipeStart(resp.observed_wipe_start_tick, now);
+                    AppendDiskLog("Disruptor phase locked via live wipe observation");
+                } else if (rotated_vs_prev && last_disruptor_scan_tick > 0 &&
+                           resp.capture_start_tick > last_disruptor_scan_tick) {
+                    disruptor_phase.ObserveWipeTransition(last_disruptor_scan_tick, resp.capture_start_tick);
+                }
+                last_disruptor_live_items = resp.rec.items;
+                last_disruptor_scan_tick = resp.capture_start_tick;
+            } else {
+                disruptor_phase.Reset();
+                last_disruptor_live_items.clear();
+                last_disruptor_scan_tick = 0;
             }
 
             if (cfg.pin_mission_sectors && !in_disruptor) {
                 // Detect if MergePinnedMissionItems resets the mission pin list (new mission loadout / idle timeout)
                 // so cooldown timers and relative HUD slot memory reset in lockstep.
+                const size_t prev_pin_count = mission_pinned_items.size();
                 std::vector<std::string> prev_non_yellow_pins;
                 for (const auto& p : mission_pinned_items) {
                     if (p.color != hd2::StratagemColor::Yellow && !p.stratagem_id.empty()) {
@@ -763,6 +843,9 @@ public:
                 }
                 const auto live_items_copy = resp.rec.items;
                 cached_hud_items = MergePinnedMissionItems(live_items_copy, now);
+                if (mission_pinned_items.size() != prev_pin_count) {
+                    hud_icon_candidates_dirty = true;
+                }
                 if (prev_non_yellow_pins.size() >= 2) {
                     bool any_kept = false;
                     for (const auto& old_id : prev_non_yellow_pins) {
@@ -774,13 +857,25 @@ public:
                     }
                     if (!any_kept) {
                         cooldown_tracker.Clear();
+                        hud_icon_candidates_dirty = true;
                     }
                 }
                 cooldown_tracker.OnHudReadyItems(live_items_copy, resp.rec.item_row_cys, resp.rec.grid,
                                                  mission_pinned_items, db, now);
                 cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
+            } else if (cfg.pin_mission_sectors && in_disruptor && !mission_pinned_items.empty()) {
+                // Under Cognitive Disruptor, overlay fresh scrambled codes onto canonical pinned sectors
+                // (preserving exact sector clock angles & real names without mutating mission_pinned_items!).
+                const auto live_items_copy = resp.rec.items;
+                cached_hud_items = hd2::BuildDisruptorPinnedWheelItems(mission_pinned_items, live_items_copy);
+                cooldown_tracker.OnHudReadyItems(live_items_copy, resp.rec.item_row_cys, resp.rec.grid,
+                                                 mission_pinned_items, db, now);
+                cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
             } else {
                 cached_hud_items = std::move(resp.rec.items);
+                if (cfg.pin_mission_sectors && in_disruptor) {
+                    cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
+                }
             }
             cached_hud_tick = now;
             disruptor_state.cached_hud_is_disruptor = in_disruptor;
@@ -791,15 +886,9 @@ public:
                 // and immediately replacing on Cognitive Disruptor transitions or code rotations.
                 const bool prev_was_unverified = (wheel_sync_state == hd2::WheelSyncState::Unverified);
                 const bool user_already_aiming = !active_items.empty() && (tracker.Evaluate().sector >= 0);
-                bool disruptor_codes_rotated = false;
-                if (active_items_are_disruptor && in_disruptor && active_items.size() == cached_hud_items.size()) {
-                    for (size_t i = 0; i < active_items.size(); ++i) {
-                        if (active_items[i].code != cached_hud_items[i].code) {
-                            disruptor_codes_rotated = true;
-                            break;
-                        }
-                    }
-                }
+                const bool disruptor_codes_rotated =
+                    active_items_are_disruptor && in_disruptor &&
+                    hd2::DidDisruptorCodesRotate(active_items, cached_hud_items);
                 const bool same_layout = hd2::HasSameSectorLayout(active_items, cached_hud_items);
                 const bool items_changed = prev_was_unverified ||
                                            (active_items_are_disruptor != in_disruptor) ||
@@ -832,15 +921,29 @@ public:
                 }
                 force_render = true;
                 dirty_render = true;
-                pending_hud_refresh = false;
+                if (in_disruptor) {
+                    // Continuously refresh live scrambled codes right after each 2.004s wipe while wheel stays open.
+                    pending_hud_refresh = true;
+                    fast_settle_retry_pending = false;
+                    const uint64_t next_tick = disruptor_phase.NextCleanCaptureTickMs(now);
+                    const uint64_t wait_ms = (next_tick > now) ? (next_tick - now) : 350ULL;
+                    next_hud_scan_tp = std::max(now_tp + std::chrono::milliseconds(wait_ms), min_gap_tp);
+                } else {
+                    pending_hud_refresh = false;
+                }
             }
         }
 
-        if (wheel_active && pending_hud_refresh && !hud_scan_in_flight) {
+        if (wheel_active && pending_hud_refresh && !hud_scan_in_flight &&
+            (fast_settle_retry_pending ||
+             std::chrono::steady_clock::now() + std::chrono::milliseconds(120) >= next_hud_scan_tp)) {
             HWND fg = nullptr;
             if (IsGameAllowed(&fg)) {
                 DispatchHudScanAsync(fg, true);
             }
+        }
+        if (wheel_active) {
+            SyncDisruptorDeferHoldGuard(now);
         }
         if (wheel_active && dirty_render && !wheel_hidden_for_scan) {
             RenderWheel();
@@ -850,29 +953,93 @@ public:
         }
     }
 
+    const CachedCurtainIconFeats& GetOrBuildCurtainIconFeats(const std::string& id) {
+        auto cit = curtain_icon_feat_cache.find(id);
+        if (cit != curtain_icon_feat_cache.end()) return cit->second;
+        CachedCurtainIconFeats built{};
+        std::array<const hd2::BgraImage*, 2> imgs{};
+        const int n_imgs = loadout_rec.GetIconImages(id, imgs);
+        for (int i = 0; i < n_imgs && built.count < 2; ++i) {
+            if (imgs[i] && !imgs[i]->Empty() &&
+                hd2::HudStratagemRecognizer::BuildCurtainIconFeature16(
+                    *imgs[i], 0.0f, 0.0f,
+                    static_cast<float>(imgs[i]->width), static_cast<float>(imgs[i]->height),
+                    built.feats[static_cast<size_t>(built.count)])) {
+                ++built.count;
+            }
+        }
+        return curtain_icon_feat_cache.emplace(id, std::move(built)).first->second;
+    }
+
+    std::shared_ptr<const std::vector<hd2::HudIconCandidate>> BuildHudIconCandidatesSnapshot() {
+        if (!hud_icon_candidates_dirty && hud_icon_candidates_cache) {
+            return hud_icon_candidates_cache;
+        }
+        auto cands = std::make_shared<std::vector<hd2::HudIconCandidate>>();
+        const auto& entries = db.Entries();
+        cands->reserve(entries.size());
+
+        const hd2::LoadoutPreset* active_lp = hd2::GetActiveLoadoutPreset(cfg);
+        auto is_priority_id = [&](const std::string& id) -> bool {
+            if (id.empty()) return false;
+            for (const auto& p : mission_pinned_items) {
+                if (p.stratagem_id == id) return true;
+            }
+            for (const auto& lid : cfg.loadout_slots) {
+                if (lid == id) return true;
+            }
+            if (active_lp) {
+                for (const auto& lid : active_lp->slots) {
+                    if (lid == id) return true;
+                }
+            }
+            static const char* const kUniversalMissionIds[] = {
+                "reinforce", "resupply", "sos_beacon", "hellbomb", "seaf_artillery",
+                "eagle_rearm", "super_earth_flag", "seismic_probe", "upload_data",
+                "prospecting_drill", "hive_breaker_drill", "tectonic_drill",
+                "orbital_illumination_flare", "dark_fluid_vessel", "sssd_delivery",
+            };
+            for (const char* u : kUniversalMissionIds) {
+                if (id == u) return true;
+            }
+            return false;
+        };
+
+        const auto& slots_map = cooldown_tracker.KnownHudSlots();
+        for (const auto& e : entries) {
+            if (e.id.empty()) continue;
+            const auto& feats = GetOrBuildCurtainIconFeats(e.id);
+            if (feats.count <= 0) continue;
+            hd2::HudIconCandidate c{};
+            c.stratagem_id = e.id;
+            c.name_zh = e.name_zh;
+            c.name_en = e.name_en;
+            c.canonical_code = e.code;
+            c.color = e.color;
+            c.is_mission_known = is_priority_id(e.id);
+            const auto sit = slots_map.find(e.id);
+            if (sit != slots_map.end()) {
+                c.has_known_slot = true;
+                c.known_slot = sit->second;
+            }
+            c.feat_count = feats.count;
+            c.feats = feats.feats;
+            cands->push_back(std::move(c));
+        }
+
+        hud_icon_candidates_cache = cands;
+        hud_icon_candidates_dirty = false;
+        return hud_icon_candidates_cache;
+    }
+
     std::shared_ptr<const std::vector<hd2::HudCooldownCandidate>> BuildCooldownCandidatesSnapshot() {
         auto cands = std::make_shared<std::vector<hd2::HudCooldownCandidate>>();
         const auto& slots_map = cooldown_tracker.KnownHudSlots();
 
         auto fill_feats = [&](const std::string& id, hd2::HudCooldownCandidate& c) {
-            auto cit = curtain_icon_feat_cache.find(id);
-            if (cit == curtain_icon_feat_cache.end()) {
-                CachedCurtainIconFeats built{};
-                std::array<const hd2::BgraImage*, 2> imgs{};
-                const int n_imgs = loadout_rec.GetIconImages(id, imgs);
-                for (int i = 0; i < n_imgs && built.count < 2; ++i) {
-                    if (imgs[i] && !imgs[i]->Empty() &&
-                        hd2::HudCooldownReader::BuildCurtainIconFeature16(
-                            *imgs[i], 0.0f, 0.0f,
-                            static_cast<float>(imgs[i]->width), static_cast<float>(imgs[i]->height),
-                            built.feats[static_cast<size_t>(built.count)])) {
-                        ++built.count;
-                    }
-                }
-                cit = curtain_icon_feat_cache.emplace(id, std::move(built)).first;
-            }
-            c.feat_count = cit->second.count;
-            c.feats = cit->second.feats;
+            const auto& feats = GetOrBuildCurtainIconFeats(id);
+            c.feat_count = feats.count;
+            c.feats = feats.feats;
         };
 
         auto add_candidate = [&](const std::string& id, hd2::StratagemColor color, bool preloaded_only) {
@@ -903,9 +1070,17 @@ public:
             add_candidate(p.stratagem_id, p.color, false);
         }
 
-        // 2. Preloaded loadout_slots (A/B/C/D) + universal Resupply as verified-on-sight candidates:
-        //    only promoted if the live HUD displays a high-confidence matching cooldown/inbound icon (zero ghosts!).
+        // 2. Preloaded loadout_slots (A/B/C/D) + active F9 preset slots + universal Resupply as
+        //    verified-on-sight candidates (only promoted if live HUD shows matching cooldown/inbound icon).
         add_candidate("resupply", hd2::StratagemColor::Yellow, true);
+        if (const hd2::LoadoutPreset* active_lp = hd2::GetActiveLoadoutPreset(cfg)) {
+            for (const auto& lid : active_lp->slots) {
+                if (lid.empty()) continue;
+                if (const auto* dbe = db.FindById(lid)) {
+                    add_candidate(dbe->id, dbe->color, true);
+                }
+            }
+        }
         for (const auto& lid : cfg.loadout_slots) {
             if (lid.empty()) continue;
             if (const auto* dbe = db.FindById(lid)) {
@@ -915,13 +1090,340 @@ public:
         return cands;
     }
 
+    void SyncDisruptorDeferHoldGuard(uint64_t now) {
+        const bool eligible =
+            wheel_active && !wheel_preview_mode && !wheel_opened_by_gamepad &&
+            cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
+            cfg.disruptor_auto_defer_call &&
+            cfg.trigger_mode == hd2::TriggerMode::ReleaseOpenKey &&
+            cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold &&
+            !cfg.hud_always_visible_poll &&
+            (active_items_are_disruptor || disruptor_state.IsStickyActive(now));
+        if (!eligible) {
+            input.SetDisruptorDeferHoldGuard(false, 0);
+            return;
+        }
+        const bool should_arm = disruptor_phase.ShouldArmDeferHoldGuard(
+            now,
+            last_disruptor_scan_tick,
+            wheel_sync_state == hd2::WheelSyncState::Scanning,
+            wheel_opened_tick,
+            cfg.post_open_delay_ms,
+            /*lookahead_ms=*/60ULL);
+        input.SetDisruptorDeferHoldGuard(should_arm, 900u);
+    }
+
+    void CancelPendingDisruptorCall(bool hide_banner = true,
+                                    bool user_cancelled = false,
+                                    bool close_toggle_menu = true) {
+        input.SetDisruptorCancelGate(false, false, 0);
+        if (!pending_disruptor_call.active) {
+            input.ReleaseDisruptorDeferHold(true);
+            return;
+        }
+        const bool was_toggle_open = pending_disruptor_call.toggle_menu_opened_by_us;
+        pending_disruptor_call = {};
+        scan_service.SetActiveDisruptorCall(0);
+        input.ReleaseDisruptorDeferHold(true);
+        if (close_toggle_menu && was_toggle_open && hd2::InputEngine::IsForegroundHelldivers2()) {
+            hd2::MacroJob close_job = MakeBaseMacroJob({}, "DisruptorDeferCancelClose");
+            close_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
+            close_job.pre_open_delay_ms = 0;
+            close_job.post_open_delay_ms = 0;
+            input.EnqueueMacro(std::move(close_job));
+        }
+        if (hide_banner && status_banner_is_disruptor_defer) {
+            status_banner_is_disruptor_defer = false;
+            status_banner_hide_tick = 0;
+            status_banner.Hide();
+        }
+        if (user_cancelled) {
+            AppendDiskLog("Pending Disruptor post-wipe call cancelled by user");
+        }
+        UpdateTimerCadence();
+    }
+
+    void ShowDisruptorCallDeferredBanner(HWND fg_wnd, const std::string& strat_name, bool allow_rmb_cancel) {
+        hd2::StatusBannerState bs{};
+        bs.tone = hd2::StatusBannerTone::Active;
+        bs.title = TrW(L"⚡ 干扰换码中 · 稍候自动呼叫", L"⚡ Disruptor Scrambling · Auto-Firing");
+        bs.detail = hd2::Utf8ToWide(strat_name.empty() ? std::string(Tr("目标战备", "Stratagem")) : strat_name);
+        if (allow_rmb_cancel) {
+            bs.cancel_hint = TrW(L"右键 / Esc 秒取消", L"RMB / Esc to cancel");
+        } else {
+            bs.cancel_hint = TrW(L"Esc / 呼出键取消", L"Esc / Open key to cancel");
+        }
+        status_banner_is_disruptor_defer = true;
+        status_banner.Show(fg_wnd, bs);
+        status_banner_hide_tick = GetTickCount64() + 1800u;
+        UpdateTimerCadence();
+    }
+
+    void ShowDisruptorHotkeyBlockedBanner(HWND fg_wnd, const std::string& strat_name) {
+        status_banner_is_disruptor_defer = false;
+        hd2::StatusBannerState bs{};
+        bs.tone = hd2::StatusBannerTone::Warning;
+        bs.title = TrW(L"⚡ 认知干扰中 · 已拦截固定快捷键", L"⚡ Cognitive Disruptor · Static Hotkey Blocked");
+        if (IsEn()) {
+            bs.detail = hd2::Utf8ToWide(
+                (strat_name.empty() ? "Stratagem code" : strat_name) +
+                " is scrambled; open the wheel for live codes.");
+        } else {
+            bs.detail = hd2::Utf8ToWide(
+                (strat_name.empty() ? "战备指令" : strat_name) +
+                " 已被干扰塔乱码，请打开轮盘查看并呼叫实时码。");
+        }
+        status_banner.Show(fg_wnd, bs);
+        status_banner_hide_tick = GetTickCount64() + 2200u;
+        UpdateTimerCadence();
+    }
+
+    void ShowDisruptorCallAbortedBanner(HWND fg_wnd, const std::string& strat_name) {
+        status_banner_is_disruptor_defer = false;
+        hd2::StatusBannerState bs{};
+        bs.tone = hd2::StatusBannerTone::Warning;
+        bs.title = TrW(L"⚡ 干扰码刚刷新 · 未捕获新码", L"⚡ Disruptor Scrambled · Capture Missed");
+        if (IsEn()) {
+            bs.detail = hd2::Utf8ToWide(
+                (strat_name.empty() ? "Stratagem" : strat_name) +
+                " could not be verified post-wipe; reopen wheel to call safely.");
+        } else {
+            bs.detail = hd2::Utf8ToWide(
+                (strat_name.empty() ? "该战备" : strat_name) +
+                " 刷新后未捕获到有效新码，已拦截旧码以防误呼。");
+        }
+        status_banner.Show(fg_wnd, bs);
+        status_banner_hide_tick = GetTickCount64() + 1800u;
+        UpdateTimerCadence();
+    }
+
+    bool TryFindFreshDisruptorLiveCode(const std::string& stratagem_id,
+                                       uint64_t now,
+                                       std::vector<hd2::Direction>& out_code) const {
+        if (stratagem_id.empty() || last_disruptor_live_items.empty() || last_disruptor_scan_tick == 0) {
+            return false;
+        }
+        if (now < last_disruptor_scan_tick || (now - last_disruptor_scan_tick) > 1450ULL) {
+            return false;
+        }
+        if (disruptor_phase.IsInWipeWindow(now)) {
+            return false;
+        }
+        if (disruptor_phase.IsPhaseFresh(now)) {
+            const uint64_t last_w = disruptor_phase.LastWipeTickMs(now);
+            if (last_disruptor_scan_tick < last_w + hd2::DisruptorPhaseTracker::kWipeDurationMs) {
+                return false;
+            }
+            const uint64_t need_lead =
+                static_cast<uint64_t>(std::max(0, cfg.post_open_delay_ms)) +
+                hd2::DisruptorPhaseTracker::kReopenExtraLeadMs;
+            if (disruptor_phase.TimeUntilNextWipeMs(now) <= need_lead) {
+                return false;
+            }
+        }
+        for (const auto& it : last_disruptor_live_items) {
+            if (!it.unknown_new && !it.on_cooldown && it.stratagem_id == stratagem_id && !it.code.empty()) {
+                out_code = it.code;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void DispatchPendingDisruptorCallCapture(HWND fg_wnd, uint64_t wait_until_capture_ms) {
+        if (!pending_disruptor_call.active) return;
+        if (!db_snapshot) RefreshDbSnapshot();
+        float roi_w = 0.26f;
+        float roi_h = 0.66f;
+        ComputeAdaptiveHudRoi(fg_wnd, roi_w, roi_h);
+
+        const uint64_t now = GetTickCount64();
+        const auto now_tp = std::chrono::steady_clock::now();
+        const uint64_t delay_ms = (wait_until_capture_ms > now) ? (wait_until_capture_ms - now) : 0ULL;
+
+        HudScanRequest req{};
+        req.wheel_session_id = 0;
+        req.is_disruptor_call_capture = true;
+        req.disruptor_call_id = pending_disruptor_call.call_id;
+        req.has_capture_not_before = (delay_ms > 0);
+        req.capture_not_before = now_tp + std::chrono::milliseconds(delay_ms);
+        req.fg_wnd = fg_wnd;
+        req.backend = cfg.capture_backend;
+        req.from_wheel_open = false;
+        req.only_in_game = cfg.only_in_game;
+        req.save_debug_capture = cfg.debug_save_hud_captures;
+        req.force_disruptor_mode = true;
+        req.verify_disruptor_stable = true;
+        req.roi_w = roi_w;
+        req.roi_h = roi_h;
+        req.hud_settle_delay_ms = cfg.hud_settle_delay_ms;
+        req.db = db_snapshot;
+        req.icon_candidates = BuildHudIconCandidatesSnapshot();
+
+        scan_service.SetActiveDisruptorCall(pending_disruptor_call.call_id);
+        scan_service.SubmitHudScan(std::move(req));
+    }
+
+    void HandlePendingDisruptorCallResponse(HudScanResponse& resp, uint64_t now) {
+        if (resp.cancelled || !pending_disruptor_call.active ||
+            resp.disruptor_call_id != pending_disruptor_call.call_id) {
+            return;
+        }
+        const PendingDisruptorCall call = pending_disruptor_call;
+        pending_disruptor_call = {};
+        scan_service.SetActiveDisruptorCall(0);
+        input.SetDisruptorCancelGate(false, false, 0);
+        if (status_banner_is_disruptor_defer) {
+            status_banner_is_disruptor_defer = false;
+            status_banner_hide_tick = 0;
+            status_banner.Hide();
+        }
+
+        auto cleanup_held_menu = [&](bool game_still_fg) {
+            input.ReleaseDisruptorDeferHold(true);
+            if (call.toggle_menu_opened_by_us && game_still_fg) {
+                hd2::MacroJob close_job = MakeBaseMacroJob({}, "DisruptorDeferAbortClose");
+                close_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
+                close_job.pre_open_delay_ms = 0;
+                close_job.post_open_delay_ms = 0;
+                input.EnqueueMacro(std::move(close_job));
+            }
+            UpdateTimerCadence();
+        };
+
+        HWND fg = nullptr;
+        if (!IsGameAllowed(&fg)) {
+            cleanup_held_menu(false);
+            return;
+        }
+
+        const std::string call_label =
+            IsEn() ? (!call.name_en.empty() ? call.name_en : call.display_name)
+                   : (!call.name_zh.empty() ? call.name_zh : call.display_name);
+
+        if (!resp.cap_ok || !resp.rec.ok || resp.rec.items.empty()) {
+            cleanup_held_menu(true);
+            AppendDiskLog("Pending Disruptor post-wipe call capture missed (0 items); aborted safely");
+            ShowDisruptorCallAbortedBanner(fg, call_label);
+            return;
+        }
+
+        const bool in_disruptor = resp.rec.disruptor_detected;
+        disruptor_state.UpdateFromScan(now, resp.rec.auto_disruptor_detected, in_disruptor);
+        if (in_disruptor) {
+            const bool rotated_vs_prev =
+                !last_disruptor_live_items.empty() &&
+                hd2::DidDisruptorCodesRotate(last_disruptor_live_items, resp.rec.items);
+            if (resp.disruptor_wipe_observed && resp.observed_wipe_start_tick > 0 &&
+                (last_disruptor_live_items.empty() || rotated_vs_prev)) {
+                disruptor_phase.ObserveExactWipeStart(resp.observed_wipe_start_tick, now);
+            } else if (rotated_vs_prev && last_disruptor_scan_tick > 0 &&
+                       resp.capture_start_tick > last_disruptor_scan_tick) {
+                disruptor_phase.ObserveWipeTransition(last_disruptor_scan_tick, resp.capture_start_tick);
+            }
+            last_disruptor_live_items = resp.rec.items;
+            last_disruptor_scan_tick = resp.capture_start_tick;
+        } else {
+            disruptor_phase.Reset();
+            last_disruptor_live_items.clear();
+            last_disruptor_scan_tick = 0;
+        }
+
+        if (cfg.pin_mission_sectors && in_disruptor && !mission_pinned_items.empty()) {
+            cached_hud_items = hd2::BuildDisruptorPinnedWheelItems(mission_pinned_items, resp.rec.items);
+            cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
+        } else {
+            cached_hud_items = resp.rec.items;
+        }
+        cached_hud_tick = now;
+        disruptor_state.cached_hud_is_disruptor = in_disruptor;
+
+        const hd2::WheelItem* matched = nullptr;
+        if (!call.stratagem_id.empty() && !call.allow_index_fallback) {
+            for (const auto& it : resp.rec.items) {
+                if (!it.unknown_new && !it.on_cooldown && it.stratagem_id == call.stratagem_id && !it.code.empty()) {
+                    matched = &it;
+                    break;
+                }
+            }
+        } else if (call.allow_index_fallback && call.fallback_index >= 0 &&
+                   static_cast<size_t>(call.fallback_index) < resp.rec.items.size() &&
+                   resp.rec.items.size() == call.expected_live_count) {
+            const auto& cand = resp.rec.items[static_cast<size_t>(call.fallback_index)];
+            if (!cand.on_cooldown && !cand.code.empty() &&
+                (call.color == hd2::StratagemColor::Unknown || cand.color == call.color)) {
+                matched = &cand;
+            }
+        }
+
+        if (!matched) {
+            cleanup_held_menu(true);
+            AppendDiskLog("Pending Disruptor post-wipe call could not match target stratagem -> aborted safely");
+            ShowDisruptorCallAbortedBanner(fg, call_label);
+            return;
+        }
+
+        last_called_code = matched->code;
+        last_called_id = matched->unknown_new ? std::string() : matched->stratagem_id;
+        last_called_name_zh = !matched->name_zh.empty() ? matched->name_zh : call.name_zh;
+        last_called_name_en = !matched->name_en.empty() ? matched->name_en : call.name_en;
+        last_called_was_scrambled = in_disruptor;
+        if (!matched->unknown_new && !matched->stratagem_id.empty()) {
+            cooldown_tracker.OnStratagemCalled(matched->stratagem_id, now);
+        }
+
+        const std::string chosen_name = matched->LocalizedName(cfg.language);
+        hd2::MacroJob job = MakeBaseMacroJob(matched->code, chosen_name);
+        job.pre_open_delay_ms = 0;
+
+        if (call.holding_menu_open && input.TransferDisruptorHoldToMacroGuard()) {
+            // Zero-close Hold extend (or synthetic pre-open Hold): menu is ALREADY open -> fire straight in
+            // and let HoldGuardCleanup send the matching open_key UP right after the final arrow!
+            job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+            job.guard_open_key_release = true;
+        } else if (call.toggle_menu_opened_by_us) {
+            // Overlapped Toggle pre-open already opened the menu -> fire straight in!
+            job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+        } else if (call.was_gamepad) {
+            job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
+                                  ? hd2::MacroOpenAction::TapToggleOpenKey
+                                  : hd2::MacroOpenAction::HoldOpenKeyDuring;
+        } else if (!call.triggered_by_release_or_2nd_tap) {
+            if (cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold) {
+                const bool open_still_held = (GetAsyncKeyState(static_cast<int>(cfg.open_key_vk)) & 0x8000) != 0;
+                if (open_still_held) {
+                    job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+                    job.guard_open_key_release = true;
+                } else {
+                    job.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
+                }
+            } else {
+                job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+            }
+        } else {
+            job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
+                                  ? hd2::MacroOpenAction::TapToggleOpenKey
+                                  : hd2::MacroOpenAction::HoldOpenKeyDuring;
+        }
+
+        input.EnqueueMacro(std::move(job));
+        if (in_disruptor) {
+            disruptor_phase.MarkInputFreezeOccurred();
+        }
+        UpdateTimerCadence();
+        AddLog(std::string(Tr("干扰相位同步呼叫: ", "Disruptor phase-synced call: ")) +
+               chosen_name + " [" + hd2::CodeToString(matched->code) + "]");
+        if (settings_wnd.IsVisible()) PushStatusToUi();
+    }
+
     void FinishHudCooldownScanOnMainThread() {
         std::deque<hd2::HudCooldownScanResponse> resps = scan_service.DrainCooldownResponses();
         const uint64_t now = GetTickCount64();
-        if (!cfg.pin_mission_sectors || disruptor_state.IsStickyActive(now) ||
-            disruptor_state.cached_hud_is_disruptor) {
+        if (!cfg.pin_mission_sectors) {
             return;
         }
+        const bool in_disruptor = disruptor_state.IsStickyActive(now) ||
+                                  disruptor_state.cached_hud_is_disruptor;
 
         bool any_changed = false;
         bool layout_changed = false;
@@ -949,7 +1451,7 @@ public:
                     };
                     mark_cd(mission_pinned_items);
                     mark_cd(cached_hud_items);
-                    if (wheel_active && !wheel_preview_mode && !active_items_are_disruptor) {
+                    if (wheel_active && !wheel_preview_mode) {
                         mark_cd(active_items);
                     }
                 }
@@ -958,9 +1460,9 @@ public:
                 any_changed = true;
                 char diag[224];
                 std::snprintf(diag, sizeof(diag),
-                              "HUD cooldown phase2: rows=%zu matched=%d promoted=%zu rec=%.2fms",
+                              "HUD cooldown phase2: rows=%zu matched=%d promoted=%zu dis=%d rec=%.2fms",
                               cd_resp.result.rows.size(), matched_cnt, promoted.size(),
-                              cd_resp.result.elapsed_ms);
+                              in_disruptor ? 1 : 0, cd_resp.result.elapsed_ms);
                 AppendDiskLog(diag);
             }
 
@@ -997,12 +1499,17 @@ public:
                     mission_pinned_items.push_back(item);
                 }
                 mission_pinned_tick = now;
+                hud_icon_candidates_dirty = true;
 
                 // Keep cached_hud_items aligned (pinned items first, dynamic contextual yellows after).
                 const bool in_cache = std::any_of(
                     cached_hud_items.begin(), cached_hud_items.end(),
                     [&](const hd2::WheelItem& x) { return x.stratagem_id == promo_id; });
                 if (!in_cache) {
+                    if (in_disruptor) {
+                        item.db_verified = false;
+                        item.scrambled_live = true;
+                    }
                     if (promo_id == "resupply") {
                         auto ins = cached_hud_items.begin();
                         if (ins != cached_hud_items.end() && ins->stratagem_id == "reinforce") ++ins;
@@ -1021,7 +1528,7 @@ public:
 
         cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
 
-        if (wheel_active && !wheel_preview_mode && !active_items_are_disruptor) {
+        if (wheel_active && !wheel_preview_mode) {
             if (layout_changed) {
                 const bool user_already_aiming = !active_items.empty() && (tracker.Evaluate().sector >= 0);
                 if (!user_already_aiming) {
@@ -1048,15 +1555,21 @@ public:
         mission_pinned_items.clear();
         mission_pinned_tick = 0;
         cooldown_tracker.Clear();
+        hud_icon_candidates_dirty = true;
     }
 
     void ClearMissionHudCache() {
+        CancelPendingDisruptorCall();
         ResetMissionPins();
         cached_hud_items.clear();
         cached_hud_tick = 0;
         disruptor_state.cached_hud_is_disruptor = false;
         disruptor_state.active_until_tick = 0;
+        disruptor_phase.Reset();
+        last_disruptor_live_items.clear();
+        last_disruptor_scan_tick = 0;
         bg_poll_drop_streak = 0;
+        scan_service.RequestResetGridHint();
     }
 
     void ApplyDeferredLiveUpdateIfCentered(uint64_t now) {
@@ -1068,8 +1581,7 @@ public:
         }
         active_items = cached_hud_items;
         active_items_are_disruptor = disruptor_state.cached_hud_is_disruptor;
-        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
-            cfg.pin_mission_sectors && !active_items_are_disruptor) {
+        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud && cfg.pin_mission_sectors) {
             cooldown_tracker.ApplyToWheelItems(active_items, db, now);
         }
         tracker.Configure(static_cast<int>(active_items.size()),
@@ -1197,7 +1709,8 @@ public:
         HWND main_hwnd = settings_wnd.Handle();
         if (!main_hwnd) return;
 
-        const UINT desired_ms = (wheel_active || wheel_preview_mode || crosshair_preview_mode)
+        const UINT desired_ms = (wheel_active || wheel_preview_mode || crosshair_preview_mode ||
+                                 pending_disruptor_call.active)
                                     ? 16u
                                     : ((last_game_fg || loadout_picker_active || status_banner_hide_tick != 0) ? 200u : 1000u);
         if (desired_ms != current_main_timer_ms) {
@@ -1343,6 +1856,8 @@ public:
     void OpenWheel(bool by_gamepad = false) {
         if (auto_equip_busy.load(std::memory_order_acquire)) return;
         if (loadout_picker_active) CloseLoadoutPicker();
+        CancelPendingDisruptorCall(/*hide_banner=*/true, /*user_cancelled=*/pending_disruptor_call.active,
+                                   /*close_toggle_menu=*/false);
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
 
@@ -1393,8 +1908,7 @@ public:
         crosshair.ClearToTransparent();
 
         const bool was_shown = overlay.IsWindowShown();
-        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
-            cfg.pin_mission_sectors && !active_items_are_disruptor) {
+        if (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud && cfg.pin_mission_sectors) {
             cooldown_tracker.ApplyToWheelItems(active_items, db, wheel_opened_tick);
             last_cd_render_sec_bucket = wheel_opened_tick / 1000ULL;
         }
@@ -1404,6 +1918,7 @@ public:
         // Arm confirm click/key swallow gate ONLY when opened via keyboard/mouse and TriggerMode uses click/custom key.
         const bool need_click_gate = !by_gamepad && (cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey);
         input.SetWheelConfirmGate(need_click_gate, cfg.trigger_mode, cfg.trigger_custom_vk, 12000);
+        SyncDisruptorDeferHoldGuard(wheel_opened_tick);
         force_render = true;
         dirty_render = true;
         UpdateGamepadPolling();
@@ -1445,9 +1960,14 @@ public:
         const bool valid_sel = commit && !was_preview &&
                                math.sector >= 0 && math.sector < static_cast<int>(active_items.size()) &&
                                !hd2::IsWheelItemBlockedByCooldown(active_items[math.sector]);
+        const bool was_disruptor_wheel = active_items_are_disruptor;
+        const bool was_scanning_before_close = (wheel_sync_state == hd2::WheelSyncState::Scanning);
+        const bool had_swallowed_open_up = input.HasDisruptorHeldOpenKey();
+        const size_t active_count_before_close = active_items.size();
         hd2::WheelItem chosen{};
         if (valid_sel) chosen = active_items[math.sector];
 
+        input.SetDisruptorDeferHoldGuard(false, 0);
         wheel_active = false;
         scan_service.SetActiveWheelSession(0);
         wheel_preview_mode = false;
@@ -1493,18 +2013,112 @@ public:
         }
 
         if (valid_sel && !chosen.code.empty()) {
+            const bool is_disruptor_call =
+                was_disruptor_wheel || chosen.scrambled_live ||
+                (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
+                 disruptor_state.IsStickyActive(now));
+            const bool menu_already_open =
+                had_swallowed_open_up || (!was_gamepad && !triggered_by_release_or_2nd_tap);
+            const bool reopens_menu = !menu_already_open;
+            const int pre_delay = reopens_menu ? cfg.post_open_delay_ms : 0;
+
+            // Smart first-arrow-freeze scheduling under Cognitive Disruptor (opt-out via cfg.disruptor_auto_defer_call):
+            // - Fires with 0ms delay whenever active codes are clean and Arrow #1 beats the next wipe.
+            // - On the ~15% boundary where a wipe is in-flight/imminent or initial scan isn't done yet,
+            //   holds the menu open with 0ms animation (or overlaps pre-open for Toggle/Gamepad) until
+            //   the fresh post-wipe code settles, then fires automatically; RMB / Esc / OpenKey cancels instantly.
+            if (is_disruptor_call && cfg.disruptor_auto_defer_call && game_fg && game_fg_hwnd) {
+                auto timing = disruptor_phase.EvaluateCallTiming(
+                    now, last_disruptor_scan_tick, reopens_menu, pre_delay, cfg.post_open_delay_ms);
+                if (timing.fire_immediately && was_scanning_before_close &&
+                    last_disruptor_scan_tick < wheel_opened_tick &&
+                    !disruptor_phase.IsPhaseFresh(now)) {
+                    timing.fire_immediately = false;
+                    timing.wait_until_capture_ms = now;
+                }
+                if (!timing.fire_immediately) {
+                    uint64_t capture_tick = std::max(now, timing.wait_until_capture_ms);
+                    bool needs_preopen = false;
+                    uint64_t preopen_tick = 0;
+                    if (menu_already_open) {
+                        const uint64_t min_settle =
+                            cfg.hud_always_visible_poll
+                                ? now
+                                : (wheel_opened_tick + static_cast<uint64_t>(std::max(0, cfg.hud_settle_delay_ms)));
+                        if (capture_tick < min_settle) capture_tick = min_settle;
+                    } else if (!cfg.hud_always_visible_poll) {
+                        const uint64_t settle_ms = static_cast<uint64_t>(std::max(50, cfg.hud_settle_delay_ms));
+                        const uint64_t earliest_preopen =
+                            now + static_cast<uint64_t>(std::max(15, cfg.post_open_delay_ms));
+                        if (capture_tick >= earliest_preopen + settle_ms) {
+                            preopen_tick = capture_tick - settle_ms;
+                        } else {
+                            preopen_tick = earliest_preopen;
+                            capture_tick = preopen_tick + settle_ms;
+                        }
+                        needs_preopen = true;
+                    }
+
+                    PendingDisruptorCall p{};
+                    p.active = true;
+                    p.call_id = ++next_disruptor_call_id;
+                    p.created_tick = now;
+                    p.deadline_tick = std::max(capture_tick + 900ULL, now + 1500ULL);
+                    p.was_gamepad = was_gamepad;
+                    p.triggered_by_release_or_2nd_tap = triggered_by_release_or_2nd_tap;
+                    p.holding_menu_open = had_swallowed_open_up;
+                    p.needs_menu_preopen = needs_preopen;
+                    p.preopen_tick = preopen_tick;
+                    p.stratagem_id = chosen.unknown_new ? std::string() : chosen.stratagem_id;
+                    p.name_zh = !chosen.name_zh.empty() ? chosen.name_zh : chosen.display_name;
+                    p.name_en = !chosen.name_en.empty() ? chosen.name_en : chosen.display_name;
+                    p.display_name = chosen.display_name;
+                    p.color = chosen.color;
+                    p.allow_index_fallback = chosen.unknown_new || chosen.stratagem_id.empty();
+                    p.fallback_index = math.sector;
+                    p.expected_live_count = active_count_before_close;
+                    pending_disruptor_call = std::move(p);
+
+                    const bool allow_rmb_cancel =
+                        was_gamepad || (cfg.trigger_mode != hd2::TriggerMode::MouseRight);
+                    input.SetDisruptorCancelGate(true, allow_rmb_cancel, 1800u);
+                    ShowDisruptorCallDeferredBanner(
+                        game_fg_hwnd, chosen.LocalizedName(cfg.language), allow_rmb_cancel);
+
+                    char defer_log[192];
+                    std::snprintf(defer_log, sizeof(defer_log),
+                                  "Disruptor call deferred for post-wipe capture (wait=%llums, hold_ext=%d, preopen=%d, id=%s)",
+                                  static_cast<unsigned long long>(
+                                      (capture_tick > now) ? (capture_tick - now) : 0ULL),
+                                  pending_disruptor_call.holding_menu_open ? 1 : 0,
+                                  pending_disruptor_call.needs_menu_preopen ? 1 : 0,
+                                  pending_disruptor_call.stratagem_id.empty()
+                                      ? "<unknown>"
+                                      : pending_disruptor_call.stratagem_id.c_str());
+                    AppendDiskLog(defer_log);
+                    DispatchPendingDisruptorCallCapture(game_fg_hwnd, capture_tick);
+                    return;
+                }
+            }
+
             last_called_code = chosen.code;
-            last_called_id = chosen.stratagem_id;
+            last_called_id = chosen.unknown_new ? std::string() : chosen.stratagem_id;
             last_called_name_zh = !chosen.name_zh.empty() ? chosen.name_zh : chosen.display_name;
             last_called_name_en = !chosen.name_en.empty() ? chosen.name_en : chosen.display_name;
-            if (!chosen.stratagem_id.empty()) {
+            last_called_was_scrambled = is_disruptor_call;
+            if (!chosen.unknown_new && !chosen.stratagem_id.empty()) {
                 cooldown_tracker.OnStratagemCalled(chosen.stratagem_id, now);
             }
 
             const std::string chosen_name = chosen.LocalizedName(cfg.language);
             hd2::MacroJob job = MakeBaseMacroJob(chosen.code, chosen_name);
 
-            if (was_gamepad) {
+            if (had_swallowed_open_up && input.TransferDisruptorHoldToMacroGuard()) {
+                // Zero-close fast path: open_key UP was held back -> fire immediately into ALREADY-OPEN menu!
+                job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
+                job.pre_open_delay_ms = 0;
+                job.guard_open_key_release = true;
+            } else if (was_gamepad) {
                 // Helldivers 2 accepts simultaneous Gamepad Left-Stick movement + Keyboard ScanCode stratagem input.
                 // Using HoldOpenKeyDuring (or TapToggleOpenKey if keyboard open_key is Toggle) ensures reliable
                 // execution even if the player releases LB while arrows are still being sent!
@@ -1528,68 +2142,137 @@ public:
                 job.pre_open_delay_ms = cfg.post_open_delay_ms;
             }
             input.EnqueueMacro(std::move(job));
+            if (is_disruptor_call) {
+                disruptor_phase.MarkInputFreezeOccurred();
+            }
             AddLog(std::string(was_gamepad ? Tr("手柄轮盘呼叫: ", "Gamepad wheel call: ")
                                            : Tr("轮盘呼叫: ", "Wheel call: ")) +
                    chosen_name + " [" + hd2::CodeToString(chosen.code) + "]");
             if (settings_wnd.IsVisible()) PushStatusToUi();
-        } else if (!was_preview && !was_gamepad && !triggered_by_release_or_2nd_tap &&
-                   cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle && game_fg) {
-            // Cancelled via click in deadzone/cooldown while in Toggle mode: send a single closing tap
-            // so the in-game stratagem list closes in sync with our wheel!
-            hd2::MacroJob close_job = MakeBaseMacroJob({}, "ToggleCancelClose");
-            close_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
-            close_job.pre_open_delay_ms = 0;
-            close_job.post_open_delay_ms = 0;
-            input.EnqueueMacro(std::move(close_job));
+        } else {
+            if (had_swallowed_open_up) {
+                input.ReleaseDisruptorDeferHold(true);
+            }
+            if (!was_preview && !was_gamepad && !triggered_by_release_or_2nd_tap &&
+                cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle && game_fg) {
+                // Cancelled via click in deadzone/cooldown while in Toggle mode: send a single closing tap
+                // so the in-game stratagem list closes in sync with our wheel!
+                hd2::MacroJob close_job = MakeBaseMacroJob({}, "ToggleCancelClose");
+                close_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
+                close_job.pre_open_delay_ms = 0;
+                close_job.post_open_delay_ms = 0;
+                input.EnqueueMacro(std::move(close_job));
+            }
         }
     }
 
     void FireDirectCustomSlot(int slot_idx) {
         if (slot_idx < 0 || slot_idx >= 6) return;
         if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
-        if (!IsGameAllowed()) return;
+        HWND fg = nullptr;
+        if (!IsGameAllowed(&fg)) return;
 
         const auto& cs = cfg.custom_slots[slot_idx];
         if (!cs.hotkey_enabled || cs.stratagem_id.empty()) return;
         const auto* e = db.FindById(cs.stratagem_id);
         if (!e || e->code.empty()) return;
 
-        last_called_code = e->code;
+        const uint64_t now = GetTickCount64();
+        const std::string strat_name = e->DisplayName(cfg.language);
+        std::vector<hd2::Direction> code_to_fire = e->code;
+        bool fired_scrambled = false;
+
+        if (disruptor_state.IsStickyActive(now)) {
+            if (TryFindFreshDisruptorLiveCode(e->id, now, code_to_fire)) {
+                fired_scrambled = true;
+            } else {
+                ShowDisruptorHotkeyBlockedBanner(fg, strat_name);
+                AddLog(std::string(Tr("认知干扰中已拦截静态快捷键: ",
+                                      "Blocked static hotkey under Cognitive Disruptor: ")) + strat_name);
+                if (settings_wnd.IsVisible()) PushStatusToUi();
+                return;
+            }
+        }
+
+        last_called_code = code_to_fire;
         last_called_id = e->id;
         last_called_name_zh = !e->name_zh.empty() ? e->name_zh : e->name_en;
         last_called_name_en = !e->name_en.empty() ? e->name_en : e->name_zh;
-        cooldown_tracker.OnStratagemCalled(e->id, GetTickCount64());
+        last_called_was_scrambled = fired_scrambled;
+        cooldown_tracker.OnStratagemCalled(e->id, now);
 
-        const std::string strat_name = e->DisplayName(cfg.language);
         hd2::MacroJob job = MakeBaseMacroJob(
-            e->code, std::string(Tr("快捷槽", "Slot ")) + std::to_string(slot_idx + 1) + ":" + strat_name);
+            code_to_fire, std::string(Tr("快捷槽", "Slot ")) + std::to_string(slot_idx + 1) + ":" + strat_name);
         job.pre_open_delay_ms = 0;  // Direct hotkey: menu wasn't just closed, open immediately!
         job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
                               ? hd2::MacroOpenAction::TapToggleOpenKey
                               : hd2::MacroOpenAction::HoldOpenKeyDuring;
         input.EnqueueMacro(std::move(job));
-        AddLog(std::string(Tr("一键快捷呼叫: ", "Hotkey call: ")) + strat_name + " [" + hd2::CodeToString(e->code) + "]");
+        if (fired_scrambled) {
+            disruptor_phase.MarkInputFreezeOccurred();
+        }
+        AddLog(std::string(fired_scrambled ? Tr("干扰实时快捷呼叫: ", "Disruptor live hotkey call: ")
+                                           : Tr("一键快捷呼叫: ", "Hotkey call: ")) +
+               strat_name + " [" + hd2::CodeToString(code_to_fire) + "]");
         if (settings_wnd.IsVisible()) PushStatusToUi();
     }
 
     void FireRepeatLastStratagem(bool ignore_kbd_bind = false) {
         if (!ignore_kbd_bind && cfg.repeat_last_hotkey_vk == 0) return;
         if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
-        if (!IsGameAllowed()) return;
-        if (last_called_code.empty()) return;
-        if (!last_called_id.empty()) {
-            cooldown_tracker.OnStratagemCalled(last_called_id, GetTickCount64());
+        HWND fg = nullptr;
+        if (!IsGameAllowed(&fg)) return;
+        if (last_called_code.empty() && last_called_id.empty()) return;
+
+        const uint64_t now = GetTickCount64();
+        const std::string name = IsEn() ? last_called_name_en : last_called_name_zh;
+        std::vector<hd2::Direction> code_to_fire;
+        bool fired_scrambled = false;
+
+        if (disruptor_state.IsStickyActive(now)) {
+            if (TryFindFreshDisruptorLiveCode(last_called_id, now, code_to_fire)) {
+                fired_scrambled = true;
+            } else {
+                ShowDisruptorHotkeyBlockedBanner(fg, name);
+                AddLog(std::string(Tr("认知干扰中已拦截重呼热键: ",
+                                      "Blocked repeat-last hotkey under Cognitive Disruptor: ")) + name);
+                if (settings_wnd.IsVisible()) PushStatusToUi();
+                return;
+            }
+        } else {
+            // Outside Disruptor: always resolve the canonical DB code by stratagem ID so a prior
+            // Disruptor-scrambled code is NEVER replayed after leaving the tower's range!
+            if (!last_called_id.empty()) {
+                if (const auto* e = db.FindById(last_called_id); e && !e->code.empty()) {
+                    code_to_fire = e->code;
+                    last_called_code = e->code;
+                    last_called_was_scrambled = false;
+                }
+            }
+            if (code_to_fire.empty()) {
+                if (last_called_was_scrambled || last_called_code.empty()) {
+                    return;
+                }
+                code_to_fire = last_called_code;
+            }
         }
 
-        const std::string name = IsEn() ? last_called_name_en : last_called_name_zh;
-        hd2::MacroJob job = MakeBaseMacroJob(last_called_code, std::string(Tr("重呼:", "Repeat:")) + name);
+        if (!last_called_id.empty()) {
+            cooldown_tracker.OnStratagemCalled(last_called_id, now);
+        }
+
+        hd2::MacroJob job = MakeBaseMacroJob(code_to_fire, std::string(Tr("重呼:", "Repeat:")) + name);
         job.pre_open_delay_ms = 0;
         job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
                               ? hd2::MacroOpenAction::TapToggleOpenKey
                               : hd2::MacroOpenAction::HoldOpenKeyDuring;
         input.EnqueueMacro(std::move(job));
-        AddLog(std::string(Tr("一键重呼上一个战备: ", "Repeat last stratagem: ")) + name +
-               " [" + hd2::CodeToString(last_called_code) + "]");
+        if (fired_scrambled) {
+            disruptor_phase.MarkInputFreezeOccurred();
+        }
+        AddLog(std::string(fired_scrambled ? Tr("干扰实时重呼: ", "Disruptor live repeat: ")
+                                           : Tr("一键重呼上一个战备: ", "Repeat last stratagem: ")) +
+               name + " [" + hd2::CodeToString(code_to_fire) + "]");
         if (settings_wnd.IsVisible()) PushStatusToUi();
     }
 
@@ -1627,6 +2310,10 @@ public:
         st.sync_state = wheel_preview_mode ? hd2::WheelSyncState::StaticReady : wheel_sync_state;
         st.disruptor_active = (active_mode == hd2::WheelSourceMode::DynamicHud) &&
                               (disruptor_state.IsStickyActive(now) || active_items_are_disruptor);
+        st.disruptor_auto_defer_enabled = cfg.disruptor_auto_defer_call;
+        st.disruptor_safe_frac = st.disruptor_active
+                                     ? disruptor_phase.SafeWindowRemainingFraction(now)
+                                     : -1.0f;
         st.sync_items_changed = sync_items_changed;
         if (st.sync_state == hd2::WheelSyncState::Scanning && wheel_opened_tick > 0 && now >= wheel_opened_tick) {
             // ~1.85 rev/sec (540ms per revolution) gives crisp unmistakable motion within the ~200ms HUD scan.
@@ -1651,7 +2338,15 @@ public:
                     break;
                 case hd2::WheelSyncState::Synced:
                     if (st.disruptor_active) {
-                        st.mode_badge = TrW(L"⚡ 认知干扰 · 本轮实时码已更新", L"⚡ Disruptor · Live Codes Updated");
+                        if (st.disruptor_safe_frac >= 0.0f && st.disruptor_safe_frac < 0.24f) {
+                            st.mode_badge = cfg.disruptor_auto_defer_call
+                                                ? TrW(L"⚡ 干扰即将换码 · 松手将自动等新码",
+                                                      L"⚡ Disruptor Wiping Soon · Auto-Defer Ready")
+                                                : TrW(L"⚠ 干扰即将换码 · 建议稍候半拍",
+                                                      L"⚠ Disruptor Wiping Soon");
+                        } else {
+                            st.mode_badge = TrW(L"⚡ 认知干扰 · 本轮实时码已更新", L"⚡ Disruptor · Live Codes Updated");
+                        }
                     } else if (cfg.pin_mission_sectors) {
                         st.mode_badge = TrW(L"已同步实时战备 · 固定扇区", L"Live HUD Synced · Pinned");
                     } else {
@@ -1944,6 +2639,7 @@ public:
         CloseLoadoutPicker();
 
         if (hd2::SwitchActiveLoadoutPreset(cfg, chosen_id)) {
+            hud_icon_candidates_dirty = true;
             std::string err;
             SaveConfigChecked(err);
             AddLog(IsEn() ? ("Quick-picked loadout preset [" + chosen_name + "]")
@@ -2236,11 +2932,20 @@ public:
         }
         wiki_icon_count = loadout_rec.WikiIconCount();
         if (!res.fetched_icons.empty()) {
+            const int purged = loadout_rec.PurgeMismatchedInGameIcons(icon_cache_dir);
+            if (purged > 0) {
+                cached_icon_count = loadout_rec.InGameIconCount();
+                const std::string p_str = std::to_string(purged);
+                AddLog(IsEn()
+                           ? ("Auto-cleaned " + p_str + " mismatched cached icon(s) against Wiki icons")
+                           : ("已自动清理 " + p_str + " 张与官方 Wiki 图标冲突的旧缓存"));
+            }
             ++ui_icon_version;
             overlay.ClearBitmapCache();
             loadout_picker.ClearBitmapCache();
             loadout_snapshot.reset();
             curtain_icon_feat_cache.clear();
+            hud_icon_candidates_dirty = true;
         }
 
         if (res.ok) {
@@ -2627,6 +3332,7 @@ public:
                 {"color", hd2::ColorToString(it.color)},
                 {"db_verified", it.db_verified},
                 {"unknown_new", it.unknown_new},
+                {"scrambled_live", it.scrambled_live},
                 {"on_cooldown", it.on_cooldown},
                 {"min_score", it.min_arrow_score},
                 {"icon_source", IconSourceForId(it.stratagem_id)},
@@ -2783,6 +3489,7 @@ public:
                 const bool was_file_log = cfg.enable_file_logging;
                 const bool was_pin = cfg.pin_mission_sectors;
                 hd2::ConfigFromJson(msg["config"], cfg);
+                hud_icon_candidates_dirty = true;
                 SyncFileLoggingFlag();
                 if (!was_file_log && cfg.enable_file_logging) {
                     AppendDiskLog("=== File logging enabled (pid=" + std::to_string(GetCurrentProcessId()) + ") ===");
@@ -2889,6 +3596,7 @@ public:
             } else if (type == "select_loadout_preset") {
                 const std::string pid = SafeJsonString(msg, "id");
                 if (!pid.empty() && hd2::SwitchActiveLoadoutPreset(cfg, pid)) {
+                    hud_icon_candidates_dirty = true;
                     std::string err;
                     SaveConfigChecked(err);
                     const hd2::LoadoutPreset* cur = hd2::GetActiveLoadoutPreset(cfg);
@@ -2992,6 +3700,7 @@ public:
                     }
                 }
                 if (hd2::UpdateLoadoutPresetSlots(cfg, pid, slots)) {
+                    hud_icon_candidates_dirty = true;
                     std::string err;
                     SaveConfigChecked(err);
                 }
@@ -3036,6 +3745,7 @@ public:
                 if (!found) found = hd2::GetActiveLoadoutPreset(cfg);
                 if (found) {
                     cfg.loadout_slots = found->slots;
+                    hud_icon_candidates_dirty = true;
                     hd2::SyncActiveFieldsToProfile(cfg);
                     std::string err;
                     SaveConfigChecked(err);
@@ -3252,6 +3962,7 @@ public:
                     }
                 }
                 if (filled > 0) {
+                    hud_icon_candidates_dirty = true;
                     hd2::SyncActiveFieldsToProfile(cfg);
                     std::string err;
                     SaveConfigChecked(err);
@@ -3284,6 +3995,7 @@ public:
                 ++ui_icon_version;
                 loadout_snapshot.reset();
                 curtain_icon_feat_cache.clear();
+                hud_icon_candidates_dirty = true;
                 overlay.ClearBitmapCache();
                 loadout_picker.ClearBitmapCache();
                 ClearMissionHudCache();
@@ -3373,8 +4085,33 @@ public:
 
         if (status_banner_hide_tick != 0 && now >= status_banner_hide_tick) {
             status_banner_hide_tick = 0;
+            status_banner_is_disruptor_defer = false;
             status_banner.Hide();
             UpdateTimerCadence();
+        }
+
+        if (pending_disruptor_call.active) {
+            HWND defer_fg = nullptr;
+            if (!IsGameAllowed(&defer_fg)) {
+                AppendDiskLog("Pending Disruptor post-wipe call aborted (game left foreground)");
+                CancelPendingDisruptorCall(true, false, false);
+            } else if (now >= pending_disruptor_call.deadline_tick) {
+                AppendDiskLog("Pending Disruptor post-wipe call hit safety deadline -> cancelled");
+                CancelPendingDisruptorCall(true, false, true);
+            } else if (pending_disruptor_call.needs_menu_preopen &&
+                       now >= pending_disruptor_call.preopen_tick) {
+                pending_disruptor_call.needs_menu_preopen = false;
+                if (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle) {
+                    hd2::MacroJob open_job = MakeBaseMacroJob({}, "DisruptorDeferPreOpen");
+                    open_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
+                    open_job.pre_open_delay_ms = 0;
+                    open_job.post_open_delay_ms = 0;
+                    input.EnqueueMacro(std::move(open_job));
+                    pending_disruptor_call.toggle_menu_opened_by_us = true;
+                } else if (input.BeginSyntheticDisruptorHoldDown(cfg.open_key_vk)) {
+                    pending_disruptor_call.holding_menu_open = true;
+                }
+            }
         }
 
         if (crosshair_preview_mode && now >= crosshair_preview_end_tick) {
@@ -3409,6 +4146,7 @@ public:
                 game_fg_since_tick = now;
                 game_bg_since_tick = 0;
                 if (became_game_fg) {
+                    last_hd2_settings_poll_tick = now;
                     RefreshHd2SettingsHot();
                 }
             } else {
@@ -3429,6 +4167,13 @@ public:
         if (vis_now != last_settings_visible) {
             last_settings_visible = vis_now;
             UpdateGamepadPolling();
+        }
+
+        // Low-frequency (10s) hot-reload of HD2 user_settings.config while idle in-game so in-menu HUD scale
+        // or resolution changes take effect without requiring Alt-Tab.
+        if (!wheel_active && game_fg && (now - last_hd2_settings_poll_tick) >= 10000ULL) {
+            last_hd2_settings_poll_tick = now;
+            RefreshHd2SettingsHot();
         }
 
         // Keep AlwaysInGame crosshair synced if the player moves/resizes HD2 in windowed mode.
@@ -3511,6 +4256,7 @@ public:
                 CloseWheel(false, false);
                 return;
             }
+            SyncDisruptorDeferHoldGuard(now);
             // Keep wheel visibility strictly aligned with InputEngine's 12s confirm swallow-gate timeout
             // so a click after timeout never passes through to fire a weapon in-game.
             if (!wheel_opened_by_gamepad && cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey &&
@@ -3521,7 +4267,8 @@ public:
             }
 
             if (pending_hud_refresh && !hud_scan_in_flight &&
-                std::chrono::steady_clock::now() >= next_hud_scan_tp) {
+                (fast_settle_retry_pending ||
+                 std::chrono::steady_clock::now() + std::chrono::milliseconds(120) >= next_hud_scan_tp)) {
                 DispatchHudScanAsync(fg, true);
             }
 
@@ -3544,25 +4291,41 @@ public:
                     } else if ((now - last_render_tick) >= 24u) {
                         anim_needs_render = true;
                     }
+                } else if (!wheel_preview_mode &&
+                           cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
+                           (disruptor_state.IsStickyActive(now) || active_items_are_disruptor) &&
+                           disruptor_phase.IsPhaseFresh(now)) {
+                    // Smooth 25Hz countdown for the inner electric-violet Disruptor safe-window arc (0 COM allocs).
+                    if ((now - last_render_tick) >= 40u) {
+                        anim_needs_render = true;
+                    }
                 }
 
                 // 1Hz live countdown refresh while wheel stays open and at least one pinned sector is cooling down.
                 if (!wheel_preview_mode && cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
-                    cfg.pin_mission_sectors && !active_items_are_disruptor) {
+                    cfg.pin_mission_sectors) {
                     const uint64_t sec_bucket = now / 1000ULL;
                     if (sec_bucket != last_cd_render_sec_bucket) {
                         last_cd_render_sec_bucket = sec_bucket;
-                        bool any_cd_before = false;
+                        int cd_pos_before = 0;
                         for (const auto& it : active_items) {
-                            if (it.cooldown_remaining_sec > 0) {
-                                any_cd_before = true;
-                                break;
-                            }
+                            if (it.cooldown_remaining_sec > 0) ++cd_pos_before;
                         }
                         const bool any_cd_now = cooldown_tracker.ApplyToWheelItems(active_items, db, now);
-                        if (any_cd_before || any_cd_now) {
+                        int cd_pos_after = 0;
+                        for (const auto& it : active_items) {
+                            if (it.cooldown_remaining_sec > 0) ++cd_pos_after;
+                        }
+                        if (cd_pos_before > 0 || any_cd_now) {
                             force_render = true;
                             dirty_render = true;
+                        }
+                        // When any pinned cooldown ticks from >0s down to 0s while wheel stays open,
+                        // trigger one live HUD rescan so the newly-ready stratagem unlocks immediately!
+                        if (cd_pos_after < cd_pos_before && !pending_hud_refresh && !hud_scan_in_flight) {
+                            pending_hud_refresh = true;
+                            fast_settle_retry_pending = false;
+                            next_hud_scan_tp = std::chrono::steady_clock::now();
                         }
                     }
                 }
@@ -3584,7 +4347,7 @@ public:
 
     void OnHudPollTimer() {
         if (!cfg.hud_always_visible_poll || wheel_active || hud_scan_in_flight ||
-            auto_equip_busy.load(std::memory_order_acquire)) {
+            pending_disruptor_call.active || auto_equip_busy.load(std::memory_order_acquire)) {
             return;
         }
         if (cfg.wheel_source_mode != hd2::WheelSourceMode::DynamicHud) return;
@@ -3724,6 +4487,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.RefreshDbSnapshot();
     app.cached_icon_count = app.loadout_rec.LoadIconCache(app.capturer, app.icon_cache_dir);
     app.wiki_icon_count = app.loadout_rec.LoadWikiIconCache(app.capturer, app.wiki_icons_dir);
+    if (const int purged = app.loadout_rec.PurgeMismatchedInGameIcons(app.icon_cache_dir); purged > 0) {
+        app.cached_icon_count = app.loadout_rec.InGameIconCount();
+        const std::string p_str = std::to_string(purged);
+        app.AddLog(app.IsEn()
+                       ? ("Auto-cleaned " + p_str + " mismatched cached icon(s) against Wiki icons")
+                       : ("启动自检：已自动清理 " + p_str + " 张与官方 Wiki 图标冲突的旧缓存（防止干扰误识别）"));
+    }
     app.loadout_snapshot.reset();
     app.scan_service.ConfigureDebugDir(app.debug_capture_dir);
     app.debug_capture_count = app.scan_service.CountDebugCaptureFiles();
@@ -3835,6 +4605,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             src = hd2::AutoEquipCancelSource::MouseRightClick;
         }
         app.CancelLoadoutAutoEquip(src);
+    };
+    icb.on_disruptor_defer_cancel = [&](bool by_rmb) {
+        if (app.pending_disruptor_call.active) {
+            app.AppendDiskLog(by_rmb ? "Pending Disruptor call cancelled via RMB"
+                                     : "Pending Disruptor call cancelled via Esc");
+            app.CancelPendingDisruptorCall(/*hide_banner=*/true, /*user_cancelled=*/true, /*close_toggle_menu=*/true);
+        }
     };
     icb.on_crosshair_toggle_hotkey = [&]() {
         app.ToggleCrosshairByHotkey(false);

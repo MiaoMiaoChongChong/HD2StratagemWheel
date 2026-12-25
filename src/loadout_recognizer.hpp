@@ -47,6 +47,13 @@ public:
     // Clears all cached in-game icons in memory and deletes cached .png files from icon_cache_dir.
     int ClearIconCache(const std::filesystem::path& icon_cache_dir);
 
+    // Cross-validates cached in-game icons against authoritative Wiki icons and removes any mismatched
+    // ("poisoned") in-game icons from memory (and from `icon_cache_dir` on disk if non-empty).
+    int PurgeMismatchedInGameIcons(const std::filesystem::path& icon_cache_dir = {}, float min_sim = 0.45f);
+
+    // Shift-tolerant 16x16 curtain-invariant icon similarity between two icon bitmaps.
+    static float CompareIconsCurtainShift(const BgraImage& candidate, const BgraImage& reference);
+
     // Returns best display icon: clean badge-free Wiki SVG icon first, falling back to in-game HUD capture.
     const BgraImage* GetCachedIcon(const std::string& stratagem_id) const;
     bool HasInGameIcon(const std::string& stratagem_id) const {
@@ -81,12 +88,13 @@ public:
                                          std::string_view specific_id = {},
                                          float* out_specific_score = nullptr) const;
 
-    // Collects 0..2 precomputed 32x32 features for `stratagem_id` (in-game cache and/or Wiki cache).
-    // Returns number of features written into `out_feats`.
+    // Collects 0..2 precomputed 32x32 features for `stratagem_id` (index 0: in-game cache, index 1: Wiki cache,
+    // compacted if one is absent). Returns number of features written into `out_feats`.
     int GetIconFeatures(const std::string& stratagem_id,
                         std::array<std::array<float, 32 * 32 * 3>, 2>& out_feats) const;
 
-    // Collects 0..2 cached BGRA template images for `stratagem_id` (in-game cache and/or Wiki cache).
+    // Collects 0..2 cached BGRA template images for `stratagem_id` in the exact same index order as GetIconFeatures
+    // (index 0: in-game cache, index 1: authoritative Wiki cache when both exist — relied on by EdgeBankCache).
     // Returns number of non-null image pointers written into `out_imgs`.
     int GetIconImages(const std::string& stratagem_id,
                       std::array<const BgraImage*, 2>& out_imgs) const;
@@ -108,6 +116,9 @@ private:
         float quality = 1.0f;
     };
 
+    bool IsInGameIconConsistentWithWiki(const std::string& stratagem_id,
+                                        const BgraImage& icon,
+                                        float min_sim) const;
     static std::array<float, 32 * 32 * 3> BuildFeature(const BgraImage& img);
     std::unordered_map<std::string, IconFeature> icon_cache_;
     std::unordered_map<std::string, IconFeature> wiki_icon_cache_;

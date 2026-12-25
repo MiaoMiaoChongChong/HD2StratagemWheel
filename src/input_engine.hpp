@@ -61,6 +61,7 @@ struct InputCallbacks {
     std::function<void()> on_loadout_equip_hotkey;
     std::function<void(UINT vk)> on_picker_key;
     std::function<void(AutoEquipUserCancelReason reason)> on_auto_equip_user_cancel;
+    std::function<void(bool by_rmb)> on_disruptor_defer_cancel;
     std::function<void()> on_crosshair_toggle_hotkey;
     std::function<void()> on_repeat_last_hotkey;
     std::function<void(AimMouseEvent ev)> on_aim_mouse_event;
@@ -93,6 +94,19 @@ public:
     // Controls whether physical keyboard presses or mouse right-clicks immediately cancel an active auto-equip run.
     // Moving the mouse or clicking LMB never cancels; ignore_vk_until_up prevents held launch keys from self-cancelling.
     void SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up = 0, uint64_t max_duration_ms = 90000);
+
+    // Zero-close Hold-mode open-key extend during Cognitive Disruptor wipe/scan boundaries:
+    // While armed, physical open_key UP is swallowed (keeping HD2's HUD open with 0ms reopen animation)
+    // while still posting on_open_key_edge(false) so CloseWheel() can decide to defer, fire, or release.
+    void SetDisruptorDeferHoldGuard(bool active, uint64_t max_duration_ms = 1200);
+    bool HasDisruptorHeldOpenKey() const;
+    bool TransferDisruptorHoldToMacroGuard();
+    bool BeginSyntheticDisruptorHoldDown(UINT open_vk);
+    void ReleaseDisruptorDeferHold(bool send_key_up_if_released = true);
+
+    // While a deferred Cognitive Disruptor call is waiting for post-wipe capture, observes RMB (pass-through,
+    // never swallowed so ADS stays instant!) and Esc (swallowed so HD2 pause menu doesn't pop up) to cancel immediately.
+    void SetDisruptorCancelGate(bool active, bool allow_rmb, uint64_t max_duration_ms = 1800);
 
     // Enqueues a ScanCode SendInput stratagem call on the dedicated worker thread.
     void EnqueueMacro(MacroJob job);
@@ -170,6 +184,17 @@ private:
     std::atomic<bool> auto_equip_cancel_gate_active_{false};
     std::atomic<uint64_t> auto_equip_cancel_gate_deadline_ms_{0};
     std::atomic<UINT> auto_equip_ignore_vk_{0};
+
+    // Zero-close Cognitive Disruptor open-key hold-extend & RMB/Esc instant cancel gates.
+    std::atomic<bool> disruptor_defer_hold_guard_{false};
+    std::atomic<uint64_t> disruptor_defer_hold_deadline_ms_{0};
+    std::atomic<bool> disruptor_hold_swallowed_up_{false};
+    std::atomic<bool> disruptor_cancel_gate_active_{false};
+    std::atomic<bool> disruptor_cancel_allow_rmb_{false};
+    std::atomic<uint64_t> disruptor_cancel_gate_deadline_ms_{0};
+    std::atomic<uint64_t> last_ll_disruptor_cancel_tick_ms_{0};
+    std::atomic<bool> swallowed_disruptor_esc_up_{false};
+    std::atomic<uint64_t> swallowed_disruptor_esc_tick_ms_{0};
 
     // Paired confirm-up swallowing & LL-vs-Raw-Input deduplication state.
     std::atomic<UINT> swallowed_custom_confirm_vk_{0};

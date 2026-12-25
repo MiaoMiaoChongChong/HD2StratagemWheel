@@ -275,6 +275,146 @@ void HudStratagemRecognizer::BuildCanonicalTemplates() {
     }
 }
 
+bool HudStratagemRecognizer::BuildCurtainIconFeature16(const BgraImage& img,
+                                                       float x0, float y0, float w, float h,
+                                                       std::array<float, 16 * 16>& out_feat) {
+    out_feat.fill(0.0f);
+    if (img.Empty() || w < 8.0f || h < 8.0f) return false;
+
+    // Inner 76% skips the outer colored frame completely so border color / flash doesn't skew glyph similarity.
+    const float rx = x0 + w * 0.12f;
+    const float ry = y0 + h * 0.12f;
+    const float rw = std::max(1.0f, w * 0.76f);
+    const float rh = std::max(1.0f, h * 0.76f);
+
+    const int max_sx = img.width - 1;
+    const int max_sy = img.height - 1;
+    const float fmax_sx = static_cast<float>(max_sx);
+    const float fmax_sy = static_cast<float>(max_sy);
+    const float step_x = rw * (1.0f / 16.0f);
+    const float step_y = rh * (1.0f / 16.0f);
+
+    int ix0[16];
+    int ix1[16];
+    float wx[16];
+    for (int i = 0; i < 16; ++i) {
+        const float fx = std::clamp(rx + (static_cast<float>(i) + 0.5f) * step_x - 0.5f, 0.0f, fmax_sx);
+        const int sx = static_cast<int>(fx);
+        ix0[i] = sx * 4;
+        ix1[i] = std::min(sx + 1, max_sx) * 4;
+        wx[i] = fx - static_cast<float>(sx);
+    }
+
+    const uint8_t* base = img.bgra.data();
+    const size_t stride = static_cast<size_t>(img.width) * 4u;
+
+    float lum16[16 * 16]{};
+    for (int dy = 0; dy < 16; ++dy) {
+        const float fy = std::clamp(ry + (static_cast<float>(dy) + 0.5f) * step_y - 0.5f, 0.0f, fmax_sy);
+        const int sy0 = static_cast<int>(fy);
+        const int sy1 = std::min(sy0 + 1, max_sy);
+        const float wy = fy - static_cast<float>(sy0);
+        const float omy = 1.0f - wy;
+        const uint8_t* r0 = base + static_cast<size_t>(sy0) * stride;
+        const uint8_t* r1 = base + static_cast<size_t>(sy1) * stride;
+
+        float row_sum = 0.0f;
+        for (int dx = 0; dx < 16; ++dx) {
+            const int o0 = ix0[dx];
+            const int o1 = ix1[dx];
+            const float fwx = wx[dx];
+            const float omx = 1.0f - fwx;
+            const float w00 = omx * omy;
+            const float w10 = fwx * omy;
+            const float w01 = omx * wy;
+            const float w11 = fwx * wy;
+            const float b = w00 * r0[o0 + 0] + w10 * r0[o1 + 0] + w01 * r1[o0 + 0] + w11 * r1[o1 + 0];
+            const float g = w00 * r0[o0 + 1] + w10 * r0[o1 + 1] + w01 * r1[o0 + 1] + w11 * r1[o1 + 1];
+            const float r = w00 * r0[o0 + 2] + w10 * r0[o1 + 2] + w01 * r1[o0 + 2] + w11 * r1[o1 + 2];
+            const float lv = 0.299f * r + 0.587f * g + 0.114f * b;
+            lum16[dy * 16 + dx] = lv;
+            row_sum += lv;
+        }
+        const float rm = row_sum * (1.0f / 16.0f);
+        float var = 0.0f;
+        for (int dx = 0; dx < 16; ++dx) {
+            const float d = lum16[dy * 16 + dx] - rm;
+            var += d * d;
+        }
+        const float denom = std::sqrt(var * (1.0f / 16.0f)) + 12.0f;
+        const float inv = 1.0f / denom;
+        for (int dx = 0; dx < 16; ++dx) {
+            // Attenuate bottom-right corner where count badges ('1', '5', '16') sit.
+            const float mask_w = (dx >= 10 && dy >= 10) ? 0.15f : 1.0f;
+            out_feat[static_cast<size_t>(dy * 16 + dx)] = (lum16[dy * 16 + dx] - rm) * inv * mask_w;
+        }
+    }
+    double sum = 0.0;
+    for (float v : out_feat) sum += v;
+    const double mean = sum / 256.0;
+    double sq = 0.0;
+    for (float& v : out_feat) {
+        v = static_cast<float>(v - mean);
+        sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const double norm = std::sqrt(sq);
+    if (norm <= 1e-5) {
+        out_feat.fill(0.0f);
+        return false;
+    }
+    const float inv = static_cast<float>(1.0 / norm);
+    for (float& v : out_feat) v *= inv;
+    return true;
+}
+
+bool HudStratagemRecognizer::DetectDisruptorRedHeader(const BgraImage& roi,
+                                                      int full_screen_w,
+                                                      int full_screen_h) noexcept {
+    if (roi.Empty() || full_screen_w < 320 || full_screen_h < 240) return false;
+    // Top-left '[eye] STRATAGEMS' pill sits at x in [0.022..0.088]*W (clamped by H for ultrawide), y in [0.025..0.056]*H.
+    const int eff_w = std::min(full_screen_w, static_cast<int>(std::lround(static_cast<float>(full_screen_h) * 1.90f)));
+    const int x0 = std::clamp(static_cast<int>(eff_w * 0.022f), 0, roi.width - 1);
+    const int x1 = std::clamp(static_cast<int>(eff_w * 0.088f), x0 + 1, roi.width);
+    const int y0 = std::clamp(static_cast<int>(full_screen_h * 0.025f), 0, roi.height - 1);
+    const int y1 = std::clamp(static_cast<int>(full_screen_h * 0.056f), y0 + 1, roi.height);
+    if (x1 - x0 < 12 || y1 - y0 < 6) return false;
+
+    const int step = (full_screen_h >= 1800) ? 2 : 1;
+    int bright_crimson = 0;
+    int dark_maroon = 0;
+    int neutral_white = 0;
+    int total = 0;
+
+    const uint8_t* base = roi.bgra.data();
+    const size_t stride = static_cast<size_t>(roi.width) * 4u;
+    for (int y = y0; y < y1; y += step) {
+        const uint8_t* row = base + static_cast<size_t>(y) * stride;
+        for (int x = x0; x < x1; x += step) {
+            const size_t o = static_cast<size_t>(x) * 4u;
+            const int b = row[o + 0];
+            const int g = row[o + 1];
+            const int r = row[o + 2];
+            ++total;
+            if (r >= 175 && g <= 95 && b <= 95 && (r - g) >= 95 && (r - b) >= 95) {
+                ++bright_crimson;
+            } else if (r >= 35 && r <= 155 && g <= 78 && b <= 78 && (r - g) >= 16 && (r - b) >= 16) {
+                ++dark_maroon;
+            } else if (r >= 175 && g >= 175 && b >= 175 &&
+                       (std::max({r, g, b}) - std::min({r, g, b})) < 35) {
+                ++neutral_white;
+            }
+        }
+    }
+    if (total < 30) return false;
+    const float crimson_f = static_cast<float>(bright_crimson) / static_cast<float>(total);
+    const float maroon_f = static_cast<float>(dark_maroon) / static_cast<float>(total);
+    const float white_f = static_cast<float>(neutral_white) / static_cast<float>(total);
+    // High-contrast crimson eye+text strokes sitting on the dark maroon header pill with virtually no white text.
+    // Tolerates bright semi-transparent fog lifting the maroon pill (maroon_f >= 0.02f) while white_f < 0.015f
+    // strictly rejects all normal white-text 'STRATAGEMS' headers even on crimson-fog planets.
+    return (white_f < 0.015f) && (crimson_f >= 0.045f && crimson_f <= 0.36f) && (maroon_f >= 0.020f);
+}
+
 bool HudStratagemRecognizer::ShouldAcceptDisruptorRow(size_t slot_count,
                                                       bool orig_all_valid,
                                                       bool orig_all_strong,
@@ -846,15 +986,18 @@ HudStratagemRecognizer::PatchEval HudStratagemRecognizer::ScoreShadowSlotWithJit
     return best;
 }
 
-HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
-                                                       int full_screen_w,
-                                                       int full_screen_h,
-                                                       const StratagemDatabase& db,
-                                                       bool force_disruptor_mode) const {
+HudRecognitionResult HudStratagemRecognizer::Recognize(
+    const BgraImage& roi,
+    int full_screen_w,
+    int full_screen_h,
+    const StratagemDatabase& db,
+    bool force_disruptor_mode,
+    const std::vector<HudIconCandidate>* icon_candidates) const {
     HudRecognitionResult res{};
     if (roi.Empty() || full_screen_w < 320 || full_screen_h < 240) return res;
 
     const auto t0 = std::chrono::steady_clock::now();
+    res.red_header_detected = DetectDisruptorRedHeader(roi, full_screen_w, full_screen_h);
 
     // Downsample 2x (via 2x2 box average) on 4K/high-DPI captures so working arrow glyphs stay ~14-18px.
     const int ds = (full_screen_h >= 1800) ? 2 : 1;
@@ -1450,10 +1593,16 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     };
 
     const uint64_t now_ms = GetTickCount64();
-    const bool grid_fresh = last_grid_.valid &&
-                            (now_ms >= last_grid_.tick_ms) &&
-                            ((now_ms - last_grid_.tick_ms) <= 15000ULL);
-    const bool has_same_res_grid = grid_fresh &&
+    // HUD grid geometry (pitch_x, pitch_y, col0_cx, anchor_y) stays invariant across a mission as long as
+    // resolution & hud_scale do not change (kept up to 10 minutes; ResetGridHint() clears on mission/scale change).
+    // Only lighting-dependent ref_core_cmin uses a short 15s TTL.
+    const bool grid_geom_fresh = last_grid_.valid &&
+                                 (now_ms >= last_grid_.tick_ms) &&
+                                 ((now_ms - last_grid_.tick_ms) <= 600000ULL);
+    const bool ref_cmin_fresh = last_grid_.valid &&
+                                (now_ms >= last_grid_.tick_ms) &&
+                                ((now_ms - last_grid_.tick_ms) <= 15000ULL);
+    const bool has_same_res_grid = grid_geom_fresh &&
                                    last_grid_.eff_w == eff_screen_w &&
                                    last_grid_.eff_h == eff_screen_h;
 
@@ -1634,7 +1783,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         pitch_y = last_grid_.pitch_y;
         col0_cx = last_grid_.col0_cx;
         global_col0_left_verified = true;
-        ref_core_cmin = last_grid_.ref_core_cmin;
+        ref_core_cmin = ref_cmin_fresh ? last_grid_.ref_core_cmin : 220.0f;
         for (int k = -8; k <= 12; ++k) {
             const float cy = last_grid_.anchor_y + static_cast<float>(k) * pitch_y;
             if (cy < static_cast<float>(scan_y0) + med_side || cy > static_cast<float>(scan_y1) - med_side) {
@@ -1673,6 +1822,35 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         bool row_left_verified = true;
         bool icon_clipped = false;
         bool shifted_left = false;
+        bool has_interior_blank_gap = false;
+        int icon_feat_count = 0;
+        std::array<std::array<float, 16 * 16>, 5> icon_feats{};
+    };
+
+    auto build_icon_shift_feats = [](const BgraImage& ic,
+                                     std::array<std::array<float, 16 * 16>, 5>& out_feats) -> int {
+        if (ic.Empty() || ic.width < 24 || ic.height < 24) return 0;
+        int cnt = 0;
+        const float fw = static_cast<float>(ic.width);
+        const float fh = static_cast<float>(ic.height);
+        if (BuildCurtainIconFeature16(ic, 0.0f, 0.0f, fw, fh, out_feats[static_cast<size_t>(cnt)])) {
+            ++cnt;
+        }
+        const float sw = fw * 0.96f;
+        const float sh = fh * 0.96f;
+        const float cx0 = (fw - sw) * 0.5f;
+        const float cy0 = (fh - sh) * 0.5f;
+        const float dx = fw * 0.04f;
+        const float dy = fh * 0.04f;
+        const float offsets[4][2] = {{-dx, 0.0f}, {dx, 0.0f}, {0.0f, -dy}, {0.0f, dy}};
+        for (const auto& off : offsets) {
+            if (cnt < 5 &&
+                BuildCurtainIconFeature16(ic, cx0 + off[0], cy0 + off[1], sw, sh,
+                                          out_feats[static_cast<size_t>(cnt)])) {
+                ++cnt;
+            }
+        }
+        return cnt;
     };
 
     auto build_obs_vec = [](const std::vector<SlotRes>& src, size_t count) {
@@ -1695,6 +1873,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     cand_rows.reserve(cand_cys.size());
     int crisp_unknown_rows = 0;
     int color_conflict_rows = 0;
+    int icon_code_conflict_rows = 0;
     int crisp_clean_exact_rows = 0;
 
     for (float cy : cand_cys) {
@@ -1766,8 +1945,23 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             raw_slots.pop_back();
         }
         int strong_count = 0;
-        for (const auto& s : raw_slots) {
-            if (s.strong) ++strong_count;
+        bool has_interior_blank_gap = false;
+        bool seen_strong_before = false;
+        float strong_min_sh = 1.0f;
+        for (size_t si = 0; si < raw_slots.size(); ++si) {
+            const auto& s = raw_slots[si];
+            if (s.strong) {
+                ++strong_count;
+                seen_strong_before = true;
+                if (s.ev.valid) strong_min_sh = std::min(strong_min_sh, s.ev.shape_score);
+            } else if (seen_strong_before && si + 1 < raw_slots.size() &&
+                       (!s.ev.valid || s.ev.shape_score < 0.42f)) {
+                has_interior_blank_gap = true;
+            }
+        }
+        // Only flag mid-wipe blank gap when surrounding arrows are unmistakably crisp (not blurred/occluded).
+        if (strong_min_sh < 0.78f || strong_count < 2) {
+            has_interior_blank_gap = false;
         }
         const int min_strong = using_fallback_grid ? 3 : 2;
         if (raw_slots.size() < 2 || strong_count < min_strong) continue;
@@ -1858,6 +2052,51 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             if (!bm.matched || bm.fuzzy_repaired) continue;
         }
 
+        int icon_feat_count = 0;
+        std::array<std::array<float, 16 * 16>, 5> icon_feats{};
+        bool icon_code_conflict = false;
+        if (icon_candidates && !icon_candidates->empty() && !icon_clipped && !icon.Empty()) {
+            icon_feat_count = build_icon_shift_feats(icon, icon_feats);
+            if (icon_feat_count > 0 && !using_fallback_grid && !orig_any_shadow &&
+                orig_all_strong && orig_min_sc >= 0.78f && obs_color != StratagemColor::Unknown) {
+                float best_isim = -1.0f;
+                float second_isim = -1.0f;
+                int best_ci = -1;
+                for (size_t ci = 0; ci < icon_candidates->size(); ++ci) {
+                    const auto& ic = (*icon_candidates)[ci];
+                    if (ic.feat_count <= 0) continue;
+                    if (ic.color != StratagemColor::Unknown && ic.color != obs_color) continue;
+                    float sim = -1.0f;
+                    for (int rf = 0; rf < icon_feat_count; ++rf) {
+                        for (int cf = 0; cf < ic.feat_count; ++cf) {
+                            const float sc = DotN(icon_feats[static_cast<size_t>(rf)],
+                                                  ic.feats[static_cast<size_t>(cf)]);
+                            if (sc > sim) sim = sc;
+                        }
+                    }
+                    if (sim > best_isim) {
+                        second_isim = best_isim;
+                        best_isim = sim;
+                        best_ci = static_cast<int>(ci);
+                    } else if (sim > second_isim) {
+                        second_isim = sim;
+                    }
+                }
+                if (best_ci >= 0) {
+                    const auto& best_cand = (*icon_candidates)[static_cast<size_t>(best_ci)];
+                    const float margin = (second_isim > -0.5f) ? (best_isim - second_isim) : 1.0f;
+                    const bool high_conf_icon =
+                        (best_cand.is_mission_known && best_isim >= 0.52f && margin >= 0.08f) ||
+                        (best_isim >= 0.64f && margin >= 0.10f);
+                    if (high_conf_icon && !best_cand.canonical_code.empty() &&
+                        orig_raw_code != best_cand.canonical_code) {
+                        icon_code_conflict = true;
+                        ++icon_code_conflict_rows;
+                    }
+                }
+            }
+        }
+
         if (bm.matched && bm.entry) {
             if (obs_color != StratagemColor::Unknown &&
                 bm.entry->color != StratagemColor::Unknown &&
@@ -1865,7 +2104,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
                 res.p90_lum < 235) {
                 ++color_conflict_rows;
             }
-            if (!bm.fuzzy_repaired && !extended_with_trailing_weak &&
+            if (!bm.fuzzy_repaired && !extended_with_trailing_weak && !icon_code_conflict &&
                 orig_all_strong && !orig_any_shadow && orig_min_sc >= 0.78f &&
                 obs_color != StratagemColor::Unknown &&
                 bm.entry->color != StratagemColor::Unknown &&
@@ -1893,8 +2132,16 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
         cr.row_left_verified = row_left_verified;
         cr.icon_clipped = icon_clipped;
         cr.shifted_left = shifted_left;
+        cr.has_interior_blank_gap = has_interior_blank_gap;
+        cr.icon_feat_count = icon_feat_count;
+        cr.icon_feats = icon_feats;
         cand_rows.push_back(std::move(cr));
     }
+
+    res.crisp_unknown_rows = crisp_unknown_rows;
+    res.color_conflict_rows = color_conflict_rows;
+    res.icon_code_conflict_rows = icon_code_conflict_rows;
+    res.crisp_clean_exact_rows = crisp_clean_exact_rows;
 
     bool any_unverified_left = false;
     bool any_shifted_left = false;
@@ -1917,7 +2164,8 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     }
 
     if (any_shifted_left) {
-        if (force_disruptor_mode || crisp_unknown_rows > 0 || color_conflict_rows > 0 || !all_rows_db_matched) {
+        if (force_disruptor_mode || res.red_header_detected || crisp_unknown_rows > 0 ||
+            color_conflict_rows > 0 || icon_code_conflict_rows > 0 || !all_rows_db_matched) {
             res.hud_sliding_in = true;
             res.ok = false;
             res.auto_disruptor_detected = false;
@@ -1931,18 +2179,114 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
     }
 
     // Illuminate Cognitive Disruptor detection:
-    // auto_disruptor_detected is true ONLY when this frame itself contains fresh scramble/color-conflict evidence
+    // auto_disruptor_detected is true ONLY when this frame itself contains fresh scramble/color/icon-code conflict evidence
     // (used by the caller to refresh the 20s sticky window without self-renewing on low-CD/glare frames).
     // Never trigger Cognitive Disruptor on a mid-slide frame.
     const bool auto_disruptor = !any_shifted_left && (
         (crisp_unknown_rows >= 2) ||
         (crisp_unknown_rows >= 1 && color_conflict_rows >= 1) ||
-        (color_conflict_rows >= 2));
+        (color_conflict_rows >= 2) ||
+        (icon_code_conflict_rows >= 2) ||
+        (icon_code_conflict_rows >= 1 &&
+         (crisp_unknown_rows >= 1 || color_conflict_rows >= 1 || res.red_header_detected || cand_rows.size() == 1)) ||
+        (res.red_header_detected && crisp_unknown_rows >= 1 && crisp_clean_exact_rows == 0));
     res.auto_disruptor_detected = auto_disruptor;
     res.disruptor_detected = !any_shifted_left && (auto_disruptor || (force_disruptor_mode && crisp_clean_exact_rows < 2));
 
+    // In Disruptor mode, an interior blank gap surrounded by crisp arrows is a direct mid-wipe signature.
+    if (res.disruptor_detected) {
+        for (const auto& cr : cand_rows) {
+            if (cr.has_interior_blank_gap) {
+                res.wipe_in_progress_detected = true;
+                break;
+            }
+        }
+    }
+
+    // Optimal 1-to-1 icon identity matching for accepted Cognitive Disruptor rows (restores real names & pinned angles!).
+    std::vector<int> disruptor_icon_match(cand_rows.size(), -1);
+    if (res.disruptor_detected && icon_candidates && !icon_candidates->empty() && !cand_rows.empty()) {
+        const size_t R = cand_rows.size();
+        const size_t C = icon_candidates->size();
+        std::vector<std::vector<float>> raw_isim(R, std::vector<float>(C, -1.0f));
+        std::vector<std::vector<float>> tot_sc(R, std::vector<float>(C, -10.0f));
+
+        for (size_t ri = 0; ri < R; ++ri) {
+            const auto& cr = cand_rows[ri];
+            if (cr.icon_feat_count <= 0) continue;
+            for (size_t ci = 0; ci < C; ++ci) {
+                const auto& cand = (*icon_candidates)[ci];
+                if (cand.feat_count <= 0) continue;
+                // Hard color gate: never match a Green sentry icon to a Red eagle icon!
+                if (cr.obs_color != StratagemColor::Unknown &&
+                    cand.color != StratagemColor::Unknown &&
+                    cr.obs_color != cand.color) {
+                    continue;
+                }
+                float sim = -1.0f;
+                for (int rf = 0; rf < cr.icon_feat_count; ++rf) {
+                    for (int cf = 0; cf < cand.feat_count; ++cf) {
+                        const float sc = DotN(cr.icon_feats[static_cast<size_t>(rf)],
+                                              cand.feats[static_cast<size_t>(cf)]);
+                        if (sc > sim) sim = sc;
+                    }
+                }
+                raw_isim[ri][ci] = sim;
+                const float min_req = cand.is_mission_known ? 0.42f : 0.60f;
+                if (sim >= min_req) {
+                    float bonus = cand.is_mission_known ? 0.12f : 0.0f;
+                    if (cr.obs_color != StratagemColor::Unknown && cr.obs_color == cand.color) {
+                        bonus += 0.03f;
+                    }
+                    tot_sc[ri][ci] = sim + bonus;
+                }
+            }
+        }
+
+        struct IconPair {
+            size_t ri = 0;
+            size_t ci = 0;
+            float tot = -10.0f;
+            float isim = -1.0f;
+        };
+        std::vector<IconPair> pairs;
+        for (size_t ri = 0; ri < R; ++ri) {
+            for (size_t ci = 0; ci < C; ++ci) {
+                if (tot_sc[ri][ci] > 0.0f) {
+                    pairs.push_back({ri, ci, tot_sc[ri][ci], raw_isim[ri][ci]});
+                }
+            }
+        }
+        std::sort(pairs.begin(), pairs.end(), [](const IconPair& a, const IconPair& b) {
+            return a.tot > b.tot;
+        });
+
+        std::vector<bool> row_used(R, false);
+        std::vector<bool> cand_used(C, false);
+        for (const auto& p : pairs) {
+            if (row_used[p.ri] || cand_used[p.ci]) continue;
+            const auto& cand = (*icon_candidates)[p.ci];
+            float second_tot = -10.0f;
+            float second_isim = -1.0f;
+            for (size_t cj = 0; cj < C; ++cj) {
+                if (cj == p.ci || cand_used[cj]) continue;
+                if (tot_sc[p.ri][cj] > second_tot) second_tot = tot_sc[p.ri][cj];
+                if (raw_isim[p.ri][cj] > second_isim) second_isim = raw_isim[p.ri][cj];
+            }
+            const float margin = (second_tot > -5.0f) ? (p.tot - second_tot) : 1.0f;
+            const float imargin = (second_isim > -0.5f) ? (p.isim - second_isim) : 1.0f;
+            const float req_margin = cand.is_mission_known ? 0.040f : 0.080f;
+            if (margin < req_margin && imargin < req_margin) continue;
+
+            row_used[p.ri] = true;
+            cand_used[p.ci] = true;
+            disruptor_icon_match[p.ri] = static_cast<int>(p.ci);
+        }
+    }
+
     std::vector<float> verified_row_cys;
-    for (auto& cr : cand_rows) {
+    for (size_t ri = 0; ri < cand_rows.size(); ++ri) {
+        auto& cr = cand_rows[ri];
         if (!res.disruptor_detected) {
             float min_sc = cr.orig_min_sc;
             if (cr.extended_with_trailing_weak) {
@@ -2029,19 +2373,35 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
             item.min_arrow_score = cr.orig_min_sc;
             item.code = cr.orig_raw_code;
             item.fuzzy_repaired = false;
-            if (cr.obs_color != StratagemColor::Unknown) {
-                item.color = cr.obs_color;
-            } else if (cr.bm.matched && cr.bm.entry && cr.bm.entry->color != StratagemColor::Unknown) {
-                item.color = cr.bm.entry->color;
-            } else {
-                item.color = StratagemColor::Yellow;
-            }
-            item.stratagem_id = "hud_" + CodeToString(item.code);
-            item.name_zh = std::string("干扰实时码");
-            item.name_en = std::string("Scrambled");
-            item.display_name = item.name_zh;
             item.db_verified = false;
-            item.unknown_new = true;
+            item.scrambled_live = true;
+
+            const int matched_ci = (ri < disruptor_icon_match.size()) ? disruptor_icon_match[ri] : -1;
+            if (matched_ci >= 0 && icon_candidates &&
+                static_cast<size_t>(matched_ci) < icon_candidates->size()) {
+                const auto& cand = (*icon_candidates)[static_cast<size_t>(matched_ci)];
+                item.stratagem_id = cand.stratagem_id;
+                item.name_zh = cand.name_zh;
+                item.name_en = cand.name_en;
+                item.display_name = !cand.name_zh.empty() ? cand.name_zh : cand.name_en;
+                item.color = (cand.color != StratagemColor::Unknown)
+                                 ? cand.color
+                                 : ((cr.obs_color != StratagemColor::Unknown) ? cr.obs_color : StratagemColor::Yellow);
+                item.unknown_new = false;
+            } else {
+                if (cr.obs_color != StratagemColor::Unknown) {
+                    item.color = cr.obs_color;
+                } else if (cr.bm.matched && cr.bm.entry && cr.bm.entry->color != StratagemColor::Unknown) {
+                    item.color = cr.bm.entry->color;
+                } else {
+                    item.color = StratagemColor::Yellow;
+                }
+                item.stratagem_id = "hud_" + CodeToString(item.code);
+                item.name_zh = std::string("干扰实时码");
+                item.name_en = std::string("Scrambled");
+                item.display_name = item.name_zh;
+                item.unknown_new = true;
+            }
             res.items.push_back(std::move(item));
             res.item_row_cys.push_back(cr.refined_cy);
             verified_row_cys.push_back(cr.refined_cy);
@@ -2050,7 +2410,7 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(const BgraImage& roi,
 
     // Update cached same-resolution grid geometry whenever Stage 1+2 cleanly verified settled HUD rows.
     if (!using_fallback_grid && !any_shifted_left && !verified_row_cys.empty() &&
-        (verified_row_cys.size() >= 2 || !grid_fresh ||
+        (verified_row_cys.size() >= 2 || !grid_geom_fresh ||
          last_grid_.eff_w != eff_screen_w || last_grid_.eff_h != eff_screen_h)) {
         last_grid_.valid = true;
         last_grid_.tick_ms = GetTickCount64();

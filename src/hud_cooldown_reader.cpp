@@ -192,86 +192,16 @@ void HudCooldownReader::InitTemplates() {
 bool HudCooldownReader::BuildCurtainIconFeature16(const BgraImage& img,
                                                   float x0, float y0, float w, float h,
                                                   std::array<float, 16 * 16>& out_feat) {
-    out_feat.fill(0.0f);
-    if (img.Empty() || w < 8.0f || h < 8.0f) return false;
-
-    // Inner 76% skips the outer colored frame completely so border color / flash doesn't skew glyph similarity.
-    const float rx = x0 + w * 0.12f;
-    const float ry = y0 + h * 0.12f;
-    const float rw = std::max(1.0f, w * 0.76f);
-    const float rh = std::max(1.0f, h * 0.76f);
-
-    const int max_sx = img.width - 1;
-    const int max_sy = img.height - 1;
-    const float fmax_sx = static_cast<float>(max_sx);
-    const float fmax_sy = static_cast<float>(max_sy);
-    const float step_x = rw * (1.0f / 16.0f);
-    const float step_y = rh * (1.0f / 16.0f);
-
-    int ix0[16];
-    int ix1[16];
-    float wx[16];
-    for (int i = 0; i < 16; ++i) {
-        const float fx = std::clamp(rx + (static_cast<float>(i) + 0.5f) * step_x - 0.5f, 0.0f, fmax_sx);
-        const int sx = static_cast<int>(fx);
-        ix0[i] = sx * 4;
-        ix1[i] = std::min(sx + 1, max_sx) * 4;
-        wx[i] = fx - static_cast<float>(sx);
-    }
-
-    const uint8_t* base = img.bgra.data();
-    const size_t stride = static_cast<size_t>(img.width) * 4u;
-
-    float lum16[16 * 16]{};
-    for (int dy = 0; dy < 16; ++dy) {
-        const float fy = std::clamp(ry + (static_cast<float>(dy) + 0.5f) * step_y - 0.5f, 0.0f, fmax_sy);
-        const int sy0 = static_cast<int>(fy);
-        const int sy1 = std::min(sy0 + 1, max_sy);
-        const float wy = fy - static_cast<float>(sy0);
-        const float omy = 1.0f - wy;
-        const uint8_t* r0 = base + static_cast<size_t>(sy0) * stride;
-        const uint8_t* r1 = base + static_cast<size_t>(sy1) * stride;
-
-        float row_sum = 0.0f;
-        for (int dx = 0; dx < 16; ++dx) {
-            const int o0 = ix0[dx];
-            const int o1 = ix1[dx];
-            const float fwx = wx[dx];
-            const float omx = 1.0f - fwx;
-            const float w00 = omx * omy;
-            const float w10 = fwx * omy;
-            const float w01 = omx * wy;
-            const float w11 = fwx * wy;
-            const float b = w00 * r0[o0 + 0] + w10 * r0[o1 + 0] + w01 * r1[o0 + 0] + w11 * r1[o1 + 0];
-            const float g = w00 * r0[o0 + 1] + w10 * r0[o1 + 1] + w01 * r1[o0 + 1] + w11 * r1[o1 + 1];
-            const float r = w00 * r0[o0 + 2] + w10 * r0[o1 + 2] + w01 * r1[o0 + 2] + w11 * r1[o1 + 2];
-            const float lv = 0.299f * r + 0.587f * g + 0.114f * b;
-            lum16[dy * 16 + dx] = lv;
-            row_sum += lv;
-        }
-        // Per-row soft z-score cancels any horizontal cooldown brightness/greyscale curtain step!
-        const float rm = row_sum * (1.0f / 16.0f);
-        float var = 0.0f;
-        for (int dx = 0; dx < 16; ++dx) {
-            const float d = lum16[dy * 16 + dx] - rm;
-            var += d * d;
-        }
-        const float denom = std::sqrt(var * (1.0f / 16.0f)) + 12.0f;
-        const float inv = 1.0f / denom;
-        for (int dx = 0; dx < 16; ++dx) {
-            // Attenuate bottom-right corner where ammo/count badges ('2', '5', '16') appear.
-            const float mask_w = (dx >= 10 && dy >= 10) ? 0.15f : 1.0f;
-            out_feat[static_cast<size_t>(dy * 16 + dx)] = (lum16[dy * 16 + dx] - rm) * inv * mask_w;
-        }
-    }
-    return NormalizeZeroMeanUnitNorm(out_feat);
+    return HudStratagemRecognizer::BuildCurtainIconFeature16(img, x0, y0, w, h, out_feat);
 }
 
 StratagemColor HudCooldownReader::ClassifyTopBorderColor(const BgraImage& roi,
                                                          int icon_x0, int icon_y0, int icon_side) {
     if (roi.Empty() || icon_side < 16) return StratagemColor::Unknown;
     const int inset = std::clamp(icon_side / 40, 1, 3);
-    const int band = std::max(3, icon_side / 11);
+    // Real HD2 colored frame border is ~5% of icon_side; keeping band tight avoids sampling
+    // the warm-tinted greyscale cooldown fill just beneath the top border on red-fog planets.
+    const int band = std::clamp(icon_side / 16, 3, 7);
     const int x_start = std::max(0, icon_x0 + inset);
     const int x_end = std::min(roi.width, icon_x0 + icon_side - inset);
     const int y_start = std::max(0, icon_y0 + inset);
@@ -279,6 +209,7 @@ StratagemColor HudCooldownReader::ClassifyTopBorderColor(const BgraImage& roi,
     if (x_end <= x_start || y_end <= y_start) return StratagemColor::Unknown;
 
     int red_v = 0, blue_v = 0, green_v = 0, yellow_v = 0;
+    int total = 0;
     const uint8_t* base = roi.bgra.data();
     const size_t stride = static_cast<size_t>(roi.width) * 4u;
     for (int y = y_start; y < y_end; ++y) {
@@ -288,14 +219,17 @@ StratagemColor HudCooldownReader::ClassifyTopBorderColor(const BgraImage& roi,
             const int b = row[o + 0];
             const int g = row[o + 1];
             const int r = row[o + 2];
+            ++total;
             if (r > 145 && r - g > 42 && r - b > 52) ++red_v;
             else if (b > 125 && b - r > 35 && g > 95) ++blue_v;
             else if (g > 125 && g - r > 20 && g - b > 20) ++green_v;
-            else if (r > 145 && g > 135 && r - b > 35 && std::abs(r - g) < 45) ++yellow_v;
+            // Require genuine golden-yellow saturation (g-b > 45 && r-b > 60) so warm crimson/sunset fog
+            // bleeding through greyscale cooldown fills is never misclassified as Yellow.
+            else if (r > 155 && g > 140 && r - b > 60 && g - b > 45 && std::abs(r - g) < 42) ++yellow_v;
         }
     }
     const int best = std::max({red_v, blue_v, green_v, yellow_v});
-    if (best < 12) return StratagemColor::Unknown;
+    if (best < std::max(12, total / 8)) return StratagemColor::Unknown;
     if (best == red_v) return StratagemColor::Red;
     if (best == blue_v) return StratagemColor::Blue;
     if (best == green_v) return StratagemColor::Green;
@@ -1130,13 +1064,15 @@ void StratagemCooldownTracker::OnHudReadyItems(const std::vector<WheelItem>& liv
 
     // 2. Any stratagem visible with ready arrows immediately resets to Ready (calibrated to 0!).
     for (const auto& it : live_items) {
-        if (it.stratagem_id.empty()) continue;
+        if (it.stratagem_id.empty() || it.unknown_new) continue;
         auto eit = entries_.find(it.stratagem_id);
         if (eit != entries_.end()) {
             // If it was just called < 1.2s ago (player might still be opening/closing wheel before throw),
-            // preserve called_tick_ms briefly; otherwise clear cleanly to Ready.
+            // preserve called_tick_ms briefly; otherwise clear cleanly to Ready (resetting total_sec so
+            // an earlier long Eagle Rearm never skews a subsequent short single-charge or Inbound progress arc).
             eit->second.kind = CooldownStateKind::Ready;
             eit->second.end_tick_ms = 0;
+            eit->second.total_sec = 0;
             eit->second.pending_jump_sec = -1;
             eit->second.pending_jump_tick_ms = 0;
         }
@@ -1233,11 +1169,15 @@ std::vector<std::string> StratagemCooldownTracker::OnHudCooldownObservations(
                 e.pending_jump_tick_ms = 0;
 
                 // Adapt total_sec smoothly:
-                // - If transitioning right out of InboundOrActive, obs_sec reflects the true upgraded/modified total!
+                // - If transitioning right out of InboundOrActive:
+                //   * obs_sec >= 15 => reflects true upgraded/modified total (e.g. 153s or 120s Eagle Rearm).
+                //   * obs_sec < 15 with short base_cd <= 20 => short Eagle single-charge cooldown (reset from any prior 120s Rearm!).
                 // - If obs_sec exceeds base_cd (e.g. Orbital Fluctuations +25% or Eagle Rearm 120s vs 15s charge CD),
                 //   raise total_sec immediately so progress arc never overflows.
                 if (was_inbound && obs_sec >= 15) {
                     e.total_sec = obs_sec;
+                } else if (was_fresh_cd && base_cd > 0 && base_cd <= 20 && obs_sec <= 20) {
+                    e.total_sec = std::max(obs_sec, base_cd);
                 } else if (was_fresh_cd || e.total_sec <= 0) {
                     e.total_sec = std::max(obs_sec, base_cd);
                 } else if (obs_sec > e.total_sec) {

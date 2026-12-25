@@ -32,6 +32,7 @@ void HudScanService::Start(const HudScanServiceNotify& notify) {
         hud_req_pending_ = false;
         loadout_req_pending_ = false;
         hud_release_session_req_ = false;
+        hud_reset_grid_hint_req_ = false;
     }
     {
         std::lock_guard<std::mutex> lk(debug_mtx_);
@@ -72,6 +73,11 @@ void HudScanService::SetActiveWheelSession(uint64_t session_id) {
     if (hud_wait_wake_event_) ::SetEvent(hud_wait_wake_event_);
 }
 
+void HudScanService::SetActiveDisruptorCall(uint64_t call_id) {
+    active_disruptor_call_id_.store(call_id, std::memory_order_release);
+    if (hud_wait_wake_event_) ::SetEvent(hud_wait_wake_event_);
+}
+
 void HudScanService::SubmitHudScan(HudScanRequest req) {
     {
         std::lock_guard<std::mutex> lk(hud_mtx_);
@@ -94,6 +100,14 @@ void HudScanService::RequestReleaseCaptureSession() {
     {
         std::lock_guard<std::mutex> lk(hud_mtx_);
         hud_release_session_req_ = true;
+    }
+    hud_cv_.notify_one();
+}
+
+void HudScanService::RequestResetGridHint() {
+    {
+        std::lock_guard<std::mutex> lk(hud_mtx_);
+        hud_reset_grid_hint_req_ = true;
     }
     hud_cv_.notify_one();
 }
@@ -250,11 +264,15 @@ void HudScanService::HudWorkerLoop() {
     HudCooldownReader worker_cd_reader;
     HANDLE wait_timer = CreateHudHighResWaitTimer();
 
-    auto wait_until_capture_deadline = [&](uint64_t expected_session,
+    auto wait_until_capture_deadline = [&](bool is_disruptor_call,
+                                           uint64_t expected_id,
                                            std::chrono::steady_clock::time_point target_tp) -> bool {
         while (true) {
             if (hud_stop_atomic_.load(std::memory_order_acquire)) return false;
-            if (active_wheel_session_id_.load(std::memory_order_acquire) != expected_session) return false;
+            const uint64_t cur_id = is_disruptor_call
+                                        ? active_disruptor_call_id_.load(std::memory_order_acquire)
+                                        : active_wheel_session_id_.load(std::memory_order_acquire);
+            if (cur_id != expected_id) return false;
             const auto now_tp = std::chrono::steady_clock::now();
             if (now_tp >= target_tp) return true;
             const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(target_tp - now_tp).count();
@@ -289,15 +307,21 @@ void HudScanService::HudWorkerLoop() {
         bool do_scan = false;
         bool do_loadout = false;
         bool do_release_session = false;
+        bool do_reset_grid_hint = false;
         {
             std::unique_lock<std::mutex> lk(hud_mtx_);
             hud_cv_.wait(lk, [&]() {
-                return hud_stop_ || hud_req_pending_ || loadout_req_pending_ || hud_release_session_req_;
+                return hud_stop_ || hud_req_pending_ || loadout_req_pending_ ||
+                       hud_release_session_req_ || hud_reset_grid_hint_req_;
             });
             if (hud_stop_) break;
             if (hud_release_session_req_) {
                 hud_release_session_req_ = false;
                 do_release_session = true;
+            }
+            if (hud_reset_grid_hint_req_) {
+                hud_reset_grid_hint_req_ = false;
+                do_reset_grid_hint = true;
             }
             if (hud_req_pending_) {
                 req = std::move(pending_hud_req_);
@@ -312,6 +336,9 @@ void HudScanService::HudWorkerLoop() {
 
         if (do_release_session) {
             worker_cap.ReleaseCaptureSession();
+        }
+        if (do_reset_grid_hint) {
+            worker_rec.ResetGridHint();
         }
 
         if (do_loadout) {
@@ -337,14 +364,20 @@ void HudScanService::HudWorkerLoop() {
 
         if (!do_scan) continue;
 
-        if (req.from_wheel_open && req.has_capture_not_before) {
-            const bool ready = wait_until_capture_deadline(req.wheel_session_id, req.capture_not_before);
+        const bool timed_wait_req = (req.from_wheel_open || req.is_disruptor_call_capture);
+        const uint64_t expected_wait_id = req.is_disruptor_call_capture ? req.disruptor_call_id : req.wheel_session_id;
+        if (timed_wait_req && req.has_capture_not_before) {
+            const bool ready = wait_until_capture_deadline(req.is_disruptor_call_capture,
+                                                           expected_wait_id,
+                                                           req.capture_not_before);
             const bool still_allowed = ready &&
                                        (!req.only_in_game || InputEngine::IsForegroundHelldivers2());
             if (!still_allowed) {
                 HudScanResponse cancel_resp{};
                 cancel_resp.wheel_session_id = req.wheel_session_id;
-                cancel_resp.from_wheel_open = true;
+                cancel_resp.from_wheel_open = req.from_wheel_open;
+                cancel_resp.is_disruptor_call_capture = req.is_disruptor_call_capture;
+                cancel_resp.disruptor_call_id = req.disruptor_call_id;
                 cancel_resp.cancelled = true;
                 cancel_resp.capture_attempted = false;
                 cancel_resp.attempt_num = req.attempt_num;
@@ -363,12 +396,14 @@ void HudScanService::HudWorkerLoop() {
             worker_cap.ReleaseCaptureSession();
         }
 
-        const auto cap_start_tp = std::chrono::steady_clock::now();
-        const uint64_t cap_start_tick = ::GetTickCount64();
+        auto cap_start_tp = std::chrono::steady_clock::now();
+        uint64_t cap_start_tick = ::GetTickCount64();
         auto cap = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
         HudScanResponse resp{};
         resp.wheel_session_id = req.wheel_session_id;
         resp.from_wheel_open = req.from_wheel_open;
+        resp.is_disruptor_call_capture = req.is_disruptor_call_capture;
+        resp.disruptor_call_id = req.disruptor_call_id;
         resp.cancelled = false;
         resp.capture_attempted = true;
         resp.capture_start_tick = cap_start_tick;
@@ -392,10 +427,164 @@ void HudScanService::HudWorkerLoop() {
         std::vector<StratagemColor> phase2_ready_colors;
 
         if (resp.cap_ok && req.db) {
+            const auto* icon_cands_ptr = req.icon_candidates ? req.icon_candidates.get() : nullptr;
             resp.rec = worker_rec.Recognize(cap.image, cap.full_width, cap.full_height,
-                                            *req.db, req.force_disruptor_mode);
+                                            *req.db, req.force_disruptor_mode, icon_cands_ptr);
 
-            if (req.read_cooldowns && !resp.rec.hud_sliding_in && !resp.rec.disruptor_detected &&
+            // Anti-wipe double-frame confirmation for Cognitive Disruptor:
+            // Each 2.004s scramble wipes arrows left-to-right over ~133..200ms (~22ms/col).
+            // When phase is not yet locked (or a mid-wipe blank gap is seen), verify 38ms later:
+            // - Matching codes => guaranteed clean settled frame (+38ms only on unlocked first scan)
+            // - Mismatch or blank gap => caught wipe live! Lock phase and grab the crisp post-wipe frame (+195ms).
+            auto codes_identical = [](const std::vector<WheelItem>& a, const std::vector<WheelItem>& b) -> bool {
+                if (a.size() != b.size() || a.empty()) return false;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (a[i].code != b[i].code) return false;
+                }
+                return true;
+            };
+            // Counts genuine arrow-code mutations across matching rows (ignoring mere row-count changes
+            // during late HUD slide-in so settle frames never masquerade as live Cognitive Disruptor wipes!).
+            auto count_code_diffs = [](const std::vector<WheelItem>& a, const std::vector<WheelItem>& b) -> int {
+                if (a.empty() || b.empty()) return 0;
+                if (a.size() == b.size()) {
+                    int diffs = 0;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        if (a[i].code != b[i].code) ++diffs;
+                    }
+                    return diffs;
+                }
+                int id_diffs = 0;
+                for (const auto& x : a) {
+                    if (x.unknown_new || x.stratagem_id.empty()) continue;
+                    for (const auto& y : b) {
+                        if (!y.unknown_new && y.stratagem_id == x.stratagem_id) {
+                            if (x.code != y.code) ++id_diffs;
+                            break;
+                        }
+                    }
+                }
+                return id_diffs;
+            };
+            const bool need_anti_wipe =
+                resp.rec.disruptor_detected && !resp.rec.hud_sliding_in &&
+                (req.from_wheel_open || req.is_disruptor_call_capture) &&
+                (resp.rec.wipe_in_progress_detected || (req.verify_disruptor_stable && resp.rec.ok && !resp.rec.items.empty()));
+            if (need_anti_wipe) {
+                if (resp.rec.wipe_in_progress_detected) {
+                    const auto pre_items = resp.rec.items;
+                    const uint64_t est_wipe_start = (cap_start_tick > 80ULL) ? (cap_start_tick - 80ULL) : cap_start_tick;
+                    const auto settle_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(185);
+                    if (wait_until_capture_deadline(req.is_disruptor_call_capture, expected_wait_id, settle_tp) &&
+                        (!req.only_in_game || InputEngine::IsForegroundHelldivers2())) {
+                        auto cap_post = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
+                        if (cap_post.ok && !cap_post.image.Empty()) {
+                            const auto post_tp = std::chrono::steady_clock::now();
+                            const uint64_t post_tick = ::GetTickCount64();
+                            auto rec_post = worker_rec.Recognize(
+                                cap_post.image, cap_post.full_width, cap_post.full_height,
+                                *req.db, true, icon_cands_ptr);
+                            if (rec_post.ok) {
+                                // Only lock the 2.004s phase when at least one row's arrow sequence actually mutated;
+                                // transient single-row occlusion (explosion/beam flash) must never spoof a live wipe.
+                                const bool confirmed_wipe = count_code_diffs(pre_items, rec_post.items) >= 1;
+                                if (confirmed_wipe) {
+                                    resp.disruptor_wipe_observed = true;
+                                    resp.observed_wipe_start_tick = est_wipe_start;
+                                }
+                                cap = std::move(cap_post);
+                                cap_start_tp = post_tp;
+                                cap_start_tick = post_tick;
+                                resp.capture_start_tp = post_tp;
+                                resp.capture_start_tick = post_tick;
+                                resp.used_hdr = cap.used_hdr;
+                                resp.cap_elapsed_ms = cap.elapsed_ms;
+                                resp.rec = std::move(rec_post);
+                                resp.disruptor_double_frame_verified = !resp.rec.wipe_in_progress_detected;
+                            }
+                        }
+                    }
+                } else {
+                    const auto check_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(38);
+                    if (wait_until_capture_deadline(req.is_disruptor_call_capture, expected_wait_id, check_tp) &&
+                        (!req.only_in_game || InputEngine::IsForegroundHelldivers2())) {
+                        auto cap2 = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
+                        if (cap2.ok && !cap2.image.Empty()) {
+                            const auto tp2 = std::chrono::steady_clock::now();
+                            const uint64_t tick2 = ::GetTickCount64();
+                            auto rec2 = worker_rec.Recognize(
+                                cap2.image, cap2.full_width, cap2.full_height,
+                                *req.db, true, icon_cands_ptr);
+                            if (rec2.disruptor_detected && rec2.ok && !rec2.wipe_in_progress_detected &&
+                                codes_identical(resp.rec.items, rec2.items)) {
+                                cap = std::move(cap2);
+                                cap_start_tp = tp2;
+                                cap_start_tick = tick2;
+                                resp.capture_start_tp = tp2;
+                                resp.capture_start_tick = tick2;
+                                resp.used_hdr = cap.used_hdr;
+                                resp.cap_elapsed_ms = cap.elapsed_ms;
+                                resp.rec = std::move(rec2);
+                                resp.disruptor_double_frame_verified = true;
+                            } else if (rec2.disruptor_detected && !rec2.hud_sliding_in) {
+                                const bool genuine_mutation =
+                                    rec2.wipe_in_progress_detected ||
+                                    (rec2.ok && count_code_diffs(resp.rec.items, rec2.items) >= 1);
+                                if (genuine_mutation) {
+                                    // Codes mutated within 38ms -> wait 195ms for wipe to settle, then VERIFY that
+                                    // the post-wipe codes truly differ from cap1 before locking the 2.004s phase!
+                                    const auto pre_items = resp.rec.items;
+                                    const uint64_t est_wipe_start =
+                                        (cap_start_tick > 50ULL) ? (cap_start_tick - 50ULL) : cap_start_tick;
+                                    const auto settle_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(195);
+                                    if (wait_until_capture_deadline(req.is_disruptor_call_capture, expected_wait_id, settle_tp) &&
+                                        (!req.only_in_game || InputEngine::IsForegroundHelldivers2())) {
+                                        auto cap3 = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
+                                        if (cap3.ok && !cap3.image.Empty()) {
+                                            const auto tp3 = std::chrono::steady_clock::now();
+                                            const uint64_t tick3 = ::GetTickCount64();
+                                            auto rec3 = worker_rec.Recognize(
+                                                cap3.image, cap3.full_width, cap3.full_height,
+                                                *req.db, true, icon_cands_ptr);
+                                            if (rec3.ok) {
+                                                // Never lock phase on a false wipe where post-frame matches pre-frame!
+                                                if (count_code_diffs(pre_items, rec3.items) >= 1) {
+                                                    resp.disruptor_wipe_observed = true;
+                                                    resp.observed_wipe_start_tick = est_wipe_start;
+                                                }
+                                                cap = std::move(cap3);
+                                                cap_start_tp = tp3;
+                                                cap_start_tick = tick3;
+                                                resp.capture_start_tp = tp3;
+                                                resp.capture_start_tick = tick3;
+                                                resp.used_hdr = cap.used_hdr;
+                                                resp.cap_elapsed_ms = cap.elapsed_ms;
+                                                resp.rec = std::move(rec3);
+                                                resp.disruptor_double_frame_verified = !resp.rec.wipe_in_progress_detected;
+                                            }
+                                        }
+                                    }
+                                } else if (rec2.ok && rec2.items.size() >= resp.rec.items.size()) {
+                                    // Row count settled (e.g. 6->7 on late slide-in) without any code mutation:
+                                    // adopt the fuller settled frame without falsely locking phase!
+                                    cap = std::move(cap2);
+                                    cap_start_tp = tp2;
+                                    cap_start_tick = tick2;
+                                    resp.capture_start_tp = tp2;
+                                    resp.capture_start_tick = tick2;
+                                    resp.used_hdr = cap.used_hdr;
+                                    resp.cap_elapsed_ms = cap.elapsed_ms;
+                                    resp.rec = std::move(rec2);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase-2 cooldown calibration runs in BOTH normal and Cognitive Disruptor modes
+            // (in-game footage confirms MM:SS cooldown timers & icons stay completely unscrambled!).
+            if (req.read_cooldowns && !req.is_disruptor_call_capture && !resp.rec.hud_sliding_in &&
                 resp.rec.grid.valid && req.cooldown_candidates && !req.cooldown_candidates->empty()) {
                 run_phase2_cooldown = true;
                 phase2_grid = resp.rec.grid;
@@ -403,7 +592,7 @@ void HudScanService::HudWorkerLoop() {
                 phase2_ready_ids.reserve(resp.rec.items.size());
                 phase2_ready_colors.reserve(resp.rec.items.size());
                 for (const auto& it : resp.rec.items) {
-                    phase2_ready_ids.push_back(it.stratagem_id);
+                    phase2_ready_ids.push_back(it.unknown_new ? std::string() : it.stratagem_id);
                     phase2_ready_colors.push_back(it.color);
                 }
             }
@@ -411,11 +600,11 @@ void HudScanService::HudWorkerLoop() {
             if (req.save_debug_capture) {
                 const uint64_t now_tick = ::GetTickCount64();
                 const int n_items = static_cast<int>(resp.rec.items.size());
-                const bool should_save = req.from_wheel_open ||
+                const bool should_save = req.from_wheel_open || req.is_disruptor_call_capture ||
                                          ((now_tick - last_poll_debug_save_tick_) >= 3000 &&
                                           (n_items == 0 || n_items != last_poll_debug_item_count_));
                 if (should_save) {
-                    if (!req.from_wheel_open) {
+                    if (!req.from_wheel_open && !req.is_disruptor_call_capture) {
                         last_poll_debug_save_tick_ = now_tick;
                         last_poll_debug_item_count_ = n_items;
                     }
@@ -440,6 +629,16 @@ void HudScanService::HudWorkerLoop() {
                     dbg.p99_lum = resp.rec.p99_lum;
                     dbg.detected_arrow_blobs = resp.rec.detected_arrow_blobs;
                     dbg.candidate_rows = resp.rec.candidate_rows;
+                    dbg.auto_disruptor_detected = resp.rec.auto_disruptor_detected;
+                    dbg.disruptor_detected = resp.rec.disruptor_detected;
+                    dbg.red_header_detected = resp.rec.red_header_detected;
+                    dbg.wipe_in_progress_detected = resp.rec.wipe_in_progress_detected;
+                    dbg.disruptor_double_frame_verified = resp.disruptor_double_frame_verified;
+                    dbg.disruptor_wipe_observed = resp.disruptor_wipe_observed;
+                    dbg.crisp_unknown_rows = resp.rec.crisp_unknown_rows;
+                    dbg.color_conflict_rows = resp.rec.color_conflict_rows;
+                    dbg.icon_code_conflict_rows = resp.rec.icon_code_conflict_rows;
+                    dbg.crisp_clean_exact_rows = resp.rec.crisp_clean_exact_rows;
                     dbg.debug_blobs = std::move(resp.rec.debug_blobs);
                     dbg.items.reserve(resp.rec.items.size());
                     for (const auto& it : resp.rec.items) {
@@ -452,6 +651,7 @@ void HudScanService::HudWorkerLoop() {
                             it.db_verified,
                             it.fuzzy_repaired,
                             it.unknown_new,
+                            it.scrambled_live,
                             it.min_arrow_score,
                         });
                     }
@@ -476,7 +676,7 @@ void HudScanService::HudWorkerLoop() {
             for (const auto& c : *req.cooldown_candidates) {
                 const bool already_ready = std::any_of(
                     phase2_ready_ids.begin(), phase2_ready_ids.end(),
-                    [&](const std::string& rid) { return rid == c.stratagem_id; });
+                    [&](const std::string& rid) { return !rid.empty() && rid == c.stratagem_id; });
                 if (!already_ready) {
                     active_cands.push_back(c);
                 }
@@ -493,6 +693,26 @@ void HudScanService::HudWorkerLoop() {
                     phase2_ready_cys, phase2_ready_ids, phase2_ready_colors,
                     active_cands, slots_map);
                 if (cd_resp.result.ok && !cd_resp.result.rows.empty()) {
+                    if (queue_debug) {
+                        auto kind_str = [](HudRowTimerKind k) -> const char* {
+                            switch (k) {
+                                case HudRowTimerKind::Cooldown:        return "cooldown";
+                                case HudRowTimerKind::InboundOrActive: return "inbound_or_active";
+                                case HudRowTimerKind::Depleted:        return "depleted";
+                                default:                               return "none";
+                            }
+                        };
+                        for (const auto& r : cd_resp.result.rows) {
+                            dbg.cooldown_rows.push_back({
+                                kind_str(r.kind),
+                                r.seconds_remaining,
+                                r.matched_stratagem_id,
+                                r.icon_match_score,
+                                r.assign_score,
+                                r.matched_from_preload,
+                            });
+                        }
+                    }
                     {
                         std::lock_guard<std::mutex> lk(hud_mtx_);
                         completed_cooldown_resps_.push_back(std::move(cd_resp));
@@ -585,7 +805,20 @@ void HudScanService::DebugWorkerLoop() {
                     {"db_verified", it.db_verified},
                     {"fuzzy_repaired", it.fuzzy_repaired},
                     {"unknown_new", it.unknown_new},
+                    {"scrambled_live", it.scrambled_live},
                     {"min_arrow_score", it.min_arrow_score},
+                });
+            }
+
+            nlohmann::json cd_arr = nlohmann::json::array();
+            for (const auto& cr : job.cooldown_rows) {
+                cd_arr.push_back({
+                    {"kind", cr.kind},
+                    {"seconds_remaining", cr.seconds_remaining},
+                    {"matched_id", cr.matched_id},
+                    {"icon_match_score", cr.icon_match_score},
+                    {"assign_score", cr.assign_score},
+                    {"from_preload", cr.from_preload},
                 });
             }
 
@@ -641,8 +874,19 @@ void HudScanService::DebugWorkerLoop() {
                     {"p99_lum", job.p99_lum},
                     {"detected_arrow_blobs", job.detected_arrow_blobs},
                     {"candidate_rows", job.candidate_rows},
+                    {"auto_disruptor_detected", job.auto_disruptor_detected},
+                    {"disruptor_detected", job.disruptor_detected},
+                    {"red_header_detected", job.red_header_detected},
+                    {"wipe_in_progress_detected", job.wipe_in_progress_detected},
+                    {"disruptor_double_frame_verified", job.disruptor_double_frame_verified},
+                    {"disruptor_wipe_observed", job.disruptor_wipe_observed},
+                    {"crisp_unknown_rows", job.crisp_unknown_rows},
+                    {"color_conflict_rows", job.color_conflict_rows},
+                    {"icon_code_conflict_rows", job.icon_code_conflict_rows},
+                    {"crisp_clean_exact_rows", job.crisp_clean_exact_rows},
                     {"item_count", job.items.size()},
                     {"items", std::move(items_arr)},
+                    {"cooldown_rows", std::move(cd_arr)},
                     {"debug_blobs", std::move(blobs_arr)},
                 };
 

@@ -23,6 +23,7 @@ constexpr UINT kWmLoadoutEquip = WM_APP + 16;
 constexpr UINT kWmMacroDone = WM_APP + 17;
 constexpr UINT kWmPickerKey = WM_APP + 19;
 constexpr UINT kWmAutoEquipUserCancel = WM_APP + 20;
+constexpr UINT kWmDisruptorDeferCancel = WM_APP + 21;
 
 constexpr uint64_t kConfirmUpSwallowTimeoutMs = 2000u;
 constexpr uint64_t kLlRawConfirmDedupMs = 50u;
@@ -342,6 +343,8 @@ void InputEngine::Shutdown() {
     SetWheelConfirmGate(false, TriggerMode::ReleaseOpenKey, 0, 0);
     SetLoadoutPickerGate(false, 0);
     SetAutoEquipCancelGate(false, 0, 0);
+    SetDisruptorCancelGate(false, false, 0);
+    ReleaseDisruptorDeferHold(true);
 
     // 1. Stop & join the dedicated hook thread FIRST so both LL hooks are unhooked cleanly
     //    before tearing down worker state or destroying msg_hwnd_.
@@ -370,6 +373,9 @@ void InputEngine::Shutdown() {
     swallowed_mouse_confirm_tick_ms_.store(0, std::memory_order_release);
     last_ll_confirm_tick_ms_.store(0, std::memory_order_release);
     last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
+    last_ll_disruptor_cancel_tick_ms_.store(0, std::memory_order_release);
+    swallowed_disruptor_esc_up_.store(false, std::memory_order_release);
+    swallowed_disruptor_esc_tick_ms_.store(0, std::memory_order_release);
     last_confirmed_gen_ = 0;
     ResetTransientKeyStates();
 
@@ -440,6 +446,8 @@ void InputEngine::ApplyConfig(const AppConfig& cfg) {
 }
 
 void InputEngine::ResetTransientKeyStates() {
+    SetDisruptorCancelGate(false, false, 0);
+    ReleaseDisruptorDeferHold(true);
     open_key_down_.store(false, std::memory_order_release);
     loadout_key_down_.store(false, std::memory_order_release);
     loadout_equip_down_.store(false, std::memory_order_release);
@@ -500,6 +508,67 @@ void InputEngine::SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up, u
         auto_equip_cancel_gate_active_.store(false, std::memory_order_release);
         auto_equip_cancel_gate_deadline_ms_.store(0, std::memory_order_release);
         auto_equip_ignore_vk_.store(0, std::memory_order_release);
+    }
+}
+
+void InputEngine::SetDisruptorDeferHoldGuard(bool active, uint64_t max_duration_ms) {
+    if (active) {
+        const uint64_t clamped = std::min<uint64_t>(max_duration_ms, 5000u);
+        disruptor_defer_hold_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
+        disruptor_defer_hold_guard_.store(true, std::memory_order_release);
+    } else {
+        disruptor_defer_hold_guard_.store(false, std::memory_order_release);
+        disruptor_defer_hold_deadline_ms_.store(0, std::memory_order_release);
+    }
+}
+
+bool InputEngine::HasDisruptorHeldOpenKey() const {
+    return disruptor_hold_swallowed_up_.load(std::memory_order_acquire);
+}
+
+bool InputEngine::TransferDisruptorHoldToMacroGuard() {
+    SetDisruptorDeferHoldGuard(false, 0);
+    if (disruptor_hold_swallowed_up_.exchange(false, std::memory_order_acq_rel)) {
+        hold_guard_state_.fetch_or(kHoldGuardActive | kHoldGuardSwallowedUp, std::memory_order_acq_rel);
+        return true;
+    }
+    return false;
+}
+
+bool InputEngine::BeginSyntheticDisruptorHoldDown(UINT open_vk) {
+    DWORD gle = 0;
+    const HardwareScanKey hk =
+        IsBindableMouseButtonVk(open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(open_vk);
+    if (!SendOpenKey(open_vk, hk, false, gle)) {
+        return false;
+    }
+    disruptor_hold_swallowed_up_.store(true, std::memory_order_release);
+    return true;
+}
+
+void InputEngine::ReleaseDisruptorDeferHold(bool send_key_up_if_released) {
+    SetDisruptorDeferHoldGuard(false, 0);
+    if (disruptor_hold_swallowed_up_.exchange(false, std::memory_order_acq_rel)) {
+        if (send_key_up_if_released && !open_key_down_.load(std::memory_order_acquire)) {
+            DWORD ignored = 0;
+            const UINT open_vk = open_key_vk_.load(std::memory_order_relaxed);
+            const HardwareScanKey hk =
+                IsBindableMouseButtonVk(open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(open_vk);
+            SendOpenKey(open_vk, hk, true, ignored);
+        }
+    }
+}
+
+void InputEngine::SetDisruptorCancelGate(bool active, bool allow_rmb, uint64_t max_duration_ms) {
+    if (active) {
+        const uint64_t clamped = std::min<uint64_t>(max_duration_ms, 5000u);
+        disruptor_cancel_allow_rmb_.store(allow_rmb, std::memory_order_release);
+        disruptor_cancel_gate_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
+        disruptor_cancel_gate_active_.store(true, std::memory_order_release);
+    } else {
+        disruptor_cancel_gate_active_.store(false, std::memory_order_release);
+        disruptor_cancel_allow_rmb_.store(false, std::memory_order_release);
+        disruptor_cancel_gate_deadline_ms_.store(0, std::memory_order_release);
     }
 }
 
@@ -581,6 +650,11 @@ LRESULT CALLBACK InputEngine::MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 self->cb_.on_auto_equip_user_cancel(static_cast<AutoEquipUserCancelReason>(wp));
             }
             return 0;
+        case kWmDisruptorDeferCancel:
+            if (self && self->cb_.on_disruptor_defer_cancel) {
+                self->cb_.on_disruptor_defer_cancel(wp != 0);
+            }
+            return 0;
         case kWmCrosshairToggle:
             if (self && self->cb_.on_crosshair_toggle_hotkey) self->cb_.on_crosshair_toggle_hotkey();
             return 0;
@@ -639,6 +713,20 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
     const UINT recent_sw_btn = swallowed_mouse_confirm_btn_.load(std::memory_order_acquire);
     const uint64_t recent_sw_tick = swallowed_mouse_confirm_tick_ms_.load(std::memory_order_acquire);
     const bool recent_sw_fresh = (recent_sw_btn != 0) && WithinMs(now, recent_sw_tick, 100u);
+
+    // Raw Input fallback for RMB cancel during deferred Cognitive Disruptor call (never swallowed -> instant ADS!).
+    if ((bf & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 &&
+        disruptor_cancel_gate_active_.load(std::memory_order_acquire) &&
+        disruptor_cancel_allow_rmb_.load(std::memory_order_acquire) &&
+        now < disruptor_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+        const uint64_t ll_tick = last_ll_disruptor_cancel_tick_ms_.load(std::memory_order_acquire);
+        if (!WithinMs(now, ll_tick, kLlRawConfirmDedupMs) &&
+            disruptor_cancel_gate_active_.exchange(false, std::memory_order_acq_rel)) {
+            if (cb_.on_disruptor_defer_cancel) {
+                cb_.on_disruptor_defer_cancel(true);
+            }
+        }
+    }
 
     if (crosshair_observe_aim_.load(std::memory_order_acquire) && cb_.on_aim_mouse_event) {
         if ((bf & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0) {
@@ -756,6 +844,22 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
                     }
                 }
 
+                // Physical mouse right-click during deferred Cognitive Disruptor wait cancels immediately
+                // and passes straight through to HD2 so the player enters ADS with zero delay.
+                if (is_down && btn_vk == VK_RBUTTON &&
+                    self->disruptor_cancel_gate_active_.load(std::memory_order_acquire) &&
+                    self->disruptor_cancel_allow_rmb_.load(std::memory_order_acquire)) {
+                    const uint64_t now_ms = GetTickCount64();
+                    if (now_ms < self->disruptor_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                        self->last_ll_disruptor_cancel_tick_ms_.store(now_ms, std::memory_order_release);
+                        if (self->disruptor_cancel_gate_active_.exchange(false, std::memory_order_acq_rel)) {
+                            PostMessageW(self->msg_hwnd_, kWmDisruptorDeferCancel, 1, 0);
+                        }
+                    } else {
+                        self->disruptor_cancel_gate_active_.store(false, std::memory_order_release);
+                    }
+                }
+
                 // Swallow the paired button-up of a swallowed confirm click even after
                 // wheel_gate_active_ has been disarmed (with 2000ms safety timeout).
                 if (is_up) {
@@ -777,6 +881,8 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
                     self->last_ll_mouse_open_tick_ms_.store(GetTickCount64(), std::memory_order_release);
                     if (is_down) {
                         self->hold_guard_state_.fetch_and(~kHoldGuardSwallowedUp, std::memory_order_acq_rel);
+                        self->disruptor_defer_hold_guard_.store(false, std::memory_order_release);
+                        self->disruptor_hold_swallowed_up_.store(false, std::memory_order_release);
                         if (!self->open_key_down_.exchange(true, std::memory_order_acq_rel)) {
                             PostMessageW(self->msg_hwnd_, kWmOpenKey, 1, 0);
                         }
@@ -789,6 +895,14 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
                                     std::memory_order_acq_rel, std::memory_order_acquire)) {
                                 return 1;
                             }
+                        }
+                        if (was_down &&
+                            self->disruptor_defer_hold_guard_.load(std::memory_order_acquire) &&
+                            GetTickCount64() < self->disruptor_defer_hold_deadline_ms_.load(std::memory_order_acquire) &&
+                            self->disruptor_defer_hold_guard_.exchange(false, std::memory_order_acq_rel)) {
+                            self->disruptor_hold_swallowed_up_.store(true, std::memory_order_release);
+                            PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
+                            return 1;
                         }
                         if (was_down) {
                             PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
@@ -849,6 +963,28 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                         return 1;
                     }
                 }
+                if (vk == VK_ESCAPE && self->swallowed_disruptor_esc_up_.exchange(false, std::memory_order_acq_rel)) {
+                    const uint64_t sw_tick = self->swallowed_disruptor_esc_tick_ms_.load(std::memory_order_acquire);
+                    if (WithinMs(GetTickCount64(), sw_tick, kConfirmUpSwallowTimeoutMs)) {
+                        return 1;
+                    }
+                }
+            }
+
+            // Esc cancels a pending deferred Cognitive Disruptor call without opening HD2's pause menu.
+            if (is_down && vk == VK_ESCAPE &&
+                self->disruptor_cancel_gate_active_.load(std::memory_order_acquire)) {
+                const uint64_t now_ms = GetTickCount64();
+                if (now_ms < self->disruptor_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                    if (self->disruptor_cancel_gate_active_.exchange(false, std::memory_order_acq_rel)) {
+                        self->swallowed_disruptor_esc_tick_ms_.store(now_ms, std::memory_order_release);
+                        self->swallowed_disruptor_esc_up_.store(true, std::memory_order_release);
+                        PostMessageW(self->msg_hwnd_, kWmDisruptorDeferCancel, 0, 0);
+                        return 1;
+                    }
+                } else {
+                    self->disruptor_cancel_gate_active_.store(false, std::memory_order_release);
+                }
             }
 
             // While Hellpod auto-equip is running, any non-injected physical keyboard press cancels immediately
@@ -905,6 +1041,8 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                     // If the player physically presses open_key DOWN while hold-guard is active,
                     // clear any deferred synthetic KEYUP so HoldGuardCleanup never interrupts a new wheel open.
                     self->hold_guard_state_.fetch_and(~kHoldGuardSwallowedUp, std::memory_order_acq_rel);
+                    self->disruptor_defer_hold_guard_.store(false, std::memory_order_release);
+                    self->disruptor_hold_swallowed_up_.store(false, std::memory_order_release);
                     if (!self->open_key_down_.exchange(true, std::memory_order_acq_rel)) {
                         PostMessageW(self->msg_hwnd_, kWmOpenKey, 1, 0);
                     }
@@ -917,6 +1055,14 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
                             return 1;
                         }
+                    }
+                    if (was_down &&
+                        self->disruptor_defer_hold_guard_.load(std::memory_order_acquire) &&
+                        GetTickCount64() < self->disruptor_defer_hold_deadline_ms_.load(std::memory_order_acquire) &&
+                        self->disruptor_defer_hold_guard_.exchange(false, std::memory_order_acq_rel)) {
+                        self->disruptor_hold_swallowed_up_.store(true, std::memory_order_release);
+                        PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
+                        return 1;
                     }
                     if (was_down) {
                         PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);

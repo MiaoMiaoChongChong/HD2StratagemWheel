@@ -56,6 +56,9 @@ struct HudScanRequest {
     HWND fg_wnd = nullptr;
     CaptureBackend backend = CaptureBackend::GdiSafe;
     bool from_wheel_open = false;
+    bool is_disruptor_call_capture = false;  // Timed post-wipe capture for a deferred Disruptor call after CloseWheel
+    uint64_t disruptor_call_id = 0;
+    bool verify_disruptor_stable = false;    // Perform 38ms double-frame anti-wipe confirmation when Disruptor detected
     bool only_in_game = true;
     int attempt_num = 0;
     bool save_debug_capture = false;
@@ -64,6 +67,7 @@ struct HudScanRequest {
     float roi_h = 0.66f;
     int hud_settle_delay_ms = 130;
     std::shared_ptr<const StratagemDatabase> db;
+    std::shared_ptr<const std::vector<HudIconCandidate>> icon_candidates;
     // Phase-2 async cooldown calibration inputs (runs AFTER Phase-1 ready items are delivered; 0ms call delay).
     bool read_cooldowns = false;
     std::shared_ptr<const std::vector<HudCooldownCandidate>> cooldown_candidates;
@@ -80,6 +84,8 @@ struct HudCooldownScanResponse {
 struct HudScanResponse {
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
+    bool is_disruptor_call_capture = false;
+    uint64_t disruptor_call_id = 0;
     bool cancelled = false;
     bool capture_attempted = false;
     uint64_t capture_start_tick = 0;
@@ -90,6 +96,9 @@ struct HudScanResponse {
     bool cap_ok = false;
     double cap_elapsed_ms = 0.0;
     std::string cap_error;
+    bool disruptor_double_frame_verified = false;
+    bool disruptor_wipe_observed = false;
+    uint64_t observed_wipe_start_tick = 0;
     HudRecognitionResult rec;
 };
 
@@ -102,7 +111,17 @@ struct DebugItemSummary {
     bool db_verified = false;
     bool fuzzy_repaired = false;
     bool unknown_new = false;
+    bool scrambled_live = false;
     float min_arrow_score = 0.0f;
+};
+
+struct DebugCooldownRowSummary {
+    std::string kind;
+    int seconds_remaining = -1;
+    std::string matched_id;
+    float icon_match_score = 0.0f;
+    float assign_score = 0.0f;
+    bool from_preload = false;
 };
 
 struct DebugCaptureJob {
@@ -123,9 +142,20 @@ struct DebugCaptureJob {
     int p99_lum = 0;
     int detected_arrow_blobs = 0;
     int candidate_rows = 0;
+    bool auto_disruptor_detected = false;
+    bool disruptor_detected = false;
+    bool red_header_detected = false;
+    bool wipe_in_progress_detected = false;
+    bool disruptor_double_frame_verified = false;
+    bool disruptor_wipe_observed = false;
+    int crisp_unknown_rows = 0;
+    int color_conflict_rows = 0;
+    int icon_code_conflict_rows = 0;
+    int crisp_clean_exact_rows = 0;
     BgraImage image;
     std::vector<DebugItemSummary> items;
     std::vector<HudDebugBlob> debug_blobs;
+    std::vector<DebugCooldownRowSummary> cooldown_rows;
 };
 
 struct DebugSaveDoneEvent {
@@ -163,9 +193,11 @@ public:
     void Stop();
 
     void SetActiveWheelSession(uint64_t session_id);
+    void SetActiveDisruptorCall(uint64_t call_id);
     void SubmitHudScan(HudScanRequest req);
     void SubmitLoadoutScan(LoadoutScanRequest req);
     void RequestReleaseCaptureSession();
+    void RequestResetGridHint();
 
     std::deque<HudScanResponse> DrainHudResponses();
     std::deque<HudCooldownScanResponse> DrainCooldownResponses();
@@ -197,10 +229,12 @@ private:
     bool hud_stop_ = false;
     std::atomic<bool> hud_stop_atomic_{false};
     std::atomic<uint64_t> active_wheel_session_id_{0};
+    std::atomic<uint64_t> active_disruptor_call_id_{0};
     HANDLE hud_wait_wake_event_ = nullptr;
     bool hud_req_pending_ = false;
     bool loadout_req_pending_ = false;
     bool hud_release_session_req_ = false;
+    bool hud_reset_grid_hint_req_ = false;
     HudScanRequest pending_hud_req_{};
     LoadoutScanRequest pending_loadout_req_{};
     std::deque<HudScanResponse> completed_hud_resps_;

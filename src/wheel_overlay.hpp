@@ -23,6 +23,8 @@ struct WheelRenderState {
     UiLanguage language = UiLanguage::ZhCn;
     WheelSyncState sync_state = WheelSyncState::StaticReady;
     bool disruptor_active = false;
+    bool disruptor_auto_defer_enabled = true;
+    float disruptor_safe_frac = -1.0f;  // [0, 1] remaining fraction of ~1.76s clean Disruptor window; < 0 when unlocked
     bool sync_items_changed = false;
     float scan_anim_phase = 0.0f;       // [0, 1) continuous revolution phase while Scanning
     float sync_pulse_progress = -1.0f;  // [0, 1) lock-on confirmation wave after Synced; < 0 when finished
@@ -75,6 +77,8 @@ private:
     ID2D1PathGeometry* GetOrCreateWedgeGeometry(int n, int active, float cx, float cy, float inner_r, float outer_r);
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildStaticArcGeometry(float cx, float cy, float radius,
                                                                      float start_rad, float sweep_rad) const;
+    ID2D1PathGeometry* GetOrCreateArcGeometry(float cx, float cy, float radius,
+                                              float start_rad, float sweep_rad);
     static uint64_t ComputeIconSignature(const BgraImage& img);
 
     HINSTANCE hinst_ = nullptr;
@@ -139,6 +143,7 @@ private:
     float cached_wedge_cy_ = 0.0f;
 
     std::unordered_map<std::string, CachedIconBitmap> bitmap_cache_;
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1PathGeometry>> arc_geo_cache_;
 };
 
 }  // namespace hd2

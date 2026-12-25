@@ -107,6 +107,8 @@ private:
     int win_y_ = 0;
     float text_scale_ = 0.0f;
     int last_hover_index_ = -1;
+    int pressed_index_ = -1;
+    bool rmb_pressed_ = false;
     int last_mouse_x_ = -99999;
     int last_mouse_y_ = -99999;
     int wheel_accum_ = 0;

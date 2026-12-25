@@ -785,6 +785,8 @@ function renderConfigForm() {
   document.getElementById("chkOnlyInGame").checked = !!c.only_in_game;
   document.getElementById("chkHudPoll").checked = !!c.hud_always_visible_poll;
   document.getElementById("chkPinSectors").checked = !!c.pin_mission_sectors;
+  const chkDisDefer = document.getElementById("chkDisruptorDefer");
+  if (chkDisDefer) chkDisDefer.checked = c.disruptor_auto_defer_call !== false;
   document.getElementById("chkHdrCapture").checked = (c.capture_backend === "hdr" || c.capture_backend === "wgc" || c.capture_backend === "dxgi");
   document.getElementById("chkDebugHudCapture").checked = !!c.debug_save_hud_captures;
   document.getElementById("chkEnableFileLog").checked = !!c.enable_file_logging;

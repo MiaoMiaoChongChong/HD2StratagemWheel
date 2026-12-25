@@ -146,6 +146,7 @@ bool WheelOverlay::Initialize(HINSTANCE hinst, std::string& err_out) {
 bool WheelOverlay::CreateRenderTargetAndBrushes() {
     if (!d2d_factory_) return false;
     bitmap_cache_.clear();
+    arc_geo_cache_.clear();
     br_disc_.Reset();
     br_center_.Reset();
     br_line_.Reset();
@@ -270,6 +271,34 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> WheelOverlay::BuildStaticArcGeometry(
     sink->EndFigure(D2D1_FIGURE_END_OPEN);
     if (FAILED(sink->Close())) return nullptr;
     return geo;
+}
+
+ID2D1PathGeometry* WheelOverlay::GetOrCreateArcGeometry(float cx, float cy, float radius,
+                                                        float start_rad, float sweep_rad) {
+    if (!d2d_factory_ || radius <= 1.0f) return nullptr;
+    const float clamped_sweep = std::clamp(sweep_rad, 0.02f, static_cast<float>(2.0 * kPi - 0.02));
+    // Quantize to 0.5px radius & 0.5-degree angular bins (imperceptible visually, 0 COM allocs/frame during sweep!).
+    constexpr float kRadToHalfDeg = static_cast<float>(360.0 / kPi);
+    const uint64_t rq = static_cast<uint64_t>(std::clamp(static_cast<int>(std::lround(radius * 2.0f)), 0, 4095));
+    int start_q = static_cast<int>(std::lround(start_rad * kRadToHalfDeg)) % 720;
+    if (start_q < 0) start_q += 720;
+    const int sweep_q = std::clamp(static_cast<int>(std::lround(clamped_sweep * kRadToHalfDeg)), 1, 719);
+    const uint64_t key = (rq << 24) | (static_cast<uint64_t>(start_q) << 12) | static_cast<uint64_t>(sweep_q);
+
+    auto it = arc_geo_cache_.find(key);
+    if (it != arc_geo_cache_.end() && it->second) {
+        return it->second.Get();
+    }
+    if (arc_geo_cache_.size() >= 384u) {
+        arc_geo_cache_.clear();
+    }
+    const float q_start = static_cast<float>(start_q) / kRadToHalfDeg;
+    const float q_sweep = static_cast<float>(sweep_q) / kRadToHalfDeg;
+    auto geo = BuildStaticArcGeometry(cx, cy, static_cast<float>(rq) * 0.5f, q_start, q_sweep);
+    if (!geo) return nullptr;
+    ID2D1PathGeometry* raw = geo.Get();
+    arc_geo_cache_.emplace(key, std::move(geo));
+    return raw;
 }
 
 void WheelOverlay::ClearBitmapCache() {
@@ -578,6 +607,12 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
     const bool is_synced = (state.sync_state == WheelSyncState::Synced);
     const bool is_update_pending = (state.sync_state == WheelSyncState::UpdatePending);
     const bool is_unverified = (state.sync_state == WheelSyncState::Unverified);
+    const bool disruptor_warn_edge =
+        is_synced && state.disruptor_active &&
+        std::isfinite(state.disruptor_safe_frac) &&
+        state.disruptor_safe_frac >= 0.0f &&
+        state.disruptor_safe_frac < 0.24f;
+    const bool disruptor_mid_wipe = disruptor_warn_edge && (state.disruptor_safe_frac <= 0.02f);
     const bool is_preview_dim = is_scanning || is_unverified;
     const float sector_vis = is_scanning ? 0.56f : (is_unverified ? 0.48f : 1.0f);
     const bool pulse_active = is_synced &&
@@ -591,10 +626,13 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
     auto make_sync_color = [&](float a) -> D2D1_COLOR_F {
         if (is_scanning) {
             return state.disruptor_active
-                       ? D2D1::ColorF(0.68f, 0.56f, 1.00f, a)   // Violet-cyan: refreshing Disruptor
+                       ? D2D1::ColorF(1.00f, 0.54f, 0.24f, a)   // Vivid amber-orange: Disruptor scanning/refreshing
                        : D2D1::ColorF(0.22f, 0.88f, 1.00f, a);  // Tactical cyan: scanning HUD
         }
         if (is_synced) {
+            if (disruptor_warn_edge) {
+                return D2D1::ColorF(1.00f, 0.36f, 0.28f, a);    // Vivid coral-red: Disruptor wipe imminent / active
+            }
             return state.disruptor_active
                        ? D2D1::ColorF(0.76f, 0.48f, 1.00f, a)   // Electric violet: Disruptor live synced
                        : D2D1::ColorF(0.24f, 0.94f, 0.56f, a);  // Tactical emerald: HUD live synced
@@ -752,13 +790,13 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                         const float avail_sweep = std::max(0.04f, static_cast<float>(span) - 2.0f * pad_rad);
                         const float prog = std::clamp(item.cooldown_progress, 0.0f, 1.0f);
 
-                        if (auto track_geo = BuildStaticArcGeometry(cx, cy, arc_r, full_start, avail_sweep)) {
+                        if (ID2D1PathGeometry* track_geo = GetOrCreateArcGeometry(cx, cy, arc_r, full_start, avail_sweep)) {
                             br_fill_->SetColor(D2D1::ColorF(0.60f, 0.66f, 0.75f, 0.18f * alpha));
-                            rt_->DrawGeometry(track_geo.Get(), br_fill_.Get(), 2.6f, stroke_style_round_.Get());
+                            rt_->DrawGeometry(track_geo, br_fill_.Get(), 2.6f, stroke_style_round_.Get());
                         }
                         const float prog_sweep = avail_sweep * prog;
                         if (prog_sweep >= 0.025f) {
-                            if (auto prog_geo = BuildStaticArcGeometry(cx, cy, arc_r, full_start, prog_sweep)) {
+                            if (ID2D1PathGeometry* prog_geo = GetOrCreateArcGeometry(cx, cy, arc_r, full_start, prog_sweep)) {
                                 if (item.cooldown_kind == CooldownStateKind::InboundOrActive) {
                                     br_fill_->SetColor(D2D1::ColorF(0.28f, 0.88f, 1.00f, 0.86f * alpha));
                                 } else if (item.cooldown_kind == CooldownStateKind::CooldownCalibrated) {
@@ -766,7 +804,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                                 } else {
                                     br_fill_->SetColor(CategoryAccent(item.color, 0.45f * alpha));
                                 }
-                                rt_->DrawGeometry(prog_geo.Get(), br_fill_.Get(), 3.2f, stroke_style_round_.Get());
+                                rt_->DrawGeometry(prog_geo, br_fill_.Get(), 3.2f, stroke_style_round_.Get());
                             }
                         }
                     }
@@ -841,8 +879,9 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
             br_sync_->SetColor(make_sync_color(0.78f * alpha));
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(), 2.4f);
         } else if (is_synced && state.disruptor_active) {
-            br_sync_->SetColor(make_sync_color(0.54f * alpha));
-            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(), 2.2f);
+            br_sync_->SetColor(make_sync_color((disruptor_warn_edge ? 0.90f : 0.54f) * alpha));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_sync_.Get(),
+                             disruptor_warn_edge ? 3.0f : 2.2f);
         } else {
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outer_r, outer_r), br_line_.Get(), 2.0f);
         }
@@ -887,6 +926,33 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
         } else {
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), inner_r, inner_r),
                              (active >= 0 && !active_on_cd) ? br_gold_.Get() : br_line_.Get(), 2.2f);
+            // Phase-locked Cognitive Disruptor safe-window countdown arc (~1.76s clean window between 2.004s wipes).
+            if (is_synced && state.disruptor_active &&
+                std::isfinite(state.disruptor_safe_frac) && state.disruptor_safe_frac >= 0.0f) {
+                const float sf = std::clamp(state.disruptor_safe_frac, 0.0f, 1.0f);
+                const float cd_r = inner_r + 4.5f;
+                const float start_top = static_cast<float>(-kPi * 0.5);
+                if (sf > 0.02f) {
+                    const float sweep = static_cast<float>(2.0 * kPi - 0.04) * sf;
+                    if (ID2D1PathGeometry* safe_geo = GetOrCreateArcGeometry(cx, cy, cd_r, start_top, sweep)) {
+                        if (disruptor_warn_edge) {
+                            br_sync_glow_->SetColor(D2D1::ColorF(1.00f, 0.36f, 0.28f, 0.36f * alpha));
+                            rt_->DrawGeometry(safe_geo, br_sync_glow_.Get(), 7.5f, stroke_style_round_.Get());
+                            br_sync_->SetColor(D2D1::ColorF(1.00f, 0.36f, 0.28f, 0.96f * alpha));
+                            rt_->DrawGeometry(safe_geo, br_sync_.Get(), 3.6f, stroke_style_round_.Get());
+                        } else {
+                            br_sync_->SetColor(D2D1::ColorF(0.76f, 0.48f, 1.00f, 0.82f * alpha));
+                            rt_->DrawGeometry(safe_geo, br_sync_.Get(), 2.8f, stroke_style_round_.Get());
+                        }
+                    }
+                } else {
+                    // Mid-wipe (sf <= 0.02): keep a vivid full warning ring visible so the scramble boundary is unmistakable!
+                    br_sync_glow_->SetColor(D2D1::ColorF(1.00f, 0.36f, 0.28f, 0.38f * alpha));
+                    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), cd_r, cd_r), br_sync_glow_.Get(), 7.5f);
+                    br_sync_->SetColor(D2D1::ColorF(1.00f, 0.36f, 0.28f, 0.96f * alpha));
+                    rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), cd_r, cd_r), br_sync_.Get(), 3.6f);
+                }
+            }
             if (pulse_active) {
                 // Crisp inner lock-on flash + subtle outward expanding shockwave ring
                 const float flash_w = 2.6f + (state.sync_items_changed ? 2.4f : 1.6f) * pulse_fade;
@@ -1034,8 +1100,12 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     : (sel.unknown_new ? L"实时直出" : (sel.fuzzy_repaired ? L"库纠偏校验" : L"双向校验"));
                 ID2D1SolidColorBrush* tag_br = br_sub_.Get();
                 if (is_scanning) {
-                    tag = is_en ? L"Cached · Scanning" : L"缓存预览 · 识别中";
-                    br_sync_->SetColor(make_sync_color(0.95f * alpha));
+                    if (state.disruptor_active) {
+                        tag = is_en ? L"⚡ Disruptor Scanning" : L"⚡ 干扰识别 / 换码中";
+                    } else {
+                        tag = is_en ? L"Cached · Scanning" : L"缓存预览 · 识别中";
+                    }
+                    br_sync_->SetColor(make_sync_color(0.96f * alpha));
                     tag_br = br_sync_.Get();
                 } else if (is_update_pending) {
                     tag = is_en ? L"Updated · Center" : L"列表已变 · 回中刷新";
@@ -1045,8 +1115,20 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     tag = is_en ? L"Cached · Unverified" : L"仅缓存 · 未核验";
                     br_sync_->SetColor(make_sync_color(0.95f * alpha));
                     tag_br = br_sync_.Get();
-                } else if (is_synced && state.disruptor_active && sel.unknown_new) {
-                    tag = is_en ? L"Disruptor Live" : L"干扰实时码";
+                } else if (disruptor_mid_wipe) {
+                    tag = is_en
+                              ? (state.disruptor_auto_defer_enabled ? L"⚡ Wiping · Auto-Defer" : L"⚡ Wiping Now!")
+                              : (state.disruptor_auto_defer_enabled ? L"⚡ 换码中 · 自动延发" : L"⚡ 正在换码！");
+                    br_sync_->SetColor(make_sync_color(0.98f * alpha));
+                    tag_br = br_sync_.Get();
+                } else if (disruptor_warn_edge) {
+                    tag = is_en
+                              ? (state.disruptor_auto_defer_enabled ? L"⚡ Wipe Soon · Auto-Defer" : L"⚡ Wipe Soon!")
+                              : (state.disruptor_auto_defer_enabled ? L"⚡ 即将换码 · 自动延发" : L"⚡ 即将换码");
+                    br_sync_->SetColor(make_sync_color(0.98f * alpha));
+                    tag_br = br_sync_.Get();
+                } else if (is_synced && state.disruptor_active && (sel.scrambled_live || sel.unknown_new)) {
+                    tag = is_en ? L"⚡ Disruptor Live" : L"⚡ 干扰实时码";
                     br_sync_->SetColor(make_sync_color(0.95f * alpha));
                     tag_br = br_sync_.Get();
                 }
@@ -1107,9 +1189,12 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
             float border_w = 1.0f;
             if (state.sync_state != WheelSyncState::StaticReady) {
                 const float border_a = is_synced
-                                           ? ((pulse_active ? 0.94f : (state.disruptor_active ? 0.72f : 0.56f)) * alpha)
-                                           : (is_scanning ? (0.72f * alpha) : (0.86f * alpha));
-                border_w = (pulse_active || is_update_pending || is_unverified) ? 1.5f : 1.2f;
+                                           ? ((pulse_active || disruptor_warn_edge
+                                                   ? 0.96f
+                                                   : (state.disruptor_active ? 0.72f : 0.56f)) * alpha)
+                                           : (is_scanning ? (state.disruptor_active ? 0.92f : 0.72f) : 0.86f) * alpha;
+                border_w = (pulse_active || disruptor_warn_edge || is_update_pending || is_unverified ||
+                            (is_scanning && state.disruptor_active)) ? 1.8f : 1.2f;
                 br_sync_->SetColor(make_sync_color(border_a));
                 border_br = br_sync_.Get();
             }
@@ -1180,6 +1265,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
 void WheelOverlay::Shutdown() {
     Hide();
     bitmap_cache_.clear();
+    arc_geo_cache_.clear();
     cached_wedge_.Reset();
     scan_arc_glow_.Reset();
     scan_arc_core_.Reset();

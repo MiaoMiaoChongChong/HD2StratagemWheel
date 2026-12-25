@@ -1,5 +1,7 @@
 #include "loadout_recognizer.hpp"
 
+#include "hud_recognizer.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -220,10 +222,88 @@ int LoadoutRecognizer::LoadWikiIconCache(FastScreenCapturer& capturer, const std
     return count;
 }
 
+float LoadoutRecognizer::CompareIconsCurtainShift(const BgraImage& candidate, const BgraImage& reference) {
+    if (candidate.Empty() || reference.Empty()) return -1.0f;
+    std::array<float, 16 * 16> fref{};
+    if (!HudStratagemRecognizer::BuildCurtainIconFeature16(
+            reference, 0.0f, 0.0f,
+            static_cast<float>(reference.width), static_cast<float>(reference.height),
+            fref)) {
+        return -1.0f;
+    }
+    const float fw = static_cast<float>(candidate.width);
+    const float fh = static_cast<float>(candidate.height);
+    const float sw = fw * 0.96f;
+    const float sh = fh * 0.96f;
+    const float shifts[3] = {-0.05f, 0.0f, 0.05f};
+    float best = -1.0f;
+    std::array<float, 16 * 16> fc{};
+    for (float dy : shifts) {
+        for (float dx : shifts) {
+            if (HudStratagemRecognizer::BuildCurtainIconFeature16(
+                    candidate, dx * fw, dy * fh, sw, sh, fc)) {
+                float d = 0.0f;
+                for (size_t i = 0; i < fc.size(); ++i) d += fc[i] * fref[i];
+                if (d > best) best = d;
+            }
+        }
+    }
+    return best;
+}
+
+bool LoadoutRecognizer::IsInGameIconConsistentWithWiki(const std::string& stratagem_id,
+                                                       const BgraImage& icon,
+                                                       float min_sim) const {
+    if (icon.Empty()) return false;
+    const auto wit = wiki_icon_cache_.find(stratagem_id);
+    if (wit == wiki_icon_cache_.end() || wit->second.img.Empty()) {
+        return true;
+    }
+    const float self_sim = CompareIconsCurtainShift(icon, wit->second.img);
+    if (self_sim < min_sim) {
+        return false;
+    }
+    // Cross-Wiki dominance check: when self similarity is below a high-confidence floor, ensure no OTHER
+    // stratagem's authoritative Wiki icon matches noticeably better (+0.10). This catches same-color
+    // mislabeled captures (e.g. a green turret cached under another green stratagem ID) that still clear
+    // the 0.45 absolute floor on shared background/foreground color alone.
+    if (self_sim < 0.72f) {
+        constexpr float kCrossWikiBeatMargin = 0.10f;
+        for (const auto& [other_id, other_feat] : wiki_icon_cache_) {
+            if (other_id == stratagem_id || other_feat.img.Empty()) continue;
+            if (CompareIconsCurtainShift(icon, other_feat.img) > self_sim + kCrossWikiBeatMargin) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int LoadoutRecognizer::PurgeMismatchedInGameIcons(const std::filesystem::path& icon_cache_dir, float min_sim) {
+    int purged = 0;
+    for (auto it = icon_cache_.begin(); it != icon_cache_.end(); ) {
+        if (!it->second.img.Empty() && !IsInGameIconConsistentWithWiki(it->first, it->second.img, min_sim)) {
+            if (!icon_cache_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(icon_cache_dir / Utf8ToWide(it->first + ".png"), ec);
+            }
+            it = icon_cache_.erase(it);
+            ++purged;
+            continue;
+        }
+        ++it;
+    }
+    return purged;
+}
+
 bool LoadoutRecognizer::RegisterInGameIcon(const std::string& stratagem_id,
                                            const BgraImage& icon,
                                            float quality_score) {
     if (stratagem_id.empty() || icon.Empty()) return false;
+    // Refuse to cache any in-game icon that clearly contradicts the authoritative Wiki icon for this ID.
+    if (!IsInGameIconConsistentWithWiki(stratagem_id, icon, 0.45f)) {
+        return false;
+    }
     const float q = std::isfinite(quality_score) ? std::clamp(quality_score, 0.0f, 1.0f) : 0.0f;
 
     auto it = icon_cache_.find(stratagem_id);

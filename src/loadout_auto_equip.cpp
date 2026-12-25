@@ -1261,7 +1261,21 @@ struct AutomationGuard {
         return true;
     }
 
+    bool WaitLeftButtonReleased(int max_wait_ms = 350) {
+        if (CheckAbort()) return false;
+        if ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) return true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, max_wait_ms));
+        while ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            if (!SleepInterruptible(10)) return false;
+        }
+        return !CheckAbort();
+    }
+
     bool ClickAbs(int abs_x, int abs_y, int hover_ms = 65, int hold_ms = 45) {
+        // Ensure any physical LMB press (e.g. from clicking the quick-pick overlay) has fully
+        // released before sending synthetic LEFTDOWN so Windows/HD2 never swallows it as duplicate.
+        if (!WaitLeftButtonReleased(350)) return false;
         if (!MoveMouseAbs(abs_x, abs_y)) return false;
         if (!SleepInterruptible(hover_ms)) return false;
 
@@ -2162,8 +2176,11 @@ bool LoadoutAutoEquipper::ShouldEarlyStopCategoryOvershoot(const HellpodPickerLa
             return true;
         }
     } else {
-        if (min_target_cat == 2 && layout.dominant_category == 0 &&
-            layout.red_frac >= 0.015f && layout.blue_frac < 0.002f && layout.green_frac < 0.006f) {
+        // Fixed HD2 picker order is Red (0) -> Blue (1) -> Green (2).
+        // When scrolling UP for Green-only targets (min_target_cat == 2), stop as soon as all Green rows
+        // leave the viewport and Blue (or Red) takes over — never climb back through Blue into Red.
+        if (min_target_cat == 2 && layout.dominant_category <= 1 &&
+            layout.green_frac < 0.005f && (layout.blue_frac >= 0.012f || layout.red_frac >= 0.012f)) {
             return true;
         }
         if (min_target_cat == 1 && layout.dominant_category == 0 &&
@@ -2851,28 +2868,44 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                           static_cast<int>(slot_pt.x), static_cast<int>(slot_pt.y));
             trace(buf);
 
-            if (!guard.ClickAbs(cli_x + static_cast<int>(slot_pt.x), cli_y + static_cast<int>(slot_pt.y), 65, 45)) {
-                if (guard.Aborted()) {
+            for (int open_try = 0; open_try < 2 && !layout.open; ++open_try) {
+                if (open_try > 0) {
+                    trace("AutoEquip open-slot click did not expand picker on try 1 -> retrying");
+                    // Nudge cursor slightly off & back onto the slot so HD2 refreshes hover focus cleanly.
+                    if (!guard.MoveMouseAbs(cli_x + static_cast<int>(slot_pt.x) + 18,
+                                            cli_y + static_cast<int>(slot_pt.y) - 18) ||
+                        !guard.SleepInterruptible(35)) {
+                        res.cancelled = guard.Aborted();
+                        res.message = FormatAbortMessage(guard.abort_reason, res, en);
+                        return res;
+                    }
+                }
+                const int hover_ms = (open_try == 0) ? 75 : 105;
+                const int hold_ms = (open_try == 0) ? 50 : 60;
+                if (!guard.ClickAbs(cli_x + static_cast<int>(slot_pt.x), cli_y + static_cast<int>(slot_pt.y),
+                                    hover_ms, hold_ms)) {
+                    if (guard.Aborted()) {
+                        res.cancelled = true;
+                        res.message = FormatAbortMessage(guard.abort_reason, res, en);
+                    }
+                    return res;
+                }
+                if (!guard.SleepInterruptible(step_delay_ms + (open_try == 0 ? 150 : 210))) {
                     res.cancelled = true;
                     res.message = FormatAbortMessage(guard.abort_reason, res, en);
+                    return res;
                 }
-                return res;
-            }
-            if (!guard.SleepInterruptible(step_delay_ms + 140)) {
-                res.cancelled = true;
-                res.message = FormatAbortMessage(guard.abort_reason, res, en);
-                return res;
-            }
-            if (!capture_frame(frame, cli_x, cli_y, last_cap_err)) {
-                res.cancelled = guard.Aborted();
-                res.message = res.cancelled
-                    ? FormatAbortMessage(guard.abort_reason, res, en)
-                    : (en ? "Failed to capture after opening slot." : "打开槽位后截屏失败。");
-                return res;
-            }
-            layout = DetectPickerLayout(frame, closed_col);
-            if (layout.open) {
-                current_open_slot_idx = chosen_slot;
+                if (!capture_frame(frame, cli_x, cli_y, last_cap_err)) {
+                    res.cancelled = guard.Aborted();
+                    res.message = res.cancelled
+                        ? FormatAbortMessage(guard.abort_reason, res, en)
+                        : (en ? "Failed to capture after opening slot." : "打开槽位后截屏失败。");
+                    return res;
+                }
+                layout = DetectPickerLayout(frame, closed_col);
+                if (layout.open) {
+                    current_open_slot_idx = chosen_slot;
+                }
             }
             if (dbg.enabled) {
                 dbg.Save(frame, "after_open", layout, hint_icon_size, scroll_state, 0.0f, extract_ids_from(targets), {});
@@ -3222,6 +3255,19 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         for (int dir_pass = 0; dir_pass < 2 && !found_during_sweep && !sweep_fatal_error; ++dir_pass) {
             const bool down = directions[dir_pass];
             int consec_stalls = 0;
+
+            // Avoid starting a reverse pass that is already strictly past the target category band
+            // (e.g., scrolling UP from pure Blue/Red when all remaining targets are Green).
+            if (dir_pass > 0 && ShouldEarlyStopCategoryOvershoot(layout, down, min_target_cat, max_target_cat)) {
+                char obuf[160]{};
+                std::snprintf(obuf, sizeof(obuf),
+                              "AutoEquip skip-overshot-pass dir=%s dom=%d target=[%d..%d] rgb=(%.3f,%.3f,%.3f)",
+                              down ? "down" : "up", layout.dominant_category,
+                              min_target_cat, max_target_cat,
+                              layout.red_frac, layout.blue_frac, layout.green_frac);
+                trace(obuf);
+                continue;
+            }
 
             if (dir_pass == 1 && on_progress && !guard.Aborted() && !guard.input_blocked) {
                 const std::string name = display_name(remaining[0].id);

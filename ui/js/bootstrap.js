@@ -11,6 +11,8 @@ function saveConfig() {
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;
+  const chkDisDefer = document.getElementById("chkDisruptorDefer");
+  if (chkDisDefer) c.disruptor_auto_defer_call = chkDisDefer.checked;
   c.capture_backend = document.getElementById("chkHdrCapture").checked ? "hdr" : "gdi";
   c.debug_save_hud_captures = document.getElementById("chkDebugHudCapture").checked;
   c.enable_file_logging = document.getElementById("chkEnableFileLog").checked;

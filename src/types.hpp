@@ -254,6 +254,7 @@ struct AppConfig {
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
     bool pin_mission_sectors = false;
+    bool disruptor_auto_defer_call = true;
     bool auto_sync_wiki_on_start = true;
     bool auto_check_updates_on_start = true;
     bool debug_save_hud_captures = false;
@@ -331,7 +332,8 @@ struct WheelItem {
     bool db_verified = false;
     bool fuzzy_repaired = false;
     bool unknown_new = false;
-    bool on_cooldown = false;  // Dimmed non-selectable placeholder in pinned-sector mode
+    bool scrambled_live = false;  // Live code from Illuminate Cognitive Disruptor (even when real identity matched by icon)
+    bool on_cooldown = false;     // Dimmed non-selectable placeholder in pinned-sector mode
     float min_arrow_score = 0.0f;
     // Live visual countdown metadata (refreshed in-place from StratagemCooldownTracker;
     // ignored by DidWheelItemsChange so ticking seconds never trigger UpdatePending).
@@ -372,7 +374,61 @@ inline bool IsCooldownExemptStratagem(const WheelItem& it) noexcept {
 }
 
 inline bool IsWheelItemBlockedByCooldown(const WheelItem& it) noexcept {
-    return it.on_cooldown && !IsCooldownExemptStratagem(it);
+    // Under Cognitive Disruptor (scrambled_live), an absent pinned item has no known live scrambled code
+    // even if it is Reinforce (e.g. all teammates alive showing '就位'), so it must stay blocked.
+    return it.on_cooldown && (!IsCooldownExemptStratagem(it) || it.scrambled_live);
+}
+
+// Overlays live Cognitive Disruptor scrambled items onto canonical mission_pinned_items WITHOUT mutating
+// mission_pinned_items' canonical DB codes. Preserves exact clock angles and real names for icon-matched
+// pinned stratagems, marks absent pinned stratagems as cooldown placeholders (for Phase-2 MM:SS timers),
+// and appends remaining contextual/unidentified live scrambled rows afterwards.
+inline std::vector<WheelItem> BuildDisruptorPinnedWheelItems(const std::vector<WheelItem>& pinned_items,
+                                                             const std::vector<WheelItem>& live_items) {
+    if (pinned_items.empty()) return live_items;
+
+    std::vector<bool> live_used(live_items.size(), false);
+    std::vector<WheelItem> out;
+    out.reserve(pinned_items.size() + live_items.size());
+
+    for (const auto& p : pinned_items) {
+        size_t hit = live_items.size();
+        if (!p.stratagem_id.empty()) {
+            for (size_t i = 0; i < live_items.size(); ++i) {
+                if (!live_used[i] && !live_items[i].unknown_new &&
+                    live_items[i].stratagem_id == p.stratagem_id) {
+                    hit = i;
+                    break;
+                }
+            }
+        }
+        if (hit < live_items.size()) {
+            live_used[hit] = true;
+            WheelItem item = live_items[hit];
+            if (item.icon.Empty() && !p.icon.Empty()) item.icon = p.icon;
+            if (item.name_zh.empty()) item.name_zh = p.name_zh;
+            if (item.name_en.empty()) item.name_en = p.name_en;
+            if (item.display_name.empty()) item.display_name = p.display_name;
+            if (item.color == StratagemColor::Unknown) item.color = p.color;
+            item.db_verified = false;
+            item.scrambled_live = true;
+            item.on_cooldown = false;
+            out.push_back(std::move(item));
+        } else {
+            WheelItem ph = p;
+            ph.db_verified = false;
+            ph.scrambled_live = true;
+            ph.on_cooldown = true;
+            out.push_back(std::move(ph));
+        }
+    }
+
+    for (size_t i = 0; i < live_items.size(); ++i) {
+        if (!live_used[i]) {
+            out.push_back(live_items[i]);
+        }
+    }
+    return out;
 }
 
 inline std::vector<WheelItem> MergePinnedMissionWheelItems(std::vector<WheelItem>& pinned_items,
@@ -490,6 +546,244 @@ struct DisruptorRuntimeState {
         return !user_already_aiming || (incoming_is_disruptor != active_items_are_disruptor);
     }
 };
+
+// Tracks the Illuminate Cognitive Disruptor's exact 2.004s scramble pulse & 200ms left-to-right wipe window
+// (measured directly from 60fps 4K in-game footage: T = 2003.9ms, stdev = 6.9ms, wipe = 133..200ms,
+// continuous across Ctrl open/close when idle, and frozen indefinitely once Arrow #1 lands).
+struct DisruptorPhaseTracker {
+    static constexpr uint64_t kPeriodMs = 2004ULL;
+    static constexpr uint64_t kWipeLeadGuardMs = 25ULL;
+    static constexpr uint64_t kWipeDurationMs = 215ULL;
+    static constexpr uint64_t kPostWipeCaptureOffsetMs = 240ULL;
+    static constexpr uint64_t kPhaseLockTtlMs = 45000ULL;
+    static constexpr uint64_t kUnlockedPollIntervalMs = 260ULL;
+    static constexpr uint64_t kClickConfirmFirstArrowLeadMs = 85ULL;
+    static constexpr uint64_t kReopenExtraLeadMs = 95ULL;
+
+    bool locked = false;
+    bool needs_reverify = false;
+    uint64_t anchor_wipe_ms = 0;
+    uint64_t last_verified_ms = 0;
+
+    void Reset() noexcept {
+        locked = false;
+        needs_reverify = false;
+        anchor_wipe_ms = 0;
+        last_verified_ms = 0;
+    }
+
+    // Pressing Arrow #1 pauses/resets the tower's 2s scramble clock until input ends;
+    // mark phase for passive re-lock on the next observed wipe.
+    void MarkInputFreezeOccurred() noexcept {
+        locked = false;
+        needs_reverify = true;
+    }
+
+    bool IsPhaseFresh(uint64_t now_ms) const noexcept {
+        return locked && !needs_reverify &&
+               now_ms >= last_verified_ms &&
+               (now_ms - last_verified_ms) <= kPhaseLockTtlMs;
+    }
+
+    void ObserveExactWipeStart(uint64_t wipe_start_ms, uint64_t now_ms) noexcept {
+        if (IsPhaseFresh(now_ms)) {
+            const int64_t raw_diff = static_cast<int64_t>(wipe_start_ms) - static_cast<int64_t>(anchor_wipe_ms);
+            const int64_t period = static_cast<int64_t>(kPeriodMs);
+            int64_t rem = raw_diff % period;
+            if (rem < 0) rem += period;
+            if (rem > period / 2) rem -= period;
+            if (rem >= -320 && rem <= 320) {
+                // Smoothly absorb ~4ms/cycle drift without jumping on 1-frame capture jitter.
+                anchor_wipe_ms = static_cast<uint64_t>(
+                    static_cast<int64_t>(anchor_wipe_ms) + (rem / 2));
+                last_verified_ms = now_ms;
+                return;
+            }
+        }
+        anchor_wipe_ms = wipe_start_ms;
+        last_verified_ms = now_ms;
+        locked = true;
+        needs_reverify = false;
+    }
+
+    // Called when consecutive scans (prev_capture_ms -> curr_capture_ms) show live codes rotated.
+    void ObserveWipeTransition(uint64_t prev_capture_ms, uint64_t curr_capture_ms) noexcept {
+        if (curr_capture_ms <= prev_capture_ms) return;
+        const uint64_t span = curr_capture_ms - prev_capture_ms;
+        if (span > 900ULL) return;  // Too coarse to lock phase accurately; wait for a tighter bracket
+        const uint64_t est_wipe = prev_capture_ms + span / 2ULL;
+        ObserveExactWipeStart(est_wipe, curr_capture_ms);
+    }
+
+    uint64_t LastWipeTickMs(uint64_t now_ms) const noexcept {
+        if (!locked) return 0;
+        if (now_ms >= anchor_wipe_ms) {
+            const uint64_t elapsed = now_ms - anchor_wipe_ms;
+            return anchor_wipe_ms + (elapsed / kPeriodMs) * kPeriodMs;
+        }
+        const uint64_t back = (anchor_wipe_ms - now_ms + kPeriodMs - 1ULL) / kPeriodMs;
+        const uint64_t back_ms = back * kPeriodMs;
+        return (anchor_wipe_ms >= back_ms) ? (anchor_wipe_ms - back_ms) : 0ULL;
+    }
+
+    uint64_t TimeSinceLastWipeMs(uint64_t now_ms) const noexcept {
+        if (!locked) return 0;
+        const uint64_t last_w = LastWipeTickMs(now_ms);
+        return (now_ms >= last_w) ? (now_ms - last_w) : 0ULL;
+    }
+
+    uint64_t TimeUntilNextWipeMs(uint64_t now_ms) const noexcept {
+        if (!locked) return 0;
+        const uint64_t since = TimeSinceLastWipeMs(now_ms);
+        return (since < kPeriodMs) ? (kPeriodMs - since) : 0ULL;
+    }
+
+    bool IsInWipeWindow(uint64_t now_ms) const noexcept {
+        if (!IsPhaseFresh(now_ms)) return false;
+        const uint64_t since = TimeSinceLastWipeMs(now_ms);
+        const uint64_t until = TimeUntilNextWipeMs(now_ms);
+        return (since <= kWipeDurationMs) || (until <= kWipeLeadGuardMs);
+    }
+
+    // Returns [0, 1] fraction of the ~1.76s clean safe window remaining, or -1.0f if phase not locked.
+    float SafeWindowRemainingFraction(uint64_t now_ms) const noexcept {
+        if (!IsPhaseFresh(now_ms)) return -1.0f;
+        const uint64_t since = TimeSinceLastWipeMs(now_ms);
+        if (since <= kWipeDurationMs) return 0.0f;
+        constexpr uint64_t kSafeTotalMs = kPeriodMs - kWipeDurationMs - kWipeLeadGuardMs;
+        static_assert(kSafeTotalMs > 0, "Disruptor safe window must be positive");
+        const uint64_t until = TimeUntilNextWipeMs(now_ms);
+        if (until <= kWipeLeadGuardMs) return 0.0f;
+        return std::clamp(
+            static_cast<float>(until - kWipeLeadGuardMs) / static_cast<float>(kSafeTotalMs),
+            0.0f, 1.0f);
+    }
+
+    // Schedules the next clean post-wipe capture while the wheel remains open in Disruptor mode.
+    uint64_t NextCleanCaptureTickMs(uint64_t now_ms) const noexcept {
+        if (!IsPhaseFresh(now_ms)) {
+            return now_ms + kUnlockedPollIntervalMs;
+        }
+        const uint64_t last_w = LastWipeTickMs(now_ms);
+        const uint64_t cur_clean = last_w + kPostWipeCaptureOffsetMs;
+        if (cur_clean >= now_ms + 30ULL) {
+            return cur_clean;
+        }
+        return last_w + kPeriodMs + kPostWipeCaptureOffsetMs;
+    }
+
+    struct CallTimingDecision {
+        bool fire_immediately = true;
+        uint64_t wait_until_capture_ms = 0;
+    };
+
+    // Exploits the 60fps-verified "Arrow #1 freezes the entire code list" mechanic:
+    // - Fires immediately with 0ms delay whenever active codes are clean & Arrow #1 beats the next wipe.
+    // - Only defers (~150..380ms) on the narrow boundary where active codes are stale/mid-wipe or
+    //   Arrow #1 would arrive inside the next 200ms wipe window.
+    CallTimingDecision EvaluateCallTiming(uint64_t now_ms,
+                                          uint64_t active_codes_capture_ms,
+                                          bool reopens_menu,
+                                          int pre_open_delay_ms,
+                                          int post_open_delay_ms) const noexcept {
+        CallTimingDecision d{};
+        const uint64_t lead_ms = reopens_menu
+                                     ? (static_cast<uint64_t>(std::max(0, pre_open_delay_ms)) +
+                                        static_cast<uint64_t>(std::max(0, post_open_delay_ms)) +
+                                        kReopenExtraLeadMs)
+                                     : kClickConfirmFirstArrowLeadMs;
+
+        if (!IsPhaseFresh(now_ms)) {
+            if (active_codes_capture_ms > 0 && now_ms >= active_codes_capture_ms &&
+                (now_ms - active_codes_capture_ms) <= 1350ULL) {
+                d.fire_immediately = true;
+                return d;
+            }
+            d.fire_immediately = false;
+            d.wait_until_capture_ms = now_ms;
+            return d;
+        }
+
+        const uint64_t last_w = LastWipeTickMs(now_ms);
+        const uint64_t next_w = last_w + kPeriodMs;
+        const uint64_t since = (now_ms >= last_w) ? (now_ms - last_w) : 0ULL;
+        const uint64_t until = (next_w >= now_ms) ? (next_w - now_ms) : 0ULL;
+
+        // 1. Currently inside the ~215ms left-to-right wipe animation: wait for wipe to settle.
+        if (since <= kWipeDurationMs) {
+            d.fire_immediately = false;
+            d.wait_until_capture_ms = last_w + kPostWipeCaptureOffsetMs;
+            return d;
+        }
+
+        // 2. Too close to next wipe for Arrow #1 to land & freeze in time: wait for next wipe to settle.
+        if (until <= lead_ms) {
+            d.fire_immediately = false;
+            d.wait_until_capture_ms = next_w + kPostWipeCaptureOffsetMs;
+            return d;
+        }
+
+        // 3. Active codes were captured BEFORE the most recent wipe (or during it): grab 1 crisp frame now.
+        if (active_codes_capture_ms < last_w + kWipeDurationMs) {
+            d.fire_immediately = false;
+            d.wait_until_capture_ms = now_ms;
+            return d;
+        }
+
+        d.fire_immediately = true;
+        return d;
+    }
+
+    // Returns true while the wheel is open in Hold+ReleaseOpenKey mode and releasing right now
+    // (or within lookahead_ms) will need a post-wipe/post-scan capture instead of firing immediately.
+    bool ShouldArmDeferHoldGuard(uint64_t now_ms,
+                                 uint64_t active_codes_capture_ms,
+                                 bool wheel_is_scanning,
+                                 uint64_t wheel_opened_ms,
+                                 int post_open_delay_ms,
+                                 uint64_t lookahead_ms = 60ULL) const noexcept {
+        if (!IsPhaseFresh(now_ms)) {
+            if (wheel_is_scanning && active_codes_capture_ms < wheel_opened_ms) {
+                return true;
+            }
+            return active_codes_capture_ms == 0 || now_ms < active_codes_capture_ms ||
+                   (now_ms - active_codes_capture_ms) + lookahead_ms > 1350ULL;
+        }
+        const auto d_now = EvaluateCallTiming(now_ms, active_codes_capture_ms, false, 0, post_open_delay_ms);
+        if (!d_now.fire_immediately) return true;
+        const auto d_soon = EvaluateCallTiming(
+            now_ms + lookahead_ms, active_codes_capture_ms, false, 0, post_open_delay_ms);
+        return !d_soon.fire_immediately;
+    }
+};
+
+inline bool DidDisruptorCodesRotate(const std::vector<WheelItem>& prev,
+                                    const std::vector<WheelItem>& next) noexcept {
+    if (prev.empty() || next.empty()) return false;
+    // First compare items sharing a real stratagem_id (works even when counts/cooldowns shift).
+    int matched_by_id = 0;
+    for (const auto& a : prev) {
+        if (a.on_cooldown || a.unknown_new || a.stratagem_id.empty()) continue;
+        for (const auto& b : next) {
+            if (b.on_cooldown || b.unknown_new) continue;
+            if (a.stratagem_id == b.stratagem_id) {
+                ++matched_by_id;
+                if (a.code != b.code) return true;
+                break;
+            }
+        }
+    }
+    if (matched_by_id > 0) return false;
+
+    // Fallback positional comparison for unidentified scrambled rows.
+    const size_t n = std::min(prev.size(), next.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (!prev[i].on_cooldown && !next[i].on_cooldown && prev[i].code != next[i].code) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Visual & behavioral sync state for DynamicHud wheel sessions:
 // Lets players distinguish cached preview during initial ~200ms HUD scan from fresh live lock-on,

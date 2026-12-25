@@ -127,15 +127,53 @@ LRESULT CALLBACK LoadoutPickerOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wp, L
             return 0;
         case WM_LBUTTONDOWN:
             if (self && self->visible_) {
-                const int idx = self->HitTestRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                const int mx = GET_X_LPARAM(lp);
+                const int my = GET_Y_LPARAM(lp);
+                const int idx = self->HitTestRow(mx, my);
                 if (idx >= 0) {
-                    if (self->cb_.on_click_index) self->cb_.on_click_index(idx);
+                    self->pressed_index_ = idx;
+                    if (idx != self->last_hover_index_) {
+                        self->last_hover_index_ = idx;
+                        if (self->cb_.on_hover_index) self->cb_.on_hover_index(idx);
+                    }
+                    ::SetCapture(hwnd);
+                }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (self && self->visible_) {
+                const int pressed = self->pressed_index_;
+                self->pressed_index_ = -1;
+                if (::GetCapture() == hwnd) ::ReleaseCapture();
+                if (pressed >= 0) {
+                    const int idx = self->HitTestRow(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                    // Trigger on LBUTTONUP (never LBUTTONDOWN) so physical VK_LBUTTON is guaranteed
+                    // released before AutoEquip's first SendInput(LEFTDOWN) and LBUTTONUP never leaks
+                    // through to helldivers2.exe!
+                    if (idx == pressed && self->cb_.on_click_index) {
+                        self->cb_.on_click_index(idx);
+                    }
                 }
             }
             return 0;
         case WM_RBUTTONDOWN:
             if (self && self->visible_) {
-                if (self->cb_.on_cancel) self->cb_.on_cancel();
+                self->rmb_pressed_ = true;
+                ::SetCapture(hwnd);
+            }
+            return 0;
+        case WM_RBUTTONUP:
+            if (self && self->visible_) {
+                const bool was_rmb = self->rmb_pressed_;
+                self->rmb_pressed_ = false;
+                if (::GetCapture() == hwnd) ::ReleaseCapture();
+                if (was_rmb && self->cb_.on_cancel) self->cb_.on_cancel();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (self) {
+                self->pressed_index_ = -1;
+                self->rmb_pressed_ = false;
             }
             return 0;
         case WM_MOUSEWHEEL:
@@ -702,6 +740,8 @@ bool LoadoutPickerOverlay::Show(HWND ref_wnd, const LoadoutPickerViewState& stat
     win_y_ = y;
     last_hover_index_ = state.selected_index;
     if (!visible_) {
+        pressed_index_ = -1;
+        rmb_pressed_ = false;
         wheel_accum_ = 0;
         last_mouse_x_ = -99999;
         last_mouse_y_ = -99999;
@@ -713,11 +753,16 @@ bool LoadoutPickerOverlay::Show(HWND ref_wnd, const LoadoutPickerViewState& stat
 }
 
 void LoadoutPickerOverlay::Hide() {
+    if (hwnd_ && ::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
     if (hwnd_ && visible_) {
         ::ShowWindow(hwnd_, SW_HIDE);
     }
     visible_ = false;
     last_hover_index_ = -1;
+    pressed_index_ = -1;
+    rmb_pressed_ = false;
     last_mouse_x_ = -99999;
     last_mouse_y_ = -99999;
     wheel_accum_ = 0;
