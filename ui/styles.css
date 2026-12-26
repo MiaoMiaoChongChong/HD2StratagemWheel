@@ -672,6 +672,15 @@
   }
   .warn-tag.severe { background: rgba(242, 87, 71, 0.22); color: var(--red); }
   .warn-tag.amber { background: rgba(250, 204, 21, 0.2); color: var(--gold); }
+  .warning-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(250, 204, 21, 0.22);
+  }
   .info-chip {
     display: inline-flex;
     align-items: center;

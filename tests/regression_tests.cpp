@@ -289,8 +289,245 @@ void TestHd2SettingsParser() {
     {
         std::ofstream(empty_root / L"user_settings.config", std::ios::binary);
         const auto empty_cfg = hd2::ReadHd2UserSettingsFromDir(empty_root);
-        CHECK(!empty_cfg.found, "0-byte user_settings.config leaves found=false");
+        CHECK(!empty_cfg.found && !empty_cfg.HasKeybindInfo(), "0-byte user_settings.config leaves found=false");
     }
+
+    // Parse real Helldivers 2 input_settings.config structure (Arrows + default LCtrl omitted).
+    {
+        const std::string real_arrows = R"(
+// This file is the input config save file.
+// https://content.thehelldiversgame.com/help/inputs.md
+settings = {
+    mouse_acceleration = 0
+}
+Avatar = {
+    Sprint = [
+        {
+            trigger = "Press"
+            device_type = "Keyboard"
+            input = "left shift"
+            threshold = 0
+            input_type = "Button"
+            fixed_layout_id = 42
+        }
+    ]
+}
+Stratagem = {
+    Up = [
+        { trigger = "Press" device_type = "PadDS" input = "DUp" threshold = 0 input_type = "Button" }
+        { trigger = "Press" device_type = "PadXBOX" input = "XboxUp" threshold = 0 input_type = "Button" }
+        { trigger = "Press" device_type = "Keyboard" input = "up" threshold = 0.2 input_type = "Button" fixed_layout_id = 72 }
+    ]
+    Left = [
+        { trigger = "Press" device_type = "Keyboard" input = "left" threshold = 0.2 input_type = "Button" fixed_layout_id = 75 }
+    ]
+    Down = [
+        { trigger = "Press" device_type = "Keyboard" input = "down" threshold = 0.2 input_type = "Button" fixed_layout_id = 80 }
+    ]
+    Right = [
+        { trigger = "Press" device_type = "Keyboard" input = "right" threshold = 0.2 input_type = "Button" fixed_layout_id = 77 }
+    ]
+}
+CinematicCamera = {
+    AddNewKeyframeAtFront = [
+        { trigger = "Press" device_type = "Keyboard" input = "numpad 8" threshold = 0.2 input_type = "Button" fixed_layout_id = 72 }
+    ]
+}
+)";
+        const auto in = hd2::ParseHd2InputSettingsContent(real_arrows);
+        CHECK(in.file_found, "Parsed real input_settings.config structure");
+        CHECK(in.EffectiveDirectionPreset() == hd2::DirectionKeyPreset::Arrows,
+              "Real Arrow-key config resolves to DirectionKeyPreset::Arrows");
+        CHECK(in.dir_up_vk == VK_UP && in.dir_down_vk == VK_DOWN &&
+                  in.dir_left_vk == VK_LEFT && in.dir_right_vk == VK_RIGHT,
+              "Parsed all 4 Arrow direction VKs");
+        CHECK(!in.open_key_from_file && in.open_key_vk == VK_LCONTROL &&
+                  in.open_key_behavior == hd2::OpenKeyBehavior::Hold,
+              "Omitted Stratagem open key falls back to HD2 default LCtrl Hold");
+    }
+
+    // Delta omission: file without Stratagem overrides keeps HD2 factory default WASD + LCtrl Hold.
+    {
+        const std::string only_avatar = R"(
+Avatar = {
+    Dodge = [
+        { trigger = "Press" device_type = "Keyboard" input = "left alt" input_type = "Button" fixed_layout_id = 56 }
+    ]
+}
+Stratagem = {
+    Up = [
+        { trigger = "Press" device_type = "PadXBOX" input = "XboxUp" input_type = "Button" }
+    ]
+}
+)";
+        const auto in = hd2::ParseHd2InputSettingsContent(only_avatar);
+        CHECK(in.file_found && !in.AnyDirectionsFromFile(),
+              "Pad-only Stratagem.Up does not overwrite default keyboard direction");
+        CHECK(in.EffectiveDirectionPreset() == hd2::DirectionKeyPreset::Wasd &&
+                  in.dir_up_vk == 'W' && in.dir_down_vk == 'S' &&
+                  in.dir_left_vk == 'A' && in.dir_right_vk == 'D',
+              "Delta config with no keyboard overrides resolves to HD2 default WASD");
+    }
+
+    // Custom open key (multi-bind Keyboard + Mouse side button + Gamepad), Toggle trigger, Numpad directions, and fixed_layout_id fallback.
+    {
+        const std::string custom_cfg = R"(
+Stratagem = {
+    Start = [
+        { trigger = "Press" device_type = "PadXBOX" input = "XboxRightShoulder" input_type = "Button" }
+        { trigger = "Tap" device_type = "Keyboard" input = "caps lock" input_type = "Button" }
+        { trigger = "Hold" device_type = "Mouse" input = "MouseButton4" input_type = "Button" }
+        { trigger = "Hold" device_type = "Mouse" input = "MouseButtonLeft" input_type = "Button" }
+        { trigger = "Y+" device_type = "Mouse" input = "MouseWheel" input_type = "Axis" }
+    ]
+    Up = [ { trigger = "Press" device_type = "Keyboard" input = "numpad 8" input_type = "Button" fixed_layout_id = 72 } ]
+    Down = [ { trigger = "Press" device_type = "Keyboard" input = "numpad 2" input_type = "Button" fixed_layout_id = 80 } ]
+    Left = [ { trigger = "Press" device_type = "Keyboard" input = "numpad 4" input_type = "Button" fixed_layout_id = 75 } ]
+    Right = [ { trigger = "Press" device_type = "Keyboard" input = "numpad 6" input_type = "Button" fixed_layout_id = 77 } ]
+}
+)";
+        const auto in = hd2::ParseHd2InputSettingsContent(custom_cfg);
+        CHECK(in.open_key_from_file && in.open_key_vk == VK_CAPITAL &&
+                  in.open_key_behavior == hd2::OpenKeyBehavior::Toggle,
+              "Parsed CapsLock Toggle as primary open key");
+        CHECK(in.open_key_candidates_vk.size() == 2 &&
+                  in.open_key_candidates_vk[0] == VK_CAPITAL &&
+                  in.open_key_candidates_vk[1] == VK_XBUTTON1,
+              "Retains multi-bound MouseButton4 candidate while ignoring MouseButtonLeft and Axis");
+        CHECK(in.gamepad_open_from_file && in.gamepad_open_button == hd2::GamepadButton::RB &&
+                  in.gamepad_open_behavior == hd2::OpenKeyBehavior::Toggle,
+              "Parsed PadXBOX RB Toggle open binding");
+        CHECK(in.EffectiveDirectionPreset() == hd2::DirectionKeyPreset::Custom &&
+                  in.dir_up_vk == VK_NUMPAD8 && in.dir_down_vk == VK_NUMPAD2 &&
+                  in.dir_left_vk == VK_NUMPAD4 && in.dir_right_vk == VK_NUMPAD6,
+              "Parsed Numpad 8/2/4/6 as Custom direction preset (distinguished from Arrow fixed_layout_id)");
+
+        // Multi-bind mismatch check: MouseButton4 + Hold matches one of the multi-bound candidates!
+        hd2::Hd2UserSettings full{};
+        full.found = true;
+        full.hdr_enabled = true;
+        full.input = in;
+        hd2::AppConfig app_cfg = hd2::DefaultConfig();
+        app_cfg.open_key_vk = VK_XBUTTON1;
+        app_cfg.open_key_behavior = hd2::OpenKeyBehavior::Hold;
+        app_cfg.direction_preset = hd2::DirectionKeyPreset::Arrows;
+        app_cfg.capture_backend = hd2::CaptureBackend::GdiSafe;
+        const auto mm = hd2::ComputeHd2ConfigMismatch(app_cfg, full);
+        CHECK(!mm.open_key_mismatch && !mm.open_behavior_mismatch,
+              "Multi-bound MouseButton4 Hold produces no false open-key mismatch");
+        CHECK(mm.directions_mismatch && mm.hdr_mismatch,
+              "Detects direction mismatch (Arrows vs Numpad) and HDR mismatch (GdiSafe vs hdr_enabled)");
+
+        CHECK(hd2::ApplyHd2SettingsToConfig(app_cfg, full, true, true, true),
+              "ApplyHd2SettingsToConfig updates mismatched fields");
+        CHECK(app_cfg.capture_backend == hd2::CaptureBackend::Auto,
+              "ApplyHd2SettingsToConfig switches HDR backend to Auto");
+        CHECK(!hd2::ComputeHd2ConfigMismatch(app_cfg, full).Any(),
+              "No mismatches remain after ApplyHd2SettingsToConfig");
+    }
+
+    // Avatar.OpenStratagemList fallback + localized fixed_layout_id scan-code fallback.
+    {
+        const std::string avatar_open = R"(
+Avatar = {
+    OpenStratagemList = [
+        { trigger = "Hold" device_type = "Keyboard" input = "localized_ctrl_name" input_type = "Button" fixed_layout_id = 29 }
+    ]
+}
+)";
+        const auto in = hd2::ParseHd2InputSettingsContent(avatar_open);
+        CHECK(in.open_key_from_file && in.open_key_vk == VK_LCONTROL,
+              "Avatar.OpenStratagemList + fixed_layout_id=29 fallback resolves to VK_LCONTROL");
+    }
+
+    // Steam loginusers.vdf parsing & multi-account / AppData arbitration.
+    {
+        const std::string vdf = R"(
+"users"
+{
+    "76561198000001000"
+    {
+        "AccountName"   "older"
+        "MostRecent"    "0"
+        "Timestamp"     "1700000000"
+    }
+    "76561198000002000"
+    {
+        "AccountName"   "active"
+        "MostRecent"    "1"
+        "Timestamp"     "1735000000"
+    }
+}
+)";
+        const uint32_t expected_acct = static_cast<uint32_t>(76561198000002000ULL - 76561197960265728ULL);
+        CHECK(hd2::ParseSteamMostRecentAccountId(vdf) == expected_acct,
+              "ParseSteamMostRecentAccountId extracts MostRecent Steam3 AccountID");
+
+        const auto arb_hd2 = tmp_root / L"arb_hd2";
+        const auto arb_steam = tmp_root / L"arb_steam";
+        const auto acct1_remote = arb_steam / L"userdata" / std::to_wstring(expected_acct - 1000u) / L"553850" / L"remote";
+        const auto acct2_remote = arb_steam / L"userdata" / std::to_wstring(expected_acct) / L"553850" / L"remote";
+        std::filesystem::create_directories(arb_hd2 / L"saves", ec);
+        std::filesystem::create_directories(arb_steam / L"config", ec);
+        std::filesystem::create_directories(acct1_remote, ec);
+        std::filesystem::create_directories(acct2_remote, ec);
+
+        std::ofstream(arb_hd2 / L"user_settings.config", std::ios::binary)
+            << "borderless_fullscreen = true\nhdr_enabled = false\n";
+        std::ofstream(arb_steam / L"config" / L"loginusers.vdf", std::ios::binary) << vdf;
+
+        const auto f_acct1 = acct1_remote / L"input_settings.config";
+        const auto f_acct2 = acct2_remote / L"input_settings.config";
+        std::ofstream(f_acct1, std::ios::binary)
+            << "Stratagem = { Up = [{ device_type = \"Keyboard\" input = \"i\" input_type = \"Button\" }] }\n";
+        std::ofstream(f_acct2, std::ios::binary)
+            << "Stratagem = { Up = [{ device_type = \"Keyboard\" input = \"up\" input_type = \"Button\" }] "
+               "Down = [{ device_type = \"Keyboard\" input = \"down\" input_type = \"Button\" }] "
+               "Left = [{ device_type = \"Keyboard\" input = \"left\" input_type = \"Button\" }] "
+               "Right = [{ device_type = \"Keyboard\" input = \"right\" input_type = \"Button\" }] }\n";
+        const auto now_ft = std::filesystem::file_time_type::clock::now();
+        std::filesystem::last_write_time(f_acct1, now_ft, ec);
+        std::filesystem::last_write_time(f_acct2, now_ft - std::chrono::seconds(1), ec);
+
+        const auto res1 = hd2::ReadHd2UserSettingsFromDirs(arb_hd2, {arb_steam});
+        CHECK(res1.found && res1.input.file_found &&
+                  res1.input.EffectiveDirectionPreset() == hd2::DirectionKeyPreset::Arrows,
+              "Within 2s mtime tie window, MostRecent Steam account input_settings.config wins");
+
+        // Now place a 60s newer local AppData save with IJKL -> newer mtime wins cleanly.
+        const auto f_local = arb_hd2 / L"saves" / L"local_input_settings.config";
+        std::ofstream(f_local, std::ios::binary)
+            << "Stratagem = { Up = [{ device_type = \"Keyboard\" input = \"i\" input_type = \"Button\" }] "
+               "Down = [{ device_type = \"Keyboard\" input = \"k\" input_type = \"Button\" }] "
+               "Left = [{ device_type = \"Keyboard\" input = \"j\" input_type = \"Button\" }] "
+               "Right = [{ device_type = \"Keyboard\" input = \"l\" input_type = \"Button\" }] }\n";
+        std::filesystem::last_write_time(f_local, now_ft + std::chrono::seconds(60), ec);
+        const auto res2 = hd2::ReadHd2UserSettingsFromDirs(arb_hd2, {arb_steam});
+        CHECK(res2.input.file_found && res2.input.dir_up_vk == 'I' && res2.input.dir_left_vk == 'J',
+              "Significantly newer local saves\\*_input_settings.config overrides older Steam Cloud file");
+    }
+
+    // Verify Auto capture backend resolution against HD2 hdr_enabled.
+    {
+        hd2::Hd2UserSettings hdr_on{};
+        hdr_on.found = true;
+        hdr_on.hdr_enabled = true;
+        hd2::Hd2UserSettings hdr_off{};
+        hdr_off.found = true;
+        hdr_off.hdr_enabled = false;
+        hd2::Hd2UserSettings missing{};
+        CHECK(hd2::ResolveEffectiveCaptureBackend(hd2::CaptureBackend::Auto, hdr_on) == hd2::CaptureBackend::WgcHdr,
+              "Auto capture backend resolves to WgcHdr when HD2 hdr_enabled=true");
+        CHECK(hd2::ResolveEffectiveCaptureBackend(hd2::CaptureBackend::Auto, hdr_off) == hd2::CaptureBackend::GdiSafe,
+              "Auto capture backend resolves to GdiSafe when HD2 hdr_enabled=false");
+        CHECK(hd2::ResolveEffectiveCaptureBackend(hd2::CaptureBackend::Auto, missing) == hd2::CaptureBackend::GdiSafe,
+              "Auto capture backend resolves to GdiSafe when HD2 config is absent");
+        CHECK(hd2::ResolveEffectiveCaptureBackend(hd2::CaptureBackend::GdiSafe, hdr_on) == hd2::CaptureBackend::GdiSafe,
+              "Explicit GdiSafe stays GdiSafe even when HD2 hdr_enabled=true");
+        CHECK(hd2::ResolveEffectiveCaptureBackend(hd2::CaptureBackend::WgcHdr, hdr_off) == hd2::CaptureBackend::WgcHdr,
+              "Explicit WgcHdr stays WgcHdr even when HD2 hdr_enabled=false");
+    }
+
     std::filesystem::remove_all(tmp_root, ec);
 }
 
@@ -1747,7 +1984,9 @@ void TestCognitiveDisruptor(const std::filesystem::path& repo, const hd2::Strata
 void TestWgcHdrCaptureAndToneMapping() {
     std::cout << "--- TestWgcHdrCaptureAndToneMapping ---\n";
 
-    // Config string backward compatibility ("hdr", "wgc", legacy "dxgi" -> WgcHdr; "gdi" -> GdiSafe)
+    // Config string backward compatibility ("auto" -> Auto; "hdr", "wgc", legacy "dxgi" -> WgcHdr; "gdi" -> GdiSafe)
+    CHECK(hd2::StringToCaptureBackend("auto") == hd2::CaptureBackend::Auto,
+          "StringToCaptureBackend maps 'auto' to Auto");
     CHECK(hd2::StringToCaptureBackend("hdr") == hd2::CaptureBackend::WgcHdr,
           "StringToCaptureBackend maps 'hdr' to WgcHdr");
     CHECK(hd2::StringToCaptureBackend("wgc") == hd2::CaptureBackend::WgcHdr,
@@ -1756,6 +1995,8 @@ void TestWgcHdrCaptureAndToneMapping() {
           "StringToCaptureBackend migrates legacy 'dxgi' to WgcHdr");
     CHECK(hd2::StringToCaptureBackend("gdi") == hd2::CaptureBackend::GdiSafe,
           "StringToCaptureBackend maps 'gdi' to GdiSafe");
+    CHECK(std::string(hd2::CaptureBackendToString(hd2::CaptureBackend::Auto)) == "auto",
+          "CaptureBackendToString serializes Auto as 'auto'");
     CHECK(std::string(hd2::CaptureBackendToString(hd2::CaptureBackend::WgcHdr)) == "hdr",
           "CaptureBackendToString serializes WgcHdr as 'hdr'");
     CHECK(std::string(hd2::CaptureBackendToString(hd2::CaptureBackend::GdiSafe)) == "gdi",

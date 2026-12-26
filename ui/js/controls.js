@@ -722,6 +722,20 @@ function syncLoadoutFromHud() {
   postNative({ type: "sync_loadout_from_hud" });
 }
 
+function refreshHd2Settings() {
+  postNative({ type: "refresh_hd2_settings" });
+}
+
+function syncFromHd2Settings(opts) {
+  pendingForceSync = true;
+  postNative({
+    type: "sync_from_hd2_settings",
+    sync_keybinds: opts ? (opts.sync_keybinds !== false) : true,
+    sync_hdr: opts ? (opts.sync_hdr !== false) : true,
+    sync_gamepad: opts ? (opts.sync_gamepad !== false) : true
+  });
+}
+
 function cancelLoadoutEquip() {
   postNative({ type: "cancel_loadout_equip" });
 }
@@ -787,7 +801,16 @@ function renderConfigForm() {
   document.getElementById("chkPinSectors").checked = !!c.pin_mission_sectors;
   const chkDisDefer = document.getElementById("chkDisruptorDefer");
   if (chkDisDefer) chkDisDefer.checked = c.disruptor_auto_defer_call !== false;
-  document.getElementById("chkHdrCapture").checked = (c.capture_backend === "hdr" || c.capture_backend === "wgc" || c.capture_backend === "dxgi");
+  const selCap = document.getElementById("selCaptureBackend");
+  if (selCap) {
+    if (c.capture_backend === "hdr" || c.capture_backend === "wgc" || c.capture_backend === "dxgi") {
+      selCap.value = "hdr";
+    } else if (c.capture_backend === "gdi") {
+      selCap.value = "gdi";
+    } else {
+      selCap.value = "auto";
+    }
+  }
   document.getElementById("chkDebugHudCapture").checked = !!c.debug_save_hud_captures;
   document.getElementById("chkEnableFileLog").checked = !!c.enable_file_logging;
   document.getElementById("chkAutoWiki").checked = !!c.auto_sync_wiki_on_start;
@@ -854,5 +877,6 @@ function renderConfigForm() {
   renderAutoEquip();
   refreshHotkeyConflicts();
   refreshGamepadConflicts();
+  if (typeof renderHd2SyncBanner === "function") renderHd2SyncBanner();
 }
 

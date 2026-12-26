@@ -117,6 +117,7 @@ target_link_libraries(HD2RegressionTests PRIVATE
     user32
     gdi32
     ole32
+    advapi32
     shell32
     d3d11
     dxgi

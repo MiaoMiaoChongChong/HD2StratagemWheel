@@ -79,15 +79,24 @@ enum class DirectionKeyPreset : uint8_t {
 };
 
 enum class CaptureBackend : uint8_t {
-    GdiSafe = 0, // Default (HDR OFF): pure GDI BitBlt, zero D3D11/GPU contact
-    WgcHdr = 1,  // Optional (HDR ON): persistent Windows Graphics Capture FP16 HDR (auto-falls back to GDI on SDR)
+    GdiSafe = 0, // Force pure GDI BitBlt, zero D3D11/GPU contact
+    WgcHdr = 1,  // Force persistent Windows Graphics Capture FP16 HDR (auto-falls back to GDI on SDR)
+    Auto = 2,    // Default: follow HD2 hdr_enabled && Windows HDR (zero D3D11/GPU contact when either is OFF)
 };
 
 inline const char* CaptureBackendToString(CaptureBackend b) {
-    return (b == CaptureBackend::WgcHdr) ? "hdr" : "gdi";
+    switch (b) {
+        case CaptureBackend::WgcHdr: return "hdr";
+        case CaptureBackend::Auto:   return "auto";
+        case CaptureBackend::GdiSafe:
+        default:                     return "gdi";
+    }
 }
 
 inline CaptureBackend StringToCaptureBackend(std::string_view s) {
+    if (s == "auto" || s == "AUTO") {
+        return CaptureBackend::Auto;
+    }
     if (s == "hdr" || s == "HDR" || s == "wgc" || s == "WGC" || s == "dxgi" || s == "DXGI") {
         return CaptureBackend::WgcHdr;
     }
@@ -240,11 +249,11 @@ struct AppConfig {
     TriggerMode trigger_mode = TriggerMode::ReleaseOpenKey;
     UINT trigger_custom_vk = VK_SPACE;
 
-    DirectionKeyPreset direction_preset = DirectionKeyPreset::Arrows;
-    UINT dir_up_vk = VK_UP;
-    UINT dir_down_vk = VK_DOWN;
-    UINT dir_left_vk = VK_LEFT;
-    UINT dir_right_vk = VK_RIGHT;
+    DirectionKeyPreset direction_preset = DirectionKeyPreset::Wasd;
+    UINT dir_up_vk = 'W';
+    UINT dir_down_vk = 'S';
+    UINT dir_left_vk = 'A';
+    UINT dir_right_vk = 'D';
 
     int key_hold_ms = 30;
     int key_gap_ms = 30;
@@ -259,7 +268,7 @@ struct AppConfig {
     bool auto_check_updates_on_start = true;
     bool debug_save_hud_captures = false;
     bool enable_file_logging = false;
-    CaptureBackend capture_backend = CaptureBackend::GdiSafe;
+    CaptureBackend capture_backend = CaptureBackend::Auto;
 
     float wheel_deadzone_px = 30.0f;
     float wheel_max_radius_px = 128.0f;

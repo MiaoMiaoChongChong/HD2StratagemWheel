@@ -246,6 +246,23 @@
       </div>
 
       <div class="card">
+        <h3>
+          <span data-i18n="hd2SyncCardTitle">游戏键位与 HDR 自动匹配（读取 HD2 本地配置）</span>
+          <span id="hd2SyncStateChip" class="info-chip">...</span>
+        </h3>
+        <div class="row" style="padding-top:0;padding-bottom:0;">
+          <div class="row-label">
+            <div id="hd2SyncSummaryText" class="name" data-i18n="hd2SyncDetecting">正在检测《绝地潜兵 2》键位与显示配置...</div>
+            <div class="sub" data-i18n="hd2SyncCardSub">只读解析游戏 user_settings.config 与 input_settings.config（支持 Steam 云存档与本地 saves），新装自动匹配，游戏内改键后可随时一键同步</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+            <button class="btn" onclick="refreshHd2Settings()" data-i18n="btnRedetectHd2">重新检测</button>
+            <button id="btnSyncFromHd2" class="btn primary" onclick="syncFromHd2Settings()" data-i18n="btnSyncFromHd2">一键同步游戏设置</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
         <h3><span data-i18n="openCardTitle">呼出键与触发时机（完全适配不同玩家习惯）</span></h3>
         <div class="row">
           <div class="row-label">
@@ -366,10 +383,17 @@
         </div>
         <div class="row">
           <div class="row-label">
-            <div class="name" data-i18n="hdrCaptureName">HDR 画面识别支持</div>
-            <div class="sub" data-i18n="hdrCaptureSub">在 Windows 和游戏内同时开启 HDR 时建议打开，可避免雪地/太阳强光下截屏发白漏认箭头；未开 HDR 保持关闭即可（需 Win11 / Win10 1903+）</div>
+            <div class="name">
+              <span data-i18n="hdrCaptureName">HDR 画面识别支持</span>
+              <span id="lblEffectiveCapture" class="info-chip" style="margin-left:8px;display:none;"></span>
+            </div>
+            <div class="sub" data-i18n="hdrCaptureSub">默认「自动匹配」：仅当游戏内 HDR 与 Windows HDR 同时开启时启用 WGC 浮点截屏（防雪地/太阳过曝发白），其余情况自动走纯 GDI 零 GPU 接触（需 Win11 / Win10 1903+）</div>
           </div>
-          <input id="chkHdrCapture" type="checkbox" onchange="markDirty()" />
+          <select id="selCaptureBackend" onchange="markDirty()">
+            <option value="auto" data-i18n="optCaptureAuto">自动匹配游戏与系统 HDR（推荐）</option>
+            <option value="gdi" data-i18n="optCaptureGdi">关闭（始终标准 GDI，零 GPU 接触）</option>
+            <option value="hdr" data-i18n="optCaptureHdr">强制开启 WGC HDR 浮点截屏</option>
+          </select>
         </div>
         <div class="row">
           <div class="row-label">

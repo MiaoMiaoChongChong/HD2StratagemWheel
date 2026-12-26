@@ -935,11 +935,12 @@ AppConfig DefaultConfig() {
     cfg.open_key_behavior = OpenKeyBehavior::Hold;
     cfg.trigger_mode = TriggerMode::ReleaseOpenKey;
     cfg.trigger_custom_vk = VK_SPACE;
-    cfg.direction_preset = DirectionKeyPreset::Arrows;
-    cfg.dir_up_vk = VK_UP;
-    cfg.dir_down_vk = VK_DOWN;
-    cfg.dir_left_vk = VK_LEFT;
-    cfg.dir_right_vk = VK_RIGHT;
+    cfg.direction_preset = DirectionKeyPreset::Wasd;
+    cfg.dir_up_vk = 'W';
+    cfg.dir_down_vk = 'S';
+    cfg.dir_left_vk = 'A';
+    cfg.dir_right_vk = 'D';
+    cfg.capture_backend = CaptureBackend::Auto;
 
     // Sensible defaults for the 6 custom slots (fully editable by user in Settings UI).
     cfg.custom_slots[0].stratagem_id = "reinforce";

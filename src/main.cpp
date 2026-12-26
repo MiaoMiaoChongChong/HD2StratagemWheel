@@ -352,23 +352,40 @@ public:
         scan_service.RequestReleaseCaptureSession();
     }
 
+    hd2::CaptureBackend EffectiveCaptureBackend() const noexcept {
+        return hd2::ResolveEffectiveCaptureBackend(cfg.capture_backend, hd2_settings);
+    }
+
     void RefreshHd2SettingsHot() {
         const hd2::Hd2UserSettings latest = hd2::ReadHd2UserSettings();
-        if (!latest.found) return;
+        if (!latest.found && !latest.input.file_found) return;
+        const hd2::CaptureBackend prev_eff_backend = EffectiveCaptureBackend();
         const bool geom_changed = !hd2_settings.found ||
                                   latest.screen_w != hd2_settings.screen_w ||
                                   latest.screen_h != hd2_settings.screen_h ||
                                   std::fabs(latest.hud_scale - hd2_settings.hud_scale) > 0.01f;
-        const bool changed = geom_changed ||
-                             latest.fullscreen != hd2_settings.fullscreen ||
-                             latest.borderless_fullscreen != hd2_settings.borderless_fullscreen ||
-                             latest.hdr_enabled != hd2_settings.hdr_enabled;
-        if (changed) {
+        const bool display_changed = geom_changed ||
+                                     latest.found != hd2_settings.found ||
+                                     latest.fullscreen != hd2_settings.fullscreen ||
+                                     latest.borderless_fullscreen != hd2_settings.borderless_fullscreen ||
+                                     latest.hdr_enabled != hd2_settings.hdr_enabled;
+        const bool input_changed = (latest.input != hd2_settings.input);
+        if (display_changed || input_changed) {
             hd2_settings = latest;
             if (geom_changed) {
                 scan_service.RequestResetGridHint();
             }
-            AddLog(std::string(Tr("检测到游戏配置变更: ", "Detected updated HD2 config: ")) + hd2_settings.Summary());
+            if (prev_eff_backend == hd2::CaptureBackend::WgcHdr &&
+                EffectiveCaptureBackend() == hd2::CaptureBackend::GdiSafe) {
+                RequestWorkerReleaseCaptureSession();
+            }
+            if (display_changed) {
+                AddLog(std::string(Tr("检测到游戏配置变更: ", "Detected updated HD2 config: ")) + hd2_settings.Summary());
+            }
+            if (input_changed) {
+                AddLog(std::string(Tr("检测到游戏键位变更: ", "Detected updated HD2 keybinds: ")) +
+                       hd2_settings.KeybindSummary(cfg.language));
+            }
             if (settings_wnd.IsVisible()) PushStatusToUi();
         }
     }
@@ -591,7 +608,7 @@ public:
         req.has_capture_not_before = from_wheel_open && (effective_tp > now_tp);
         req.capture_not_before = effective_tp;
         req.fg_wnd = fg_wnd;
-        req.backend = cfg.capture_backend;
+        req.backend = EffectiveCaptureBackend();
         req.from_wheel_open = from_wheel_open;
         req.only_in_game = cfg.only_in_game;
         req.attempt_num = from_wheel_open ? (hud_scan_attempts + 1) : 0;
@@ -1248,7 +1265,7 @@ public:
         req.has_capture_not_before = (delay_ms > 0);
         req.capture_not_before = now_tp + std::chrono::milliseconds(delay_ms);
         req.fg_wnd = fg_wnd;
-        req.backend = cfg.capture_backend;
+        req.backend = EffectiveCaptureBackend();
         req.from_wheel_open = false;
         req.only_in_game = cfg.only_in_game;
         req.save_debug_capture = cfg.debug_save_hud_captures;
@@ -3360,6 +3377,8 @@ public:
     }
 
     nlohmann::json BuildStatusJson() {
+        const hd2::Hd2ConfigMismatch hd2_mm = hd2::ComputeHd2ConfigMismatch(cfg, hd2_settings);
+        const hd2::CaptureBackend eff_backend = EffectiveCaptureBackend();
         return {
             {"game_foreground", last_game_fg},
             {"is_elevated", is_elevated},
@@ -3381,6 +3400,28 @@ public:
             {"hd2_settings_found", hd2_settings.found},
             {"hd2_exclusive_fullscreen", hd2_settings.IsExclusiveFullscreen()},
             {"hd2_settings_summary", hd2_settings.Summary()},
+            {"hd2_hdr_enabled", hd2_settings.found && hd2_settings.hdr_enabled},
+            {"effective_capture_backend", hd2::CaptureBackendToString(eff_backend)},
+            {"hd2_keybinds_found", hd2_settings.HasKeybindInfo()},
+            {"hd2_input_file_found", hd2_settings.input.file_found},
+            {"hd2_keybind_summary", hd2_settings.KeybindSummary(cfg.language)},
+            {"hd2_open_key_vk", hd2_settings.input.open_key_vk},
+            {"hd2_open_key_behavior",
+             hd2_settings.input.open_key_behavior == hd2::OpenKeyBehavior::Toggle ? "toggle" : "hold"},
+            {"hd2_direction_preset", static_cast<int>(hd2_settings.input.EffectiveDirectionPreset())},
+            {"hd2_dir_up_vk", hd2_settings.input.dir_up_vk},
+            {"hd2_dir_down_vk", hd2_settings.input.dir_down_vk},
+            {"hd2_dir_left_vk", hd2_settings.input.dir_left_vk},
+            {"hd2_dir_right_vk", hd2_settings.input.dir_right_vk},
+            {"hd2_gamepad_open_from_file", hd2_settings.input.gamepad_open_from_file},
+            {"hd2_gamepad_open_button", static_cast<int>(hd2_settings.input.gamepad_open_button)},
+            {"hd2_mismatch", {
+                {"any", hd2_mm.Any()},
+                {"open_key", hd2_mm.open_key_mismatch},
+                {"open_behavior", hd2_mm.open_behavior_mismatch},
+                {"directions", hd2_mm.directions_mismatch},
+                {"hdr", hd2_mm.hdr_mismatch},
+            }},
             {"config_load_warning", config_load_warning},
             {"gamepad_available", gamepad.IsAvailable()},
             {"gamepad_connected", gamepad.IsConnected()},
@@ -3498,7 +3539,7 @@ public:
                     ResetMissionPins();
                     StripCooldownPlaceholdersFromCache();
                 }
-                if (cfg.capture_backend == hd2::CaptureBackend::GdiSafe) {
+                if (EffectiveCaptureBackend() == hd2::CaptureBackend::GdiSafe) {
                     RequestWorkerReleaseCaptureSession();
                 }
                 std::string err;
@@ -3904,6 +3945,74 @@ public:
                 crosshair_preview_end_tick = GetTickCount64() + 2600;
                 crosshair.ShowCrosshair(settings_wnd.Handle(), preview_crosshair_cfg);
                 UpdateTimerCadence();
+            } else if (type == "refresh_hd2_settings") {
+                const hd2::CaptureBackend prev_eff = EffectiveCaptureBackend();
+                hd2_settings = hd2::ReadHd2UserSettings();
+                if (prev_eff == hd2::CaptureBackend::WgcHdr &&
+                    EffectiveCaptureBackend() == hd2::CaptureBackend::GdiSafe) {
+                    RequestWorkerReleaseCaptureSession();
+                }
+                if (hd2_settings.HasKeybindInfo() || hd2_settings.found) {
+                    const std::string kb = hd2_settings.KeybindSummary(cfg.language);
+                    AddLog(std::string(Tr("重新检测游戏配置完成: ", "Refreshed HD2 config: ")) +
+                           hd2_settings.Summary() + " | " + kb);
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", IsEn() ? ("Detected game bindings: " + kb)
+                                           : ("已重新检测游戏键位：" + kb)},
+                    }.dump());
+                } else {
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", Tr("未检测到《绝地潜兵 2》本地配置文件",
+                                       "Helldivers 2 config files not found on this PC")},
+                    }.dump());
+                }
+                PushStatusToUi();
+            } else if (type == "sync_from_hd2_settings") {
+                const bool sync_keys = msg.value("sync_keybinds", true);
+                const bool sync_hdr = msg.value("sync_hdr", true);
+                const bool sync_gp = msg.value("sync_gamepad", true);
+                hd2_settings = hd2::ReadHd2UserSettings();
+                if (!hd2_settings.HasKeybindInfo() && !hd2_settings.found) {
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "sync_hd2_done"},
+                        {"ok", false},
+                    }.dump());
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", Tr("未检测到《绝地潜兵 2》本地配置文件，请先启动一次游戏",
+                                       "Helldivers 2 config files not found; launch the game once first")},
+                    }.dump());
+                    PushStatusToUi();
+                } else {
+                    const bool changed = hd2::ApplyHd2SettingsToConfig(cfg, hd2_settings, sync_keys, sync_hdr, sync_gp);
+                    if (EffectiveCaptureBackend() == hd2::CaptureBackend::GdiSafe) {
+                        RequestWorkerReleaseCaptureSession();
+                    }
+                    std::string err;
+                    const bool saved_ok = SaveConfigChecked(err);
+                    input.ApplyConfig(cfg);
+                    gamepad.ApplyConfig(cfg.gamepad);
+                    const std::string kb = hd2_settings.KeybindSummary(cfg.language);
+                    AddLog(std::string(Tr("已同步游戏键位与 HDR 设置: ", "Synced keybinds & HDR from HD2: ")) + kb +
+                           (hd2_settings.found ? (hd2_settings.hdr_enabled ? " | HDR=on" : " | HDR=off") : ""));
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "sync_hd2_done"},
+                        {"ok", saved_ok},
+                        {"changed", changed},
+                        {"error", err},
+                    }.dump());
+                    settings_wnd.PostJsonToUi(nlohmann::json{
+                        {"type", "toast"},
+                        {"message", saved_ok
+                                        ? (IsEn() ? ("Synced from Helldivers 2: " + kb)
+                                                  : ("已自动同步游戏设置：" + kb))
+                                        : (IsEn() ? ("Sync save failed: " + err)
+                                                  : ("同步保存失败：" + err))},
+                    }.dump());
+                    PushStateToUi();
+                }
             } else if (type == "sync_wiki") {
                 StartWikiSyncAsync();
             } else if (type == "check_update") {
@@ -4231,7 +4340,7 @@ public:
                 }
                 // Release persistent WGC HDR capture cleanly after 20s out of game so desktop/other apps aren't captured.
                 constexpr uint64_t kWgcBgReleaseDelayMs = 20000ULL;
-                if (!wgc_idle_released && cfg.capture_backend == hd2::CaptureBackend::WgcHdr &&
+                if (!wgc_idle_released && EffectiveCaptureBackend() == hd2::CaptureBackend::WgcHdr &&
                     cfg.only_in_game && (now - game_bg_since_tick) >= kWgcBgReleaseDelayMs) {
                     wgc_idle_released = true;
                     RequestWorkerReleaseCaptureSession();
@@ -4425,10 +4534,19 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
     app.wiki_icons_dir = app.base_dir / L"data" / L"wiki_icons";
     app.debug_capture_dir = app.base_dir / L"debug_captures";
     app.html_path = app.base_dir / L"ui" / L"index.html";
+    app.hd2_settings = hd2::ReadHd2UserSettings();
     std::string err;
     bool config_missing = false;
+    bool first_run_hd2_synced = false;
     if (!hd2::LoadConfigFile(app.config_path, app.cfg, err, &config_missing)) {
         if (config_missing) {
+            if (app.hd2_settings.HasKeybindInfo() || app.hd2_settings.found) {
+                hd2::ApplyHd2SettingsToConfig(app.cfg, app.hd2_settings,
+                                              /*sync_keybinds=*/true,
+                                              /*sync_hdr=*/true,
+                                              /*sync_gamepad=*/true);
+                first_run_hd2_synced = true;
+            }
             std::string save_err;
             hd2::SaveConfigFile(app.config_path, app.cfg, save_err);
         } else {
@@ -4438,12 +4556,31 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             app.AddLog(app.config_load_warning);
         }
     }
-    app.hd2_settings = hd2::ReadHd2UserSettings();
     if (app.hd2_settings.found) {
         app.AddLog(std::string(app.Tr("检测到游戏配置: ", "Detected HD2 config: ")) + app.hd2_settings.Summary());
         if (app.hd2_settings.IsExclusiveFullscreen()) {
             app.AddLog(app.Tr("警告：检测到游戏当前为「独占全屏」，轮盘/准星浮层无法叠加显示，请在游戏设置中改为「无边框窗口」",
                               "Warning: Helldivers 2 is set to Exclusive Fullscreen; overlays cannot display. Switch to Borderless Windowed in-game."));
+        }
+    }
+    if (app.hd2_settings.HasKeybindInfo()) {
+        const std::string kb = app.hd2_settings.KeybindSummary(app.cfg.language);
+        if (first_run_hd2_synced) {
+            const std::string hdr_tag = app.hd2_settings.found
+                                            ? (app.hd2_settings.hdr_enabled
+                                                   ? (app.IsEn() ? " | HDR Auto (Active)" : " | HDR 自动（已开启）")
+                                                   : (app.IsEn() ? " | HDR Auto (SDR/GDI)" : " | HDR 自动（SDR/GDI）"))
+                                            : std::string();
+            app.AddLog(std::string(app.Tr("首次启动：已自动匹配游戏键位与显示设置 -> ",
+                                          "First run: auto-matched HD2 bindings & display -> ")) +
+                       kb + hdr_tag);
+        } else {
+            app.AddLog(std::string(app.Tr("检测到游戏键位: ", "Detected HD2 keybinds: ")) + kb);
+            const hd2::Hd2ConfigMismatch mm = hd2::ComputeHd2ConfigMismatch(app.cfg, app.hd2_settings);
+            if (mm.Any()) {
+                app.AddLog(app.Tr("提示：当前插件设置与游戏内键位/HDR 存在差异，可在总览页或设置页一键同步",
+                                  "Notice: Plugin keybinds/HDR differ from Helldivers 2 settings; use One-Click Sync in Overview or Controls."));
+            }
         }
     }
     if (!smoke_mode) {

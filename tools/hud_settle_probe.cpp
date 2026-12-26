@@ -1341,11 +1341,20 @@ int main(int argc, char** argv) {
 
     app.open_key_vk.store(app.cfg.open_key_vk != 0 ? app.cfg.open_key_vk : VK_LCONTROL);
     app.hold_mode.store(app.cfg.open_key_behavior != hd2::OpenKeyBehavior::Toggle);
-    app.backend.store(app.cfg.capture_backend);
+    const hd2::Hd2UserSettings probe_hd2 = hd2::ReadHd2UserSettings();
+    const hd2::CaptureBackend init_backend =
+        (app.cfg.capture_backend == hd2::CaptureBackend::Auto)
+            ? ((probe_hd2.found && probe_hd2.hdr_enabled) ? hd2::CaptureBackend::WgcHdr : hd2::CaptureBackend::GdiSafe)
+            : app.cfg.capture_backend;
+    app.backend.store(init_backend);
     app.only_in_game.store(!cli_any_window);
 
     if (cli_backend == "gdi") app.backend.store(hd2::CaptureBackend::GdiSafe);
     else if (cli_backend == "hdr" || cli_backend == "wgc") app.backend.store(hd2::CaptureBackend::WgcHdr);
+    else if (cli_backend == "auto") {
+        app.backend.store((probe_hd2.found && probe_hd2.hdr_enabled) ? hd2::CaptureBackend::WgcHdr
+                                                                     : hd2::CaptureBackend::GdiSafe);
+    }
 
     if (cli_mode == "single") app.probe_mode.store(hd2::bench::ProbeMode::SingleShot);
     else if (cli_mode == "burst") app.probe_mode.store(hd2::bench::ProbeMode::BurstTimeline);

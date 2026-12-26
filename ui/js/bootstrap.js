@@ -13,7 +13,8 @@ function saveConfig() {
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;
   const chkDisDefer = document.getElementById("chkDisruptorDefer");
   if (chkDisDefer) c.disruptor_auto_defer_call = chkDisDefer.checked;
-  c.capture_backend = document.getElementById("chkHdrCapture").checked ? "hdr" : "gdi";
+  const selCap = document.getElementById("selCaptureBackend");
+  c.capture_backend = selCap ? (selCap.value || "auto") : "auto";
   c.debug_save_hud_captures = document.getElementById("chkDebugHudCapture").checked;
   c.enable_file_logging = document.getElementById("chkEnableFileLog").checked;
   c.auto_sync_wiki_on_start = document.getElementById("chkAutoWiki").checked;
@@ -144,6 +145,8 @@ if (window.chrome && window.chrome.webview) {
       renderOverview();
     } else if (msg.type === "sync_loadout_noop") {
       pendingForceSync = false;
+    } else if (msg.type === "sync_hd2_done") {
+      if (!msg.ok) pendingForceSync = false;
     } else if (msg.type === "config_saved") {
       if (msg.ok) {
         setDirty(false);

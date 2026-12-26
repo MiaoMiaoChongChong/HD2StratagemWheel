@@ -1,3 +1,61 @@
+function formatDirKeysLabel(preset, upVk, downVk, leftVk, rightVk) {
+  const d = dict();
+  if (Number(preset) === 0) return d.dirShortArrows;
+  if (Number(preset) === 1) return "WASD";
+  return `${vkLabel(upVk)}/${vkLabel(downVk)}/${vkLabel(leftVk)}/${vkLabel(rightVk)}`;
+}
+
+function formatOpenKeyLabel(vk, behavior) {
+  const d = dict();
+  const beh = (behavior === "toggle") ? d.behShortToggle : d.behShortHold;
+  return `${vkLabel(vk)} (${beh})`;
+}
+
+function renderHd2SyncBanner() {
+  const d = dict();
+  const st = state.status || {};
+  const c = state.config || {};
+  const mm = st.hd2_mismatch || {};
+
+  const chip = document.getElementById("hd2SyncStateChip");
+  const summaryEl = document.getElementById("hd2SyncSummaryText");
+  const btnSync = document.getElementById("btnSyncFromHd2");
+  if (chip && summaryEl) {
+    if (st.hd2_keybinds_found || st.hd2_settings_found) {
+      const kbStr = st.hd2_keybind_summary || formatOpenKeyLabel(st.hd2_open_key_vk || 162, st.hd2_open_key_behavior || "hold");
+      const hdrStr = st.hd2_settings_found ? (st.hd2_hdr_enabled ? d.hd2HdrOnTag : d.hd2HdrOffTag) : "";
+      summaryEl.textContent = hdrStr ? `${kbStr}  ·  ${hdrStr}` : kbStr;
+      if (mm.any) {
+        chip.textContent = d.hd2SyncChipMismatch;
+        chip.className = "info-chip warn";
+      } else {
+        chip.textContent = d.hd2SyncChipMatched;
+        chip.className = "info-chip ok";
+      }
+      if (btnSync) {
+        btnSync.disabled = false;
+        btnSync.classList.toggle("primary", !!mm.any);
+      }
+    } else {
+      summaryEl.textContent = d.hd2SyncNotFound;
+      chip.textContent = d.hd2SyncChipMissing;
+      chip.className = "info-chip";
+      if (btnSync) {
+        btnSync.disabled = true;
+        btnSync.classList.remove("primary");
+      }
+    }
+  }
+
+  const effChip = document.getElementById("lblEffectiveCapture");
+  if (effChip) {
+    const eff = st.effective_capture_backend || (c.capture_backend === "hdr" ? "hdr" : "gdi");
+    effChip.style.display = "inline-flex";
+    effChip.textContent = (eff === "hdr") ? d.effCaptureHdr : d.effCaptureGdi;
+    effChip.className = "info-chip" + (eff === "hdr" ? " ok" : "");
+  }
+}
+
 function renderOverview() {
   const d = dict();
   const st = state.status || {};
@@ -52,21 +110,44 @@ function renderOverview() {
     if (cfgWarn) {
       warnings.push({ level: "amber", tag: d.warnTagConfig, text: d.warnConfigLoad(cfgWarn) });
     }
+    const mm = st.hd2_mismatch || {};
+    const c = state.config || {};
+    if (st.hd2_keybinds_found && mm.directions) {
+      const gameDirs = formatDirKeysLabel(st.hd2_direction_preset, st.hd2_dir_up_vk, st.hd2_dir_down_vk, st.hd2_dir_left_vk, st.hd2_dir_right_vk);
+      const appDirs = formatDirKeysLabel(c.direction_preset, c.dir_up_vk, c.dir_down_vk, c.dir_left_vk, c.dir_right_vk);
+      warnings.push({ level: "amber", tag: d.warnTagKeybind, text: d.warnDirMismatch(gameDirs, appDirs) });
+    }
+    if (st.hd2_keybinds_found && (mm.open_key || mm.open_behavior)) {
+      const gameOpen = formatOpenKeyLabel(st.hd2_open_key_vk || 162, st.hd2_open_key_behavior || "hold");
+      const appOpen = formatOpenKeyLabel(c.open_key_vk || 162, c.open_key_behavior || "hold");
+      warnings.push({ level: "amber", tag: d.warnTagKeybind, text: d.warnOpenMismatch(gameOpen, appOpen) });
+    }
+    if (st.hd2_settings_found && mm.hdr) {
+      warnings.push({ level: "amber", tag: d.warnTagHdr, text: d.warnHdrMismatch });
+    }
     if (warnings.length > 0) {
       const hasSevere = warnings.some(w => w.level === "severe");
       warnCard.style.display = "block";
       warnCard.classList.toggle("severe", hasSevere);
       warnTitle.textContent = hasSevere ? d.warnCardTitleSevere : d.warnCardTitleAmber;
+      const syncActionHtml = mm.any
+        ? `<div class="warning-actions">
+             <button class="btn primary" onclick="syncFromHd2Settings()">${escapeHtml(d.btnSyncFromHd2)}</button>
+             <button class="btn" onclick="refreshHd2Settings()">${escapeHtml(d.btnRedetectHd2)}</button>
+           </div>`
+        : "";
       warnBody.innerHTML = warnings.map(w => `
         <div class="warning-item">
           <span class="warn-tag ${w.level}">${escapeHtml(w.tag)}</span>
           <span>${escapeHtml(w.text)}</span>
-        </div>`).join("");
+        </div>`).join("") + syncActionHtml;
     } else {
       warnCard.style.display = "none";
       warnCard.classList.remove("severe");
     }
   }
+
+  renderHd2SyncBanner();
 
   // HD2 user_settings.config info badge
   const hd2Badge = document.getElementById("hd2SettingsBadge");
