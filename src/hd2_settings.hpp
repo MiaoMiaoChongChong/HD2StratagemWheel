@@ -11,6 +11,13 @@
 
 namespace hd2 {
 
+struct Hd2OpenBinding {
+    UINT vk = 0;
+    OpenKeyBehavior behavior = OpenKeyBehavior::Hold;
+
+    bool operator==(const Hd2OpenBinding&) const = default;
+};
+
 struct Hd2InputSettings {
     bool file_found = false;             // True if an input_settings.config file was located & parsed
     std::wstring source_path;            // Full path of the selected input_settings.config (if found)
@@ -20,8 +27,7 @@ struct Hd2InputSettings {
     UINT open_key_vk = VK_LCONTROL;
     OpenKeyBehavior open_key_behavior = OpenKeyBehavior::Hold;
     bool open_key_from_file = false;
-    std::vector<UINT> open_key_candidates_vk;
-    std::vector<OpenKeyBehavior> open_behavior_candidates;
+    std::vector<Hd2OpenBinding> open_bindings;
 
     UINT dir_up_vk = 'W';
     UINT dir_down_vk = 'S';
@@ -58,8 +64,7 @@ struct Hd2InputSettings {
                open_key_vk == o.open_key_vk &&
                open_key_behavior == o.open_key_behavior &&
                open_key_from_file == o.open_key_from_file &&
-               open_key_candidates_vk == o.open_key_candidates_vk &&
-               open_behavior_candidates == o.open_behavior_candidates &&
+               open_bindings == o.open_bindings &&
                dir_up_vk == o.dir_up_vk &&
                dir_down_vk == o.dir_down_vk &&
                dir_left_vk == o.dir_left_vk &&

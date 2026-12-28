@@ -143,6 +143,7 @@ const std::unordered_map<std::string, std::string>& BuiltinZhNames() {
         {"sos beacon", "S.O.S.求救信标"},
         {"resupply", "重新补给"},
         {"eagle rearm", "飞鹰 重新装填"},
+        {"buzzard rearm", "秃鹫 重新装填"},
         {"call in super destroyer", "呼叫超级驱逐舰"},
         {"sssd delivery", "SSSD硬盘交付"},
         {"sssd delivery (short)", "SSSD硬盘交付（短码）"},
@@ -171,6 +172,8 @@ const std::unordered_map<std::string, std::string>& BuiltinZhNames() {
         {"eagle 500kg bomb", "飞鹰 500KG炸弹"},
         {"eagle gas airstrike", "飞鹰 毒气空袭"},
         {"eagle fly by", "飞鹰 低空通场"},
+        {"buzzard mini-nuke strike", "秃鹫 迷你核打击"},
+        {"buzzard napalm barrage", "秃鹫 凝固汽油弹火力网"},
         {"orbital gatling barrage", "轨道加特林火力网"},
         {"orbital airburst strike", "轨道空爆攻击"},
         {"orbital 120mm he barrage", "轨道120MM高爆弹火力网"},
@@ -732,10 +735,18 @@ BidirectionalMatch StratagemDatabase::MatchHudSlots(const std::vector<HudSlotObs
 void StratagemDatabase::UpsertCustom(const StratagemEntry& entry) {
     if (entry.code.size() < 2) return;
     StratagemEntry copy = entry;
+    if (copy.source != "hud_discovered") copy.source = "custom";
     if (copy.id.empty()) {
         copy.id = SlugifyId(copy.name_en);
+    } else {
+        // Only an explicit ID can edit a local entry. A Wiki ID is never an edit target.
+        auto it = id_to_index_.find(copy.id);
+        if (it != id_to_index_.end() && entries_[it->second].source != "wiki") {
+            entries_[it->second] = std::move(copy);
+            return;
+        }
     }
-    if (copy.id.empty()) {
+    if (copy.id.empty() || id_to_index_.contains(copy.id)) {
         uint64_t h = 14695981039346656037ull;
         for (unsigned char c : copy.DisplayName()) {
             h ^= c;
@@ -743,13 +754,11 @@ void StratagemDatabase::UpsertCustom(const StratagemEntry& entry) {
         }
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned int>((h >> 32) ^ (h & 0xFFFFFFFFull)));
-        copy.id = "custom_" + LowerAscii(CodeToString(copy.code)) + "_" + hex;
-    }
-    if (copy.source.empty()) copy.source = "custom";
-    auto it = id_to_index_.find(copy.id);
-    if (it != id_to_index_.end() && it->second < entries_.size()) {
-        entries_[it->second] = std::move(copy);
-        return;
+        const std::string base = "custom_" + LowerAscii(CodeToString(copy.code)) + "_" + hex;
+        copy.id = base;
+        for (size_t suffix = 2; id_to_index_.contains(copy.id); ++suffix) {
+            copy.id = base + "_" + std::to_string(suffix);
+        }
     }
     id_to_index_[copy.id] = entries_.size();
     entries_.push_back(std::move(copy));
@@ -777,6 +786,7 @@ void StratagemDatabase::PreserveCustomEntriesFrom(const StratagemDatabase& other
 
     // 2. Re-apply all current non-wiki (custom / hud_discovered) entries from `other`,
     //    and preserve any user-populated Chinese names on wiki entries if *this lacks one.
+    std::vector<const StratagemEntry*> collisions;
     for (const auto& oe : other.entries_) {
         if (oe.source == "wiki") {
             if (!oe.name_zh.empty()) {
@@ -788,15 +798,15 @@ void StratagemDatabase::PreserveCustomEntriesFrom(const StratagemDatabase& other
             }
             continue;
         }
-        auto it = id_to_index_.find(oe.id);
-        if (it != id_to_index_.end() && it->second < entries_.size()) {
-            entries_[it->second] = oe;
+        if (id_to_index_.contains(oe.id)) {
+            collisions.push_back(&oe);
         } else {
             id_to_index_[oe.id] = entries_.size();
             entries_.push_back(oe);
         }
     }
-    RebuildIndex();
+    // Reserve every existing local ID before assigning alternatives for new Wiki collisions.
+    for (const auto* entry : collisions) UpsertCustom(*entry);
 }
 
 WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json) {
@@ -843,7 +853,7 @@ WikiSyncResult StratagemDatabase::MergeWikiCargoJson(const std::string& raw_json
                 permit.find("mission") != std::string::npos) {
                 color = StratagemColor::Yellow;
             } else if (permit.find("offens") != std::string::npos ||
-                       cat_low == "orbital" || cat_low == "eagle") {
+                       cat_low == "orbital" || cat_low == "eagle" || cat_low == "buzzard") {
                 color = StratagemColor::Red;
             } else if (permit.find("defens") != std::string::npos ||
                        cat_low == "sentry" || cat_low == "emplacement") {

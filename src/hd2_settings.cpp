@@ -894,12 +894,7 @@ void ApplyDirectionBindings(const std::vector<RawInputBinding>& bindings,
 }
 
 void ApplyOpenBindings(const std::vector<RawInputBinding>& bindings, Hd2InputSettings& out) {
-    struct OpenCandidate {
-        UINT vk = 0;
-        OpenKeyBehavior beh = OpenKeyBehavior::Hold;
-        bool is_keyboard = false;
-    };
-    std::vector<OpenCandidate> kb_mouse;
+    std::vector<Hd2OpenBinding> kb_mouse;
     GamepadButton gp_xbox = GamepadButton::None;
     OpenKeyBehavior gp_xbox_beh = OpenKeyBehavior::Hold;
     GamepadButton gp_ds = GamepadButton::None;
@@ -911,12 +906,12 @@ void ApplyOpenBindings(const std::vector<RawInputBinding>& bindings, Hd2InputSet
         if (EqualsIgnoreCase(b.device_type, "Keyboard")) {
             const UINT vk = MapHd2KeyboardInputToVk(b.input, b.fixed_layout_id);
             if (IsValidOpenKeyVk(vk)) {
-                kb_mouse.push_back(OpenCandidate{vk, beh, true});
+                PushUnique(kb_mouse, Hd2OpenBinding{vk, beh});
             }
         } else if (EqualsIgnoreCase(b.device_type, "Mouse")) {
             const UINT vk = MapHd2MouseInputToVk(b.input);
             if (IsValidOpenKeyVk(vk)) {
-                kb_mouse.push_back(OpenCandidate{vk, beh, false});
+                PushUnique(kb_mouse, Hd2OpenBinding{vk, beh});
             }
         } else if (EqualsIgnoreCase(b.device_type, "PadXBOX")) {
             const GamepadButton gb = MapHd2GamepadInputToButton(b.input);
@@ -935,22 +930,14 @@ void ApplyOpenBindings(const std::vector<RawInputBinding>& bindings, Hd2InputSet
 
     if (!kb_mouse.empty()) {
         // Prefer keyboard primary entry if both keyboard and mouse are multi-bound, while keeping all candidates.
-        size_t primary_idx = 0;
-        for (size_t i = 0; i < kb_mouse.size(); ++i) {
-            if (kb_mouse[i].is_keyboard) {
-                primary_idx = i;
-                break;
-            }
-        }
-        out.open_key_vk = kb_mouse[primary_idx].vk;
-        out.open_key_behavior = kb_mouse[primary_idx].beh;
+        const auto keyboard = std::find_if(kb_mouse.begin(), kb_mouse.end(), [](const auto& b) {
+            return IsValidKeyboardBindVk(b.vk);
+        });
+        const auto& primary = keyboard == kb_mouse.end() ? kb_mouse.front() : *keyboard;
+        out.open_key_vk = primary.vk;
+        out.open_key_behavior = primary.behavior;
         out.open_key_from_file = true;
-        out.open_key_candidates_vk.clear();
-        out.open_behavior_candidates.clear();
-        for (const auto& c : kb_mouse) {
-            PushUnique(out.open_key_candidates_vk, c.vk);
-            PushUnique(out.open_behavior_candidates, c.beh);
-        }
+        out.open_bindings = std::move(kb_mouse);
     }
 
     if (gp_xbox != GamepadButton::None) {
@@ -1386,17 +1373,22 @@ Hd2ConfigMismatch ComputeHd2ConfigMismatch(const AppConfig& cfg, const Hd2UserSe
     if (hd2_settings.HasKeybindInfo()) {
         const auto& in = hd2_settings.input;
 
-        if (!MatchesAnyVk(cfg.open_key_vk, in.open_key_vk, in.open_key_candidates_vk)) {
-            m.open_key_mismatch = true;
-        }
-
-        if (!in.open_behavior_candidates.empty()) {
-            const bool beh_ok = std::find(in.open_behavior_candidates.begin(),
-                                          in.open_behavior_candidates.end(),
-                                          cfg.open_key_behavior) != in.open_behavior_candidates.end();
-            if (!beh_ok) m.open_behavior_mismatch = true;
-        } else if (cfg.open_key_behavior != in.open_key_behavior) {
-            m.open_behavior_mismatch = true;
+        if (in.open_bindings.empty()) {
+            m.open_key_mismatch = !VkEquivalent(cfg.open_key_vk, in.open_key_vk);
+            m.open_behavior_mismatch = cfg.open_key_behavior != in.open_key_behavior;
+        } else {
+            bool key_matches = false;
+            bool behavior_matches = false;
+            bool pair_matches = false;
+            for (const auto& binding : in.open_bindings) {
+                const bool same_key = VkEquivalent(cfg.open_key_vk, binding.vk);
+                const bool same_behavior = cfg.open_key_behavior == binding.behavior;
+                key_matches |= same_key;
+                behavior_matches |= same_behavior;
+                pair_matches |= same_key && same_behavior;
+            }
+            m.open_key_mismatch = !key_matches;
+            m.open_behavior_mismatch = key_matches ? !pair_matches : !behavior_matches;
         }
 
         std::array<UINT, 4> plugin_dirs{};

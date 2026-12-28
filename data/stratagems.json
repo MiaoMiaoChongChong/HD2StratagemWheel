@@ -1344,6 +1344,39 @@
       "cooldown": "480s",
       "wiki_image": "Sterilizer Stratagem Icon Background.svg",
       "source": "wiki"
+    },
+    {
+      "id": "buzzard_mini_nuke_strike",
+      "name_en": "Buzzard Mini-Nuke Strike",
+      "name_zh": "秃鹫 迷你核打击",
+      "code": "ULDDUU",
+      "color": "red",
+      "category": "Buzzard",
+      "cooldown": "45s",
+      "wiki_image": "Buzzard Mini-Nuke Strike Stratagem Icon Background.svg",
+      "source": "wiki"
+    },
+    {
+      "id": "buzzard_napalm_barrage",
+      "name_en": "Buzzard Napalm Barrage",
+      "name_zh": "秃鹫 凝固汽油弹火力网",
+      "code": "ULLRDD",
+      "color": "red",
+      "category": "Buzzard",
+      "cooldown": "45s",
+      "wiki_image": "Buzzard Napalm Barrage Stratagem Icon Background.svg",
+      "source": "wiki"
+    },
+    {
+      "id": "buzzard_rearm",
+      "name_en": "Buzzard Rearm",
+      "name_zh": "秃鹫 重新装填",
+      "code": "ULDRUU",
+      "color": "yellow",
+      "category": "Ship",
+      "cooldown": "300s",
+      "wiki_image": "Buzzard Rearm Stratagem Icon Background.svg",
+      "source": "wiki"
     }
   ]
 }

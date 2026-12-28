@@ -85,6 +85,19 @@ void TestUtf8AndConfig() {
     }
     CHECK(rename_dump_ok, "Renamed boundary Chinese profile serializes without throwing");
 
+    // A save sent immediately after a rename carries only the active form's fields.
+    auto form = hd2::ConfigToJson(cfg);
+    form.erase("profiles");
+    form["open_key_vk"] = 'X';
+    form["pin_mission_sectors"] = true;
+    CHECK(hd2::RenameProfile(cfg, id, "Renamed"), "Rename while a form draft is pending");
+    hd2::ConfigFromJson(form, cfg);
+    const auto profile = std::find_if(cfg.profiles.begin(), cfg.profiles.end(),
+                                      [&](const auto& p) { return p.id == id; });
+    CHECK(cfg.open_key_vk == 'X' && profile != cfg.profiles.end() && profile->name == "Renamed" &&
+              profile->pin_mission_sectors,
+          "Saving a draft keeps the latest profile name and applies the edited settings");
+
     // Corrupt config backup test
     const auto tmp_dir = std::filesystem::temp_directory_path() / L"hd2_test_cfg";
     std::error_code ec;
@@ -172,6 +185,12 @@ void TestDatabase(const std::filesystem::path& repo_root, hd2::StratagemDatabase
     check_yellow("activate_e_711_extraction_drill");
     check_yellow("dark_fluid_vessel");
     check_yellow("tactical_video_camera");
+    check_yellow("buzzard_rearm");
+    for (const auto* id : {"buzzard_mini_nuke_strike", "buzzard_napalm_barrage", "eagle_strafing_run"}) {
+        const auto* e = db.FindById(id);
+        CHECK(e && hd2::IsAirSupportStratagem(e->id, e->color) && !e->name_zh.empty(),
+              std::string("Seed DB includes localized air support: ") + id);
+    }
 
     // Verify LRUUU matches upload_data first
     {
@@ -231,6 +250,52 @@ void TestDatabase(const std::filesystem::path& repo_root, hd2::StratagemDatabase
         synced.PreserveCustomEntriesFrom(live);
         CHECK(synced.FindById("test_custom_stratagem") != nullptr,
               "PreserveCustomEntriesFrom retains mid-sync custom stratagem");
+    }
+
+    {
+        auto live = db;
+        const auto original_count = live.Entries().size();
+        hd2::StratagemEntry local{};
+        local.name_en = "Reinforce";
+        local.code = hd2::StringToCode("RRLR");
+        live.UpsertCustom(local);
+        const std::string custom_id = live.Entries().back().id;
+        const auto* wiki = live.FindById("reinforce");
+        CHECK(live.Entries().size() == original_count + 1 && custom_id != "reinforce" &&
+                  wiki && wiki->source == "wiki" && hd2::CodeToString(wiki->code) == "UDRLU",
+              "New custom entry with a Wiki name cannot replace Reinforce");
+        CHECK(live.DeleteCustom(custom_id) && live.FindById("reinforce") && !live.DeleteCustom("reinforce"),
+              "Deleting the same-name custom entry leaves Reinforce accessible");
+
+        local.name_en = "测试甲1";
+        live.UpsertCustom(local);
+        const std::string first_id = live.Entries().back().id;
+        local.name_en = "测试乙1";
+        local.source = "hud_discovered";
+        live.UpsertCustom(local);
+        const std::string second_id = live.Entries().back().id;
+        CHECK(first_id != second_id && live.FindById(first_id) && live.FindById(first_id)->name_en == "测试甲1" &&
+                  live.Entries().back().source == "hud_discovered",
+              "Different Chinese names with the same ASCII slug and code coexist");
+        local.id = second_id;
+        local.code = hd2::StringToCode("DRLU");
+        live.UpsertCustom(local);
+        CHECK(live.Entries().size() == original_count + 2 && live.FindById(second_id) &&
+                  live.FindById(second_id)->code == local.code,
+              "Explicit local ID edits the existing entry without changing its slot reference");
+        local.id = "reinforce";
+        live.UpsertCustom(local);
+        CHECK(live.FindById("reinforce") && live.FindById("reinforce")->source == "wiki" &&
+                  live.Entries().size() == original_count + 3,
+              "Explicit Wiki ID cannot overwrite a Wiki entry");
+
+        hd2::StratagemDatabase older;
+        older.UpsertCustom(local);
+        auto updated = db;
+        updated.PreserveCustomEntriesFrom(older);
+        CHECK(updated.Entries().size() == original_count + 1 && updated.FindById("reinforce") &&
+                  updated.FindById("reinforce")->source == "wiki" && updated.Entries().back().code == local.code,
+              "Merging legacy custom IDs that collide with a new Wiki row retains both entries");
     }
 }
 
@@ -390,9 +455,9 @@ Stratagem = {
         CHECK(in.open_key_from_file && in.open_key_vk == VK_CAPITAL &&
                   in.open_key_behavior == hd2::OpenKeyBehavior::Toggle,
               "Parsed CapsLock Toggle as primary open key");
-        CHECK(in.open_key_candidates_vk.size() == 2 &&
-                  in.open_key_candidates_vk[0] == VK_CAPITAL &&
-                  in.open_key_candidates_vk[1] == VK_XBUTTON1,
+        CHECK(in.open_bindings.size() == 2 &&
+                  in.open_bindings[0].vk == VK_CAPITAL &&
+                  in.open_bindings[1].vk == VK_XBUTTON1,
               "Retains multi-bound MouseButton4 candidate while ignoring MouseButtonLeft and Axis");
         CHECK(in.gamepad_open_from_file && in.gamepad_open_button == hd2::GamepadButton::RB &&
                   in.gamepad_open_behavior == hd2::OpenKeyBehavior::Toggle,
@@ -417,6 +482,18 @@ Stratagem = {
               "Multi-bound MouseButton4 Hold produces no false open-key mismatch");
         CHECK(mm.directions_mismatch && mm.hdr_mismatch,
               "Detects direction mismatch (Arrows vs Numpad) and HDR mismatch (GdiSafe vs hdr_enabled)");
+        auto crossed = app_cfg;
+        crossed.open_key_behavior = hd2::OpenKeyBehavior::Toggle;
+        const auto mouse_toggle = hd2::ComputeHd2ConfigMismatch(crossed, full);
+        CHECK(!mouse_toggle.open_key_mismatch && mouse_toggle.open_behavior_mismatch,
+              "MouseButton4 Toggle cannot borrow the CapsLock trigger");
+        crossed.open_key_vk = VK_CAPITAL;
+        CHECK(!hd2::ComputeHd2ConfigMismatch(crossed, full).open_behavior_mismatch,
+              "CapsLock Toggle matches its own binding");
+        crossed.open_key_behavior = hd2::OpenKeyBehavior::Hold;
+        const auto caps_hold = hd2::ComputeHd2ConfigMismatch(crossed, full);
+        CHECK(!caps_hold.open_key_mismatch && caps_hold.open_behavior_mismatch,
+              "CapsLock Hold cannot borrow the MouseButton4 trigger");
 
         CHECK(hd2::ApplyHd2SettingsToConfig(app_cfg, full, true, true, true),
               "ApplyHd2SettingsToConfig updates mismatched fields");
@@ -682,6 +759,23 @@ void TestGamepadAndWheelMath() {
     CHECK(tracker.SetVector(0.0f, 100.0f).sector == 2, "SetVector DOWN -> sector 2");
     CHECK(tracker.SetVector(-100.0f, 0.0f).sector == 3, "SetVector LEFT -> sector 3");
     CHECK(tracker.SetVector(0.0f, 0.0f).sector == -1, "SetVector center -> deadzone -1");
+
+    hd2::GamepadFlickRelease flick;
+    flick.OnCenter(tracker.Evaluate().sector, 50);
+    CHECK(flick.ReleaseSector(60) == -1, "Centered stick without a selection cannot commit");
+    tracker.Configure(0, 30.0f, 128.0f);
+    tracker.SetVector(0.0f, 100.0f);
+    tracker.Configure(4, 30.0f, 128.0f);
+    flick.OnCenter(tracker.Evaluate().sector, 320);
+    tracker.SetVector(0.0f, 0.0f);
+    CHECK(flick.ReleaseSector(340) == 2, "Steady aim during HUD load followed by 20ms neutral retains the visible sector");
+    flick.OnCenter(tracker.Evaluate().sector, 490);
+    CHECK(flick.ReleaseSector(500) == 2 && flick.ReleaseSector(501) == -1,
+          "Repeated neutral packets do not extend the inclusive 180ms release window");
+    flick.OnCenter(0, 600);
+    CHECK(flick.ReleaseSector(615) == 0, "Re-aiming starts a new release window for the latest sector");
+    flick = {};
+    CHECK(flick.ReleaseSector(620) == -1, "Closing or replacing the layout drops the old sector");
 
     // GamepadConfig JSON round-trip & clamping
     hd2::AppConfig cfg = hd2::DefaultConfig();
@@ -2698,8 +2792,7 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
     const auto hdr_011217 = dbg_dir / L"hud_20261224_011217_328_wgc_hdr_items4_blobs19.png";
     const auto hdr_011302 = dbg_dir / L"hud_20261224_011302_002_wgc_hdr_items3_blobs16.png";
     const auto hdr_005300 = dbg_dir / L"hud_20261224_005300_176_wgc_hdr_items5_blobs31.png";
-    if (std::filesystem::exists(hdr_011217, ec) && std::filesystem::exists(hdr_011302, ec) &&
-        std::filesystem::exists(wiki_dir, ec)) {
+    if (std::filesystem::exists(wiki_dir, ec)) {
         hd2::LoadoutRecognizer lrec;
         lrec.LoadWikiIconCache(cap, wiki_dir);
 
@@ -2727,7 +2820,7 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
         };
 
         // 011217: Inbound 00:06 (380mm) vs Cooldown 00:33 / 02:42 (120mm) / 07:00 (Supply Pack)
-        {
+        if (std::filesystem::exists(hdr_011217, ec)) {
             std::vector<hd2::HudCooldownCandidate> cands = {
                 make_cand("orbital_380mm_he_barrage", false, true, 0),
                 make_cand("orbital_120mm_he_barrage", false, true, 5),
@@ -2766,7 +2859,7 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
         }
 
         // 011302: 6 cooldown timers in a 10-row HUD with Resupply + 380mm + 120mm + Eagle Rearm + Supply Pack
-        {
+        if (std::filesystem::exists(hdr_011302, ec)) {
             std::vector<hd2::HudCooldownCandidate> cands = {
                 make_cand("resupply", false, false, 0),
                 make_cand("orbital_380mm_he_barrage", false, true, 0),
@@ -2814,6 +2907,41 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
             CHECK(has_timer(res, 7 * 60 + 12, hd2::HudRowTimerKind::Cooldown), "005300 reads 07:12");
             CHECK(has_timer(res, 7 * 60 + 21, hd2::HudRowTimerKind::Cooldown), "005300 reads 07:21");
             std::cout << "  005300 WGC HDR phase2 elapsed: " << res.elapsed_ms << " ms\n";
+        }
+
+        const auto aa_frame = dbg_dir / L"hud_20261227_215204_912_wgc_hdr_items2_blobs10.png";
+        if (std::filesystem::exists(aa_frame, ec)) {
+            std::vector<hd2::HudCooldownCandidate> cands = {
+                make_cand("di_2_shield_piercer", true, false, 0),
+                make_cand("b_1_supply_pack", true, false, 0),
+                make_cand("orbital_laser", false, true, 1),
+            };
+            for (const auto& entry : db.Entries()) {
+                if (!hd2::IsAirSupportStratagem(entry.id, entry.color)) continue;
+                auto cand = make_cand(entry.id, true, false, 0);
+                cand.air_defense_only = entry.id != "eagle_strafing_run";
+                cands.push_back(std::move(cand));
+            }
+            const auto res = run_sample(aa_frame, 3840, 2160, cands, {});
+            std::vector<std::string> blocked;
+            for (const auto& row : res.rows) {
+                if (row.kind == hd2::HudRowTimerKind::AirDefenseBlocked) {
+                    CHECK(row.seconds_remaining == -1 && row.matched_from_preload,
+                          "AA rows are verified without a timer or a prior ready frame");
+                    blocked.push_back(row.matched_stratagem_id);
+                }
+            }
+            const std::vector<std::string> expected = {
+                "buzzard_mini_nuke_strike", "buzzard_napalm_barrage", "eagle_strafing_run"};
+            CHECK(blocked == expected, "AA matches both dashed Buzzard icons and the solid Eagle icon using Wiki only");
+            CHECK(has_timer(res, 407, hd2::HudRowTimerKind::Cooldown) &&
+                      has_timer(res, 4, hd2::HudRowTimerKind::InboundOrActive),
+                  "AA status does not affect the adjacent 06:47 cooldown and 00:04 inbound timers");
+
+            const auto no_icons = run_sample(aa_frame, 3840, 2160, {hd2::HudCooldownCandidate{}}, {});
+            CHECK(std::none_of(no_icons.rows.begin(), no_icons.rows.end(), [](const auto& row) {
+                      return !row.matched_stratagem_id.empty();
+                  }), "AA text alone cannot create a sector without an icon match");
         }
     }
 
@@ -2945,6 +3073,38 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
         tracker.ApplyToWheelItems(eitems, db, 442000ULL);
         CHECK(eitems[0].cooldown_remaining_sec == 10 && eitems[0].cooldown_total_sec <= 20,
               "Short Eagle single-charge cooldown resets total_sec cleanly (not stuck at 120s rearm)");
+
+        hd2::HudCooldownObservation aa{};
+        aa.kind = hd2::HudRowTimerKind::AirDefenseBlocked;
+        aa.matched_stratagem_id = weagle.stratagem_id;
+        aa.matched_from_preload = true;
+        const auto added = tracker.OnHudCooldownObservations({aa}, db, 443000, 443020);
+        CHECK(added.size() == 1 && added.front() == weagle.stratagem_id,
+              "A verified AA observation promotes an unpinned aircraft");
+        tracker.OnHudReadyItems({w120}, {200.0f}, g, {weagle, w120}, db, 443500);
+        CHECK(!tracker.ApplyToWheelItems(eitems, db, 443500) &&
+                  eitems[0].cooldown_kind == hd2::CooldownStateKind::AirDefenseBlocked &&
+                  eitems[0].cooldown_remaining_sec == -1 && eitems[0].cooldown_total_sec == 0 &&
+                  eitems[0].cooldown_progress == 0.0f && hd2::IsWheelItemBlockedByCooldown(eitems[0]),
+              "AA replaces the old clock, stays blocked, and never seeds a fallback countdown");
+        CHECK(tracker.HasFreshAirDefenseBlock(weagle.stratagem_id, 445000) &&
+                  !tracker.HasFreshAirDefenseBlock(weagle.stratagem_id, 445001),
+              "An old AA observation cannot indefinitely suppress a direct hotkey");
+        tracker.OnHudCooldownObservations({obs_short}, db, 446000, 446010);
+        CHECK(tracker.ApplyToWheelItems(eitems, db, 447000) && eitems[0].cooldown_remaining_sec == 11,
+              "A real countdown can replace an AA block");
+        tracker.OnHudCooldownObservations({aa}, db, 448000, 448010);
+        tracker.OnHudReadyItems({ready_eagle}, {245.0f}, g, {ready_eagle}, db, 449000);
+        CHECK(tracker.OnHudCooldownObservations({aa}, db, 448000, 449050).empty() &&
+                  !tracker.HasFreshAirDefenseBlock(weagle.stratagem_id, 449050) &&
+                  tracker.FindEntry(weagle.stratagem_id)->kind == hd2::CooldownStateKind::Ready,
+              "Ready arrows immediately clear AA even when a previous scan replies late");
+        for (const auto* id : {"eagle_rearm", "buzzard_rearm", "orbital_120mm_he_barrage", "resupply"}) {
+            aa.matched_stratagem_id = id;
+            CHECK(tracker.OnHudCooldownObservations({aa}, db, 450000, 450000).empty() &&
+                      !tracker.HasFreshAirDefenseBlock(id, 450000),
+                  std::string("Never apply an AA block to ") + id);
+        }
     }
 }
 

@@ -837,6 +837,10 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                             cd_lbl = is_en ? L"ACTIVE" : L"部署中";
                             lbl_fmt = (n >= 9) ? font_cd_timer_compact_.Get() : badge_fmt;
                         }
+                    } else if (item.cooldown_kind == CooldownStateKind::AirDefenseBlocked) {
+                        cd_lbl = is_en ? L"AA" : L"防空";
+                        br_fill_->SetColor(D2D1::ColorF(1.00f, 0.56f, 0.32f, 0.98f * alpha));
+                        cd_lbl_br = br_fill_.Get();
                     } else if (item.cooldown_kind == CooldownStateKind::Depleted) {
                         cd_lbl = is_en ? L"EMPTY" : L"已耗尽";
                     } else {
@@ -1064,6 +1068,11 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                     cd_sub = is_en ? L"Awaiting Cooldown" : L"等待进入冷却";
                     br_fill_->SetColor(D2D1::ColorF(0.32f, 0.90f, 1.00f, 0.96f * alpha));
                     msg_br = br_fill_.Get();
+                } else if (sel.cooldown_kind == CooldownStateKind::AirDefenseBlocked) {
+                    cd_msg = is_en ? L"Blocked by anti-air" : L"被防空系统阻拦";
+                    cd_sub = is_en ? L"Leave the AA zone" : L"脱离防空范围后可用";
+                    br_fill_->SetColor(D2D1::ColorF(1.00f, 0.56f, 0.32f, 0.98f * alpha));
+                    msg_br = br_fill_.Get();
                 } else if (sel.cooldown_kind == CooldownStateKind::Depleted) {
                     cd_msg = is_en ? L"Uses Depleted" : L"次数已耗尽";
                     cd_sub = is_en ? L"Unavailable" : L"本局不可用";
@@ -1076,7 +1085,7 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
                                D2D1::RectF(cx - 84.0f, cy - 4.0f, cx + 84.0f, cy + 28.0f), msg_br,
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 if (is_scanning) {
-                    cd_sub = is_en ? L"Cached · Scanning" : L"缓存冷却 · 识别中";
+                    cd_sub = is_en ? L"Cached · Scanning" : L"缓存状态 · 识别中";
                     br_sync_->SetColor(make_sync_color(0.95f * alpha));
                     sub_br = br_sync_.Get();
                 } else if (is_update_pending) {

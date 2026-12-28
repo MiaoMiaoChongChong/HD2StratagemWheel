@@ -156,6 +156,57 @@ bool SampleAndNormalizePatch(const std::vector<float>& img, int ww, int wh,
     return true;
 }
 
+// Three 16x16 stroke masks from the Chinese HUD status 被防空系统阻拦.
+// Verify both 防空 and the final 拦 so a short activation label cannot match.
+bool MatchesAirDefenseStatus(const std::vector<float>& cmin, int ww, int wh,
+                             float col0_x0, float cy, float ha) {
+    static const auto glyphs = [] {
+        constexpr uint16_t masks[3][16] = {
+            {0x0020, 0xfc70, 0xcc30, 0xcfff, 0xd8c0, 0xd8c0, 0xd0c0, 0xd8fe,
+             0xd8c6, 0xccc6, 0xcc86, 0xcc86, 0xfd86, 0xfb06, 0xc704, 0xc67c},
+            {0x0100, 0x0180, 0xffff, 0xc003, 0xc003, 0x4e73, 0x1c1c, 0x700e,
+             0x4002, 0x3ffc, 0x7ffc, 0x0180, 0x0180, 0x0180, 0x0180, 0xffff},
+            {0x2004, 0x3186, 0x30cc, 0x3018, 0xffff, 0x33fe, 0x3000, 0x3000,
+             0x3c00, 0xf1fe, 0xa1fe, 0x3000, 0x3000, 0x3000, 0x3000, 0xe7ff},
+        };
+        std::array<std::array<float, 16 * 16>, 3> templates{};
+        for (size_t i = 0; i < templates.size(); ++i) {
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    templates[i][y * 16 + x] = static_cast<float>((masks[i][y] >> (15 - x)) & 1);
+                }
+            }
+            NormalizeZeroMeanUnitNorm(templates[i]);
+        }
+        return templates;
+    }();
+
+    // The text moves with the arrow grid. Allow for subpixel alignment and
+    // accumulated pitch error at the far end of the seven-character label.
+    constexpr float centers[] = {1.72f, 2.92f, 7.72f};
+    const float side = ha * (16.0f / 15.0f);
+    float total = 0.0f;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        float best = 0.0f;
+        const int x_steps = i == 2 ? 3 : 2;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -x_steps; dx <= x_steps; ++dx) {
+                const float x = col0_x0 + (centers[i] + dx * 0.08f) * ha - side * 0.5f;
+                const float y = cy + (dy * 0.08f - 0.06f) * ha - side * 0.5f;
+                std::array<float, 16 * 16> patch;
+                float contrast = 0.0f;
+                if (SampleAndNormalizePatch<16, 16>(cmin, ww, wh, x, y, side, side, patch, contrast) &&
+                    contrast >= 24.0f && NormalizeZeroMeanUnitNorm(patch)) {
+                    best = std::max(best, DotN(patch, glyphs[i]));
+                }
+            }
+        }
+        if (best < 0.42f) return false;
+        total += best;
+    }
+    return total >= 3.0f * 0.54f;
+}
+
 }  // namespace
 
 HudCooldownReader::HudCooldownReader() {
@@ -756,6 +807,9 @@ HudCooldownScanResult HudCooldownReader::Analyze(
             } else {
                 kind = (top_sat >= bot_sat + 4.0f) ? HudRowTimerKind::Cooldown : HudRowTimerKind::InboundOrActive;
             }
+        } else if (stat_contrast >= 32.0f &&
+                   MatchesAirDefenseStatus(scratch_cmin_, ww, wh, col0_x0_work, ps.cy, ha_work)) {
+            kind = HudRowTimerKind::AirDefenseBlocked;
         } else {
             // No MM:SS timer detected on this non-ready row:
             // - Dimmed name + desaturated icon => Depleted (e.g. 0/3 Orbital Laser / 不可用)
@@ -790,12 +844,15 @@ HudCooldownScanResult HudCooldownReader::Analyze(
                 static_cast<float>(icon_side), static_cast<float>(icon_side),
                 obs.icon_feat16);
 
-            // Build 3x3 shift-tolerant features at 0.97x scale once per candidate row (fast, covers 7-10 row layouts).
+            // A blocked aircraft shows its full, unwiped icon. Sample the original
+            // floating-point grid, as rounding to a timer crop loses the thin wing markings.
+            const bool aa = kind == HudRowTimerKind::AirDefenseBlocked;
             const float fside = static_cast<float>(icon_side);
-            const float s = fside * 0.97f;
-            const float icx = static_cast<float>(icon_x0) + fside * 0.5f;
-            const float icy = static_cast<float>(icon_y0) + fside * 0.5f;
-            const float shifts[3] = {-0.06f * fside, 0.0f, +0.06f * fside};
+            const float s = aa ? ha_roi * 2.88f : fside * 0.97f;
+            const float icx = aa ? first_arrow_x0_roi - ha_roi * 2.97f : icon_x0 + fside * 0.5f;
+            const float icy = aa ? ps.cy * ds - ha_roi * 0.79f : icon_y0 + fside * 0.5f;
+            const float shift = (aa ? 0.02f : 0.06f) * fside;
+            const float shifts[3] = {-shift, 0.0f, shift};
             for (float dy : shifts) {
                 for (float dx : shifts) {
                     if (rsf.count < static_cast<int>(rsf.feats.size()) &&
@@ -853,8 +910,11 @@ HudCooldownScanResult HudCooldownReader::Analyze(
         for (size_t ri = 0; ri < R; ++ri) {
             const auto& row = res.rows[ri];
             const auto& rsf = row_shift_feats[ri];
+            const bool blocked_by_aa = row.kind == HudRowTimerKind::AirDefenseBlocked;
             for (size_t ci = 0; ci < C; ++ci) {
                 const auto& cand = candidates[ci];
+                if (cand.air_defense_only && !blocked_by_aa) continue;
+                if (blocked_by_aa && !IsAirSupportStratagem(cand.stratagem_id, cand.color)) continue;
 
                 // Hard color guard: if top icon border color is clearly visible and contradicts candidate color, reject.
                 if (row.top_border_color != StratagemColor::Unknown &&
@@ -875,6 +935,13 @@ HudCooldownScanResult HudCooldownReader::Analyze(
                     }
                 }
                 icon_scores[ri][ci] = best_isim;
+
+                // A previous slot is insufficient evidence for an AA block. This also
+                // handles dashed free-mission icons whose border color is unknown.
+                if (blocked_by_aa) {
+                    if (best_isim >= 0.72f) total_scores[ri][ci] = best_isim;
+                    continue;
+                }
 
                 // Preloaded-only (unpinned) candidates MUST pass strict icon verification & be an actual timer row
                 // (never hallucinate a ghost sector if player manually swapped loadout without F8/F9!).
@@ -970,19 +1037,20 @@ HudCooldownScanResult HudCooldownReader::Analyze(
         for (const auto& p : pairs) {
             if (row_used[p.ri] || cand_used[p.ci]) continue;
             const auto& cand = candidates[p.ci];
+            const bool blocked_by_aa = res.rows[p.ri].kind == HudRowTimerKind::AirDefenseBlocked;
 
             // Compute margin over best remaining competing candidate for the same row.
             float second_tot = -10.0f;
             float second_isim = -1.0f;
             for (size_t cj = 0; cj < C; ++cj) {
-                if (cj == p.ci || cand_used[cj]) continue;
+                if (cj == p.ci || (!blocked_by_aa && cand_used[cj])) continue;
                 if (total_scores[p.ri][cj] > second_tot) second_tot = total_scores[p.ri][cj];
                 if (icon_scores[p.ri][cj] > second_isim) second_isim = icon_scores[p.ri][cj];
             }
             const float margin = (second_tot > -5.0f) ? (p.tot - second_tot) : 1.0f;
             const float imargin = (second_isim > -0.5f) ? (p.isim - second_isim) : 1.0f;
 
-            if (cand.is_preloaded_only) {
+            if (cand.is_preloaded_only || blocked_by_aa) {
                 if (imargin < 0.10f) continue;
             } else if (!p.anchored && margin < 0.06f) {
                 // Ambiguous unanchored row (e.g. identical 120mm vs 380mm icons without anchor): skip safely!
@@ -1065,17 +1133,15 @@ void StratagemCooldownTracker::OnHudReadyItems(const std::vector<WheelItem>& liv
     // 2. Any stratagem visible with ready arrows immediately resets to Ready (calibrated to 0!).
     for (const auto& it : live_items) {
         if (it.stratagem_id.empty() || it.unknown_new) continue;
-        auto eit = entries_.find(it.stratagem_id);
-        if (eit != entries_.end()) {
-            // If it was just called < 1.2s ago (player might still be opening/closing wheel before throw),
-            // preserve called_tick_ms briefly; otherwise clear cleanly to Ready (resetting total_sec so
-            // an earlier long Eagle Rearm never skews a subsequent short single-charge or Inbound progress arc).
-            eit->second.kind = CooldownStateKind::Ready;
-            eit->second.end_tick_ms = 0;
-            eit->second.total_sec = 0;
-            eit->second.pending_jump_sec = -1;
-            eit->second.pending_jump_tick_ms = 0;
-        }
+        // Record even the first ready observation. An older phase-2 reply must
+        // never re-lock a newly available aircraft or restore an old rearm timer.
+        auto& e = entries_[it.stratagem_id];
+        e.kind = CooldownStateKind::Ready;
+        e.last_calibrated_tick_ms = now_ms;
+        e.end_tick_ms = 0;
+        e.total_sec = 0;
+        e.pending_jump_sec = -1;
+        e.pending_jump_tick_ms = 0;
     }
 
     // 3. For pinned stratagems now marked on_cooldown that have no active calibrated/inbound/depleted entry yet,
@@ -1086,7 +1152,8 @@ void StratagemCooldownTracker::OnHudReadyItems(const std::vector<WheelItem>& liv
         auto& e = entries_[p.stratagem_id];
         if (e.kind == CooldownStateKind::CooldownCalibrated ||
             e.kind == CooldownStateKind::InboundOrActive ||
-            e.kind == CooldownStateKind::Depleted) {
+            e.kind == CooldownStateKind::Depleted ||
+            e.kind == CooldownStateKind::AirDefenseBlocked) {
             continue;
         }
         if (e.kind == CooldownStateKind::CooldownEstimated && e.end_tick_ms > now_ms) {
@@ -1120,14 +1187,18 @@ std::vector<std::string> StratagemCooldownTracker::OnHudCooldownObservations(
     for (const auto& obs : observations) {
         if (obs.matched_stratagem_id.empty() || obs.matched_stratagem_id == "reinforce") continue;
         const std::string& id = obs.matched_stratagem_id;
+        const auto* dbe = db.FindById(id);
+        if (obs.kind == HudRowTimerKind::AirDefenseBlocked &&
+            (!dbe || !IsAirSupportStratagem(id, dbe->color))) continue;
         auto& e = entries_[id];
+        if (ref_tick < e.last_calibrated_tick_ms) continue;
 
-        int base_cd = 0;
-        if (const auto* dbe = db.FindById(id)) {
-            base_cd = ParseCooldownSeconds(dbe->cooldown);
-        }
-
-        if (obs.kind == HudRowTimerKind::Cooldown && obs.seconds_remaining >= 0) {
+        if (obs.kind == HudRowTimerKind::AirDefenseBlocked) {
+            e = {};
+            e.kind = CooldownStateKind::AirDefenseBlocked;
+            e.last_calibrated_tick_ms = ref_tick;
+        } else if (obs.kind == HudRowTimerKind::Cooldown && obs.seconds_remaining >= 0) {
+            const int base_cd = dbe ? ParseCooldownSeconds(dbe->cooldown) : 0;
             const int obs_sec = obs.seconds_remaining;
             const bool very_crisp = (obs.min_digit_score >= 0.85f && obs.min_digit_margin >= 0.22f);
 
@@ -1266,10 +1337,8 @@ bool StratagemCooldownTracker::ApplyToWheelItems(std::vector<WheelItem>& items,
                 it.cooldown_remaining_sec = -1;
                 it.cooldown_progress = 1.0f;
             }
-        } else if (e.kind == CooldownStateKind::Depleted) {
-            it.cooldown_kind = CooldownStateKind::Depleted;
-            it.cooldown_remaining_sec = -1;
-            it.cooldown_progress = 0.0f;
+        } else if (e.kind == CooldownStateKind::Depleted || e.kind == CooldownStateKind::AirDefenseBlocked) {
+            it.cooldown_kind = e.kind;
         }
     }
     return any_ticking;
@@ -1278,6 +1347,13 @@ bool StratagemCooldownTracker::ApplyToWheelItems(std::vector<WheelItem>& items,
 const StratagemCooldownTracker::Entry* StratagemCooldownTracker::FindEntry(const std::string& stratagem_id) const {
     const auto it = entries_.find(stratagem_id);
     return (it != entries_.end()) ? &it->second : nullptr;
+}
+
+bool StratagemCooldownTracker::HasFreshAirDefenseBlock(const std::string& stratagem_id, uint64_t now_ms) const {
+    // Direct hotkeys do not open the HUD for a new scan. Only act on recent evidence.
+    const auto* entry = FindEntry(stratagem_id);
+    return entry && entry->kind == CooldownStateKind::AirDefenseBlocked &&
+           now_ms >= entry->last_calibrated_tick_ms && now_ms - entry->last_calibrated_tick_ms <= 2000ULL;
 }
 
 }  // namespace hd2

@@ -31,7 +31,10 @@ function saveConfig() {
   c.gamepad = collectGamepadForm();
 
   pendingForceSync = true;
-  postNative({ type: "save_config", config: c });
+  // Profile names are managed by the native profile commands. A quick Save can
+  // otherwise send an old name back before the rename reply reaches the form.
+  const { profiles, ...formConfig } = c;
+  postNative({ type: "save_config", config: formConfig });
 }
 
 
@@ -101,6 +104,11 @@ if (window.chrome && window.chrome.webview) {
         renderConfigForm();
         renderSlots();
       } else {
+        if (msg.config && state.config && msg.config.active_profile_id === state.config.active_profile_id &&
+            Array.isArray(msg.config.profiles)) {
+          state.config.profiles = msg.config.profiles;
+          renderProfiles();
+        }
         if (synced46) renderSlots();
         renderAutoEquip();
         refreshHotkeyConflicts();

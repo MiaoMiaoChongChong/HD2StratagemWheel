@@ -302,6 +302,7 @@ enum class CooldownStateKind : uint8_t {
     CooldownCalibrated = 3, // HUD MM:SS calibrated exact countdown
     CooldownEstimated = 4,  // Fallback estimate from stratagems.json cooldown
     Depleted = 5,           // Exhausted uses (e.g. 0/3 Orbital Laser / 0/2 Exosuit)
+    AirDefenseBlocked = 6,  // Aircraft denied by enemy AA, with no cooldown timer
 };
 
 inline int ParseCooldownSeconds(std::string_view s) noexcept {
@@ -860,6 +861,25 @@ struct WheelMathResult {
     float radius = 0.0f;
     float angle_rad = 0.0f;
     int sector = -1;
+};
+
+// XInput only reports changes. Snapshot the visible sector just before
+// centering, even if the HUD finished loading while the stick was held still.
+class GamepadFlickRelease {
+public:
+    void OnCenter(int previous_sector, uint64_t now_ms) {
+        if (previous_sector < 0) return;
+        last_sector_ = previous_sector;
+        centered_at_ = now_ms;
+    }
+
+    int ReleaseSector(uint64_t now_ms) const {
+        return now_ms - centered_at_ <= 180 ? last_sector_ : -1;
+    }
+
+private:
+    int last_sector_ = -1;
+    uint64_t centered_at_ = 0;
 };
 
 class RadialWheelTracker {

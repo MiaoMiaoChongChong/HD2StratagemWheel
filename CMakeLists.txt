@@ -69,11 +69,12 @@ target_link_libraries(HD2StratagemWheel PRIVATE
     bcrypt
 )
 
-# Copy ui/ and data/ next to the built executable so build/HD2StratagemWheel.exe runs standalone.
+# Refresh the UI on relink, but seed the writable runtime database only on first use.
 add_custom_command(TARGET HD2StratagemWheel POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/ui" "$<TARGET_FILE_DIR:HD2StratagemWheel>/ui"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:HD2StratagemWheel>/data"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/data/stratagems.json" "$<TARGET_FILE_DIR:HD2StratagemWheel>/data/stratagems.json"
+    COMMAND ${CMAKE_COMMAND} "-DDATA_DIR=$<TARGET_FILE_DIR:HD2StratagemWheel>/data"
+            -P "${CMAKE_SOURCE_DIR}/cmake/SeedStratagems.cmake"
+    VERBATIM
 )
 
 add_executable(HD2RegressionTests

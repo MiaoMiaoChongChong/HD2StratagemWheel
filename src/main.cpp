@@ -191,9 +191,7 @@ public:
     bool aim_mmb_suppressed = false;
     bool gp_aim_lt_held = false;
     bool wheel_opened_by_gamepad = false;
-    float gp_last_valid_vx = 0.0f;
-    float gp_last_valid_vy = 0.0f;
-    uint64_t gp_last_valid_stick_tick = 0;
+    hd2::GamepadFlickRelease gp_flick;
     bool pending_hud_refresh = false;
     bool fast_settle_retry_pending = false;
     bool hud_scan_in_flight = false;
@@ -848,6 +846,7 @@ public:
                 last_disruptor_scan_tick = 0;
             }
 
+            const uint64_t frame_tick = resp.capture_start_tick ? resp.capture_start_tick : now;
             if (cfg.pin_mission_sectors && !in_disruptor) {
                 // Detect if MergePinnedMissionItems resets the mission pin list (new mission loadout / idle timeout)
                 // so cooldown timers and relative HUD slot memory reset in lockstep.
@@ -878,7 +877,7 @@ public:
                     }
                 }
                 cooldown_tracker.OnHudReadyItems(live_items_copy, resp.rec.item_row_cys, resp.rec.grid,
-                                                 mission_pinned_items, db, now);
+                                                 mission_pinned_items, db, frame_tick);
                 cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
             } else if (cfg.pin_mission_sectors && in_disruptor && !mission_pinned_items.empty()) {
                 // Under Cognitive Disruptor, overlay fresh scrambled codes onto canonical pinned sectors
@@ -886,7 +885,7 @@ public:
                 const auto live_items_copy = resp.rec.items;
                 cached_hud_items = hd2::BuildDisruptorPinnedWheelItems(mission_pinned_items, live_items_copy);
                 cooldown_tracker.OnHudReadyItems(live_items_copy, resp.rec.item_row_cys, resp.rec.grid,
-                                                 mission_pinned_items, db, now);
+                                                 mission_pinned_items, db, frame_tick);
                 cooldown_tracker.ApplyToWheelItems(cached_hud_items, db, now);
             } else {
                 cached_hud_items = std::move(resp.rec.items);
@@ -919,6 +918,7 @@ public:
 
                 if (decision == hd2::WheelLiveSyncDecision::ApplyAndSync ||
                     decision == hd2::WheelLiveSyncDecision::ApplyInPlaceAndSync) {
+                    if (!same_layout) gp_flick = {};
                     active_items = cached_hud_items;
                     active_items_are_disruptor = in_disruptor;
                     if (decision == hd2::WheelLiveSyncDecision::ApplyAndSync) {
@@ -1059,7 +1059,8 @@ public:
             c.feats = feats.feats;
         };
 
-        auto add_candidate = [&](const std::string& id, hd2::StratagemColor color, bool preloaded_only) {
+        auto add_candidate = [&](const std::string& id, hd2::StratagemColor color, bool preloaded_only,
+                                 bool air_defense_only = false) {
             if (id.empty() || id == "reinforce") return;
             for (const auto& existing : *cands) {
                 if (existing.stratagem_id == id) return;
@@ -1068,6 +1069,7 @@ public:
             c.stratagem_id = id;
             c.color = color;
             c.is_preloaded_only = preloaded_only;
+            c.air_defense_only = air_defense_only;
             if (const auto* dbe = db.FindById(id)) {
                 c.base_cooldown_sec = hd2::ParseCooldownSeconds(dbe->cooldown);
                 if (c.color == hd2::StratagemColor::Unknown) c.color = dbe->color;
@@ -1102,6 +1104,13 @@ public:
             if (lid.empty()) continue;
             if (const auto* dbe = db.FindById(lid)) {
                 add_candidate(dbe->id, dbe->color, true);
+            }
+        }
+        // Free mission aircraft can be blocked before their first ready scan.
+        // Keep pinned/loadout candidates above eligible for ordinary timers too.
+        for (const auto& entry : db.Entries()) {
+            if (hd2::IsAirSupportStratagem(entry.id, entry.color)) {
+                add_candidate(entry.id, entry.color, true, true);
             }
         }
         return cands;
@@ -1436,7 +1445,7 @@ public:
     void FinishHudCooldownScanOnMainThread() {
         std::deque<hd2::HudCooldownScanResponse> resps = scan_service.DrainCooldownResponses();
         const uint64_t now = GetTickCount64();
-        if (!cfg.pin_mission_sectors) {
+        if (!cfg.pin_mission_sectors || cfg.wheel_source_mode != hd2::WheelSourceMode::DynamicHud) {
             return;
         }
         const bool in_disruptor = disruptor_state.IsStickyActive(now) ||
@@ -1451,14 +1460,16 @@ public:
                 cd_resp.result.rows, db, cd_resp.capture_start_tick, now);
 
             int matched_cnt = 0;
+            bool confirmed_aa = false;
             for (const auto& r : cd_resp.result.rows) {
                 if (r.matched_stratagem_id.empty()) continue;
+                const auto* entry = cooldown_tracker.FindEntry(r.matched_stratagem_id);
+                if (!entry || entry->kind == hd2::CooldownStateKind::Ready ||
+                    entry->last_calibrated_tick_ms > cd_resp.capture_start_tick) continue;
                 ++matched_cnt;
-                // Even if Phase 1 found 0 ready rows (all-cooldown screen), sync on_cooldown=true
-                // for any pinned stratagem Phase 2 confirmed as Cooldown / InboundOrActive / Depleted.
-                if (r.kind == hd2::HudRowTimerKind::Cooldown ||
-                    r.kind == hd2::HudRowTimerKind::InboundOrActive ||
-                    r.kind == hd2::HudRowTimerKind::Depleted) {
+                // Phase 2 can confirm an unavailable row even when no ready arrows were visible.
+                if (r.kind != hd2::HudRowTimerKind::None) {
+                    if (r.kind == hd2::HudRowTimerKind::AirDefenseBlocked) confirmed_aa = true;
                     auto mark_cd = [&](std::vector<hd2::WheelItem>& vec) {
                         for (auto& it : vec) {
                             if (it.stratagem_id == r.matched_stratagem_id && !hd2::IsCooldownExemptStratagem(it)) {
@@ -1483,7 +1494,17 @@ public:
                 AppendDiskLog(diag);
             }
 
-            // Promote verified preloaded loadout_slots stratagems into mission_pinned_items (never ghosts!).
+            // No MM:SS expiry is available for AA. Recheck while this wheel is held
+            // and let the usual phase-1 ready arrows unlock the same sectors.
+            if (confirmed_aa && wheel_active && !wheel_preview_mode && !in_disruptor &&
+                cd_resp.from_wheel_open && cd_resp.wheel_session_id == wheel_session_id &&
+                !pending_hud_refresh && !hud_scan_in_flight) {
+                pending_hud_refresh = true;
+                fast_settle_retry_pending = false;
+                next_hud_scan_tp = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            }
+
+            // Promote verified preloads and blocked mission aircraft into the pinned layout.
             for (const auto& promo_id : promoted) {
                 if (mission_pinned_items.size() >= 12) break;
                 const bool exists = std::any_of(
@@ -1532,7 +1553,10 @@ public:
                         if (ins != cached_hud_items.end() && ins->stratagem_id == "reinforce") ++ins;
                         cached_hud_items.insert(ins, std::move(item));
                     } else {
-                        cached_hud_items.push_back(std::move(item));
+                        // Keep the same order as the next scan when a contextual
+                        // yellow command (e.g. Rearm) follows the pinned block.
+                        const size_t index = std::min(mission_pinned_items.size() - 1, cached_hud_items.size());
+                        cached_hud_items.insert(cached_hud_items.begin() + index, std::move(item));
                     }
                     cached_hud_tick = now;
                 }
@@ -1549,6 +1573,7 @@ public:
             if (layout_changed) {
                 const bool user_already_aiming = !active_items.empty() && (tracker.Evaluate().sector >= 0);
                 if (!user_already_aiming) {
+                    gp_flick = {};
                     active_items = cached_hud_items;
                     tracker.Configure(static_cast<int>(active_items.size()),
                                       cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
@@ -1566,6 +1591,7 @@ public:
                 RenderWheel();
             }
         }
+        if (settings_wnd.IsVisible()) PushStatusToUi();
     }
 
     void ResetMissionPins() {
@@ -1603,7 +1629,7 @@ public:
         }
         tracker.Configure(static_cast<int>(active_items.size()),
                           cfg.wheel_deadzone_px, cfg.wheel_max_radius_px);
-        gp_last_valid_stick_tick = 0;
+        gp_flick = {};
         deferred_live_update = false;
         wheel_sync_state = hd2::WheelSyncState::Synced;
         sync_pulse_start_tick = now;
@@ -1881,9 +1907,7 @@ public:
         wheel_preview_mode = false;
         wheel_active = true;
         wheel_opened_by_gamepad = by_gamepad;
-        gp_last_valid_vx = 0.0f;
-        gp_last_valid_vy = 0.0f;
-        gp_last_valid_stick_tick = 0;
+        gp_flick = {};
         wheel_hidden_for_scan = false;
         ++wheel_session_id;
         scan_service.SetActiveWheelSession(wheel_session_id);
@@ -1967,12 +1991,8 @@ public:
         const uint64_t closed_session = wheel_session_id;
         const uint64_t held_ms = (wheel_opened_tick > 0) ? (now - wheel_opened_tick) : 0;
         hd2::WheelMathResult math = tracker.Evaluate();
-        // Gamepad flick-release grace (180ms): if the player flicked the stick and relaxed thumb right
-        // before releasing LB, honor their flicked sector instead of accidentally cancelling!
-        if (was_gamepad && commit && math.sector < 0 &&
-            gp_last_valid_stick_tick > 0 && (now - gp_last_valid_stick_tick) <= 180u) {
-            tracker.SetVector(gp_last_valid_vx, gp_last_valid_vy);
-            math = tracker.Evaluate();
+        if (was_gamepad && commit && math.sector < 0) {
+            math.sector = gp_flick.ReleaseSector(now);
         }
         const bool valid_sel = commit && !was_preview &&
                                math.sector >= 0 && math.sector < static_cast<int>(active_items.size()) &&
@@ -1994,7 +2014,7 @@ public:
         sync_pulse_start_tick = 0;
         sync_items_changed = false;
         deferred_live_update = false;
-        gp_last_valid_stick_tick = 0;
+        gp_flick = {};
         wheel_hidden_for_scan = false;
         pending_hud_refresh = false;
         fast_settle_retry_pending = false;
@@ -2183,6 +2203,20 @@ public:
         }
     }
 
+    bool BlockRecentAirDefenseHotkey(HWND fg, const std::string& id, const std::string& name, uint64_t now) {
+        if (cfg.wheel_source_mode != hd2::WheelSourceMode::DynamicHud || !cfg.pin_mission_sectors ||
+            !cooldown_tracker.HasFreshAirDefenseBlock(id, now)) return false;
+        hd2::StatusBannerState bs{};
+        bs.tone = hd2::StatusBannerTone::Warning;
+        bs.title = TrW(L"被防空系统阻拦", L"Blocked by enemy anti-air");
+        bs.detail = hd2::Utf8ToWide(name);
+        status_banner_is_disruptor_defer = false;
+        status_banner.Show(fg, bs);
+        status_banner_hide_tick = now + 1800u;
+        UpdateTimerCadence();
+        return true;
+    }
+
     void FireDirectCustomSlot(int slot_idx) {
         if (slot_idx < 0 || slot_idx >= 6) return;
         if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
@@ -2196,6 +2230,7 @@ public:
 
         const uint64_t now = GetTickCount64();
         const std::string strat_name = e->DisplayName(cfg.language);
+        if (BlockRecentAirDefenseHotkey(fg, e->id, strat_name, now)) return;
         std::vector<hd2::Direction> code_to_fire = e->code;
         bool fired_scrambled = false;
 
@@ -2243,6 +2278,7 @@ public:
 
         const uint64_t now = GetTickCount64();
         const std::string name = IsEn() ? last_called_name_en : last_called_name_zh;
+        if (BlockRecentAirDefenseHotkey(fg, last_called_id, name, now)) return;
         std::vector<hd2::Direction> code_to_fire;
         bool fired_scrambled = false;
 
@@ -3351,6 +3387,7 @@ public:
                 {"unknown_new", it.unknown_new},
                 {"scrambled_live", it.scrambled_live},
                 {"on_cooldown", it.on_cooldown},
+                {"air_defense_blocked", it.cooldown_kind == hd2::CooldownStateKind::AirDefenseBlocked},
                 {"min_score", it.min_arrow_score},
                 {"icon_source", IconSourceForId(it.stratagem_id)},
             });
@@ -4983,20 +5020,18 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         if (!app.wheel_active || app.wheel_preview_mode || !app.wheel_opened_by_gamepad) return;
         const float max_r = app.tracker.MaxRadius();
         const float mag = std::hypot(nx, ny);
+        const uint64_t now = GetTickCount64();
         if (mag > 0.01f) {
             // Map stick magnitude past its analog deadzone directly outside the wheel's pixel deadzone!
             const float eff_r = app.cfg.wheel_deadzone_px + 6.0f +
                                 mag * std::max(8.0f, max_r - app.cfg.wheel_deadzone_px - 6.0f);
-            const float svx = (nx / mag) * eff_r;
-            const float svy = (ny / mag) * eff_r;
-            app.tracker.SetVector(svx, svy);
-            app.gp_last_valid_vx = svx;
-            app.gp_last_valid_vy = svy;
-            app.gp_last_valid_stick_tick = GetTickCount64();
+            app.gp_flick = {};
+            app.tracker.SetVector((nx / mag) * eff_r, (ny / mag) * eff_r);
         } else {
-            app.tracker.SetVector(0.0f, 0.0f);
+            app.gp_flick.OnCenter(app.tracker.Evaluate().sector, now);
+            app.tracker.Reset();
         }
-        app.ApplyDeferredLiveUpdateIfCentered(GetTickCount64());
+        app.ApplyDeferredLiveUpdateIfCentered(now);
         app.dirty_render = true;
     };
     gcb.on_confirm_button = [&]() {

@@ -171,14 +171,15 @@ function renderOverview() {
     hudBox.innerHTML = state.last_hud_items.map((it, idx) => `
       <div class="hud-chip" style="${it.on_cooldown ? "opacity:0.48;" : ""}">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="badge c-${escapeHtml(it.color)}">#${idx + 1} ${escapeHtml(it.on_cooldown ? d.hudTagCooldown : (it.unknown_new ? d.hudTagNew : d.hudTagVerified))}</span>
-          <span style="font-size:11px;color:var(--muted)">${escapeHtml(d.hudConfidence(Math.round((it.min_score || 0) * 100)))}</span>
+          <span class="badge c-${escapeHtml(it.color)}">#${idx + 1} ${escapeHtml(it.air_defense_blocked ? d.hudTagAirDefense :
+            it.on_cooldown ? d.hudTagCooldown : it.unknown_new ? d.hudTagNew : d.hudTagVerified)}</span>
+          ${it.air_defense_blocked ? "" : `<span style="font-size:11px;color:var(--muted)">${escapeHtml(d.hudConfidence(Math.round((it.min_score || 0) * 100)))}</span>`}
         </div>
         <div class="hud-chip-body">
           ${renderStratagemIconHtml(it, "strat-icon-hud", stratagemName(it))}
           <div class="hud-chip-meta">
             <div style="font-weight:700;margin-bottom:3px;word-break:break-word;">${escapeHtml(stratagemName(it))}</div>
-            <div class="arrows">${escapeHtml(codeToArrows(it.code))}</div>
+            ${it.air_defense_blocked ? "" : `<div class="arrows">${escapeHtml(codeToArrows(it.code))}</div>`}
           </div>
         </div>
       </div>`).join("");

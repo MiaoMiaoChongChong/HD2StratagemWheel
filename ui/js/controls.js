@@ -564,7 +564,6 @@ function renameActiveProfile() {
     return;
   }
   resetDeleteProfileArm();
-  pendingForceSync = true;
   postNative({ type: "rename_profile", id: state.config.active_profile_id, name });
   inp.value = "";
 }

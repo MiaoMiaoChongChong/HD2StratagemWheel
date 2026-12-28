@@ -17,7 +17,13 @@ enum class HudRowTimerKind : uint8_t {
     Cooldown = 1,        // Confirmed true cooldown (MM:SS + dimmed name / cooldown icon profile)
     InboundOrActive = 2, // Arriving / activating / barrage firing (bright name, e.g. 抵达倒计时 / 正在启动)
     Depleted = 3,        // Exhausted uses (no timer, dimmed name + desaturated dimmed icon, e.g. 不可用)
+    AirDefenseBlocked = 4, // 被防空系统阻拦
 };
+
+inline bool IsAirSupportStratagem(std::string_view id, StratagemColor color) noexcept {
+    // Rearm commands belong to the yellow ship group, not to the affected strikes.
+    return color == StratagemColor::Red && (id.starts_with("eagle_") || id.starts_with("buzzard_"));
+}
 
 struct HudCooldownObservation {
     float row_cy_work = 0.0f;           // Working-res Y center
@@ -45,7 +51,8 @@ struct HudCooldownCandidate {
     int base_cooldown_sec = 0;
     bool has_last_hud_slot = false;
     int last_hud_slot = 0;
-    bool is_preloaded_only = false;  // From cfg.loadout_slots (not yet pinned); requires stricter icon verification
+    bool is_preloaded_only = false;  // Not yet pinned, requires stricter icon verification
+    bool air_defense_only = false;   // Unlisted aircraft may appear as free mission stratagems
     int feat_count = 0;
     std::array<std::array<float, 16 * 16>, 2> feats{};
 };
@@ -168,9 +175,8 @@ public:
                          uint64_t now_ms);
 
     // Phase 2 update (runs asynchronously right after Phase 1 on the same frame):
-    // - Applies calibrated MM:SS timers, InboundOrActive, or Depleted states with anti-glitch guards.
-    // - Returns any verified preloaded stratagem IDs (matched from cfg.loadout_slots) that should be
-    //   promoted into mission_pinned_items.
+    // - Applies calibrated MM:SS timers and non-timed states with anti-glitch guards.
+    // - Returns newly verified stratagem IDs that should be promoted into mission_pinned_items.
     std::vector<std::string> OnHudCooldownObservations(const std::vector<HudCooldownObservation>& observations,
                                                        const StratagemDatabase& db,
                                                        uint64_t capture_tick_ms,
@@ -184,6 +190,7 @@ public:
 
     const std::unordered_map<std::string, int>& KnownHudSlots() const { return known_hud_slots_; }
     const Entry* FindEntry(const std::string& stratagem_id) const;
+    bool HasFreshAirDefenseBlock(const std::string& stratagem_id, uint64_t now_ms) const;
 
 private:
     std::unordered_map<std::string, Entry> entries_;

@@ -699,6 +699,7 @@ void HudScanService::HudWorkerLoop() {
                                 case HudRowTimerKind::Cooldown:        return "cooldown";
                                 case HudRowTimerKind::InboundOrActive: return "inbound_or_active";
                                 case HudRowTimerKind::Depleted:        return "depleted";
+                                case HudRowTimerKind::AirDefenseBlocked: return "air_defense_blocked";
                                 default:                               return "none";
                             }
                         };
