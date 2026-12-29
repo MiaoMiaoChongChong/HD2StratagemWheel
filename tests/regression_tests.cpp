@@ -1273,6 +1273,61 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
           "DeleteLoadoutPreset refuses to delete the last remaining preset");
 }
 
+void TestOpenKeyHold() {
+    using Release = hd2::OpenKeyHold::Release;
+    hd2::OpenKeyHold hold;
+    auto start_press = [&]() {
+        CHECK(hold.Press(), "A fresh physical press starts a new wheel");
+        const auto press = hold.Generation();
+        hold.Arm(press);
+        return press;
+    };
+
+    // Both release-to-call and a click followed immediately by UP reach this state.
+    const auto first = start_press();
+    CHECK(!hold.Press(), "Key repeat preserves the armed press");
+    CHECK(hold.Lift(true) == Release::DeferToWheel && hold.WheelHeld(),
+          "Release before enqueue keeps the menu open until the selection is resolved");
+    CHECK(hold.TransferToMacro(first) == first && first != 0, "Worker inherits the deferred release");
+    CHECK(hold.Finish(first) && !hold.Engaged() && !hold.Finish(first), "Worker owes exactly one UP");
+
+    const auto click = start_press();
+    CHECK(hold.TransferToMacro(click) == click && !hold.Press(), "Click protects the still-held key");
+    CHECK(hold.Lift(false) == Release::DeferToMacro && hold.Finish(click),
+          "Release during playback is deferred even after the wheel closes");
+    const auto held = start_press();
+    CHECK(hold.TransferToMacro(held) == held && !hold.Finish(held) && hold.Engaged(),
+          "The player can hold the key beyond playback");
+    CHECK(hold.Lift(true) == Release::Pass, "Physical UP after playback passes through");
+
+    const auto old = start_press();
+    hold.Lift(true);
+    hold.TransferToMacro(old);
+    const auto next = start_press();
+    CHECK(!hold.Finish(old) && !hold.TransferToMacro(old) && hold.Engaged(),
+          "Old cleanup and stale confirmation cannot claim a new physical press");
+    CHECK(hold.Lift(true) == Release::DeferToWheel && !hold.Finish(old) && hold.WheelHeld(),
+          "Old worker cannot release a newly committed wheel");
+    CHECK(hold.TransferToMacro(next) == next && !hold.Finish(old) && hold.Finish(next),
+          "Only the second job can release its own held menu");
+
+    start_press();
+    CHECK(hold.Lift(true) == Release::DeferToWheel && hold.Finish(0) && !hold.Engaged(),
+          "Cancelling in the deadzone returns a deferred UP");
+    start_press();
+    CHECK(!hold.Finish(0) && hold.Lift(true) == Release::Pass, "Cancelling before lift disarms the guard");
+    const auto expired = start_press();
+    CHECK(hold.Lift(false) == Release::Pass && !hold.TransferToMacro(expired),
+          "Expired guard falls back to reopening the menu");
+    CHECK(hold.Press() && hold.Lift(true) == Release::Pass, "Unarmed toggle passes through");
+    CHECK(hold.BeginSyntheticHold() && hold.WheelHeld(), "Disruptor pre-open can be transferred");
+    const auto synthetic = hold.TransferToMacro(hold.Generation());
+    CHECK(synthetic && hold.Reset() && !hold.Finish(synthetic) && !hold.Engaged(),
+          "Focus reset releases a synthetic hold once and invalidates pending cleanup");
+    CHECK(hd2::AppConfig{}.key_hold_ms == 30 && hd2::AppConfig{}.key_gap_ms == 30,
+          "Wheel defaults remain 30 ms for press and gap");
+}
+
 void TestMouseOpenKeySupport() {
     std::cout << "--- TestMouseOpenKeySupport ---\n";
     CHECK(hd2::IsBindableMouseButtonVk(VK_MBUTTON), "VK_MBUTTON is bindable mouse open key");
@@ -3394,6 +3449,7 @@ int main(int argc, char** argv) {
     TestSvgRasterizer();
     TestGamepadAndWheelMath();
     TestLoadoutAutoEquipLocator(db);
+    TestOpenKeyHold();
     TestMouseOpenKeySupport();
     TestUpdater(repo);
     TestLowRiskReliabilityFixes();

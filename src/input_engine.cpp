@@ -228,6 +228,84 @@ bool QueryProcessImagePathNt(DWORD pid, std::wstring& out_path) {
 
 }  // namespace
 
+bool OpenKeyHold::Press() noexcept {
+    uint64_t state = state_.load();
+    for (;;) {
+        const auto phase = state & kPhaseMask;
+        if (phase == Down || phase == Armed || phase == MacroDown) return false;  // typematic repeat
+        const auto next = (state & ~kPhaseMask) + kGenerationStep;
+        if (state_.compare_exchange_weak(state, next | Down)) return true;
+    }
+}
+
+uint64_t OpenKeyHold::Generation() const noexcept {
+    return state_.load() & ~kPhaseMask;
+}
+
+void OpenKeyHold::Arm(uint64_t generation) noexcept {
+    auto expected = generation | Down;
+    state_.compare_exchange_strong(expected, generation | Armed);
+}
+
+OpenKeyHold::Release OpenKeyHold::Lift(bool defer_for_wheel) noexcept {
+    uint64_t state = state_.load();
+    for (;;) {
+        const auto phase = state & kPhaseMask;
+        if (phase != Down && phase != Armed && phase != MacroDown) return Release::NoEdge;
+        const bool macro = phase == MacroDown;
+        const bool wheel = phase == Armed && defer_for_wheel;
+        const auto next = macro ? MacroReleased : (wheel ? WheelReleased : Idle);
+        if (state_.compare_exchange_weak(state, (state & ~kPhaseMask) | next)) {
+            if (macro) return Release::DeferToMacro;
+            return wheel ? Release::DeferToWheel : Release::Pass;
+        }
+    }
+}
+
+bool OpenKeyHold::BeginSyntheticHold() noexcept {
+    uint64_t state = state_.load();
+    return (state & kPhaseMask) == Idle &&
+           state_.compare_exchange_strong(state, (state + kGenerationStep) | WheelReleased);
+}
+
+bool OpenKeyHold::WheelHeld() const noexcept {
+    return (state_.load() & kPhaseMask) == WheelReleased;
+}
+
+bool OpenKeyHold::Engaged() const noexcept {
+    return (state_.load() & kPhaseMask) != Idle;
+}
+
+uint64_t OpenKeyHold::TransferToMacro(uint64_t generation) noexcept {
+    uint64_t state = state_.load();
+    for (;;) {
+        const auto phase = state & kPhaseMask;
+        if ((state & ~kPhaseMask) != generation || (phase != Armed && phase != WheelReleased)) return 0;
+        const auto next = phase == Armed ? MacroDown : MacroReleased;
+        if (state_.compare_exchange_weak(state, generation | next)) return generation;
+    }
+}
+
+bool OpenKeyHold::Finish(uint64_t token) noexcept {
+    uint64_t state = state_.load();
+    for (;;) {
+        const auto phase = state & kPhaseMask;
+        const auto generation = state & ~kPhaseMask;
+        if (token == 0) {
+            if (phase != WheelReleased && phase != Armed) return false;
+        } else if (generation != token || (phase != MacroDown && phase != MacroReleased)) {
+            return false;
+        }
+        const auto next = (phase == MacroDown || phase == Armed) ? Down : Idle;
+        if (state_.compare_exchange_weak(state, generation | next)) return next == Idle;
+    }
+}
+
+bool OpenKeyHold::Reset() noexcept {
+    const auto phase = state_.fetch_and(~kPhaseMask) & kPhaseMask;
+    return phase == WheelReleased || phase == MacroReleased;
+}
+
 InputEngine::~InputEngine() {
     Shutdown();
 }
@@ -344,7 +422,7 @@ void InputEngine::Shutdown() {
     SetLoadoutPickerGate(false, 0);
     SetAutoEquipCancelGate(false, 0, 0);
     SetDisruptorCancelGate(false, false, 0);
-    ReleaseDisruptorDeferHold(true);
+    wheel_hold_deadline_ms_.store(0);
 
     // 1. Stop & join the dedicated hook thread FIRST so both LL hooks are unhooked cleanly
     //    before tearing down worker state or destroying msg_hwnd_.
@@ -366,7 +444,6 @@ void InputEngine::Shutdown() {
         worker_thread_.join();
     }
 
-    hold_guard_state_.store(0, std::memory_order_release);
     swallowed_custom_confirm_vk_.store(0, std::memory_order_release);
     swallowed_custom_confirm_tick_ms_.store(0, std::memory_order_release);
     swallowed_mouse_confirm_btn_.store(0, std::memory_order_release);
@@ -417,8 +494,9 @@ void InputEngine::ApplyConfig(const AppConfig& cfg) {
         (cfg.open_key_vk != 0 && cfg.open_key_vk != VK_LBUTTON && cfg.open_key_vk != VK_RBUTTON)
             ? cfg.open_key_vk
             : VK_LCONTROL;
-    if (open_key_vk_.exchange(next_open_vk, std::memory_order_acq_rel) != next_open_vk) {
-        open_key_down_.store(false, std::memory_order_release);
+    if (open_key_vk_.load() != next_open_vk) {
+        ResetOpenKey();
+        open_key_vk_.store(next_open_vk);
         last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
     }
     if (loadout_scan_vk_.exchange(cfg.loadout_scan_hotkey_vk, std::memory_order_acq_rel) != cfg.loadout_scan_hotkey_vk) {
@@ -447,8 +525,7 @@ void InputEngine::ApplyConfig(const AppConfig& cfg) {
 
 void InputEngine::ResetTransientKeyStates() {
     SetDisruptorCancelGate(false, false, 0);
-    ReleaseDisruptorDeferHold(true);
-    open_key_down_.store(false, std::memory_order_release);
+    ResetOpenKey();
     loadout_key_down_.store(false, std::memory_order_release);
     loadout_equip_down_.store(false, std::memory_order_release);
     crosshair_key_down_.store(false, std::memory_order_release);
@@ -511,52 +588,68 @@ void InputEngine::SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up, u
     }
 }
 
-void InputEngine::SetDisruptorDeferHoldGuard(bool active, uint64_t max_duration_ms) {
-    if (active) {
-        const uint64_t clamped = std::min<uint64_t>(max_duration_ms, 5000u);
-        disruptor_defer_hold_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
-        disruptor_defer_hold_guard_.store(true, std::memory_order_release);
-    } else {
-        disruptor_defer_hold_guard_.store(false, std::memory_order_release);
-        disruptor_defer_hold_deadline_ms_.store(0, std::memory_order_release);
-    }
+void InputEngine::SetWheelHoldGuard(bool active) {
+    // Expire the guard if the UI stalls. Disarming must preserve a release
+    // already held by the hook until the main thread handles its message.
+    wheel_hold_deadline_ms_.store(active ? GetTickCount64() + 1200 : 0);
+    if (active) open_hold_.Arm(wheel_press_);
 }
 
-bool InputEngine::HasDisruptorHeldOpenKey() const {
-    return disruptor_hold_swallowed_up_.load(std::memory_order_acquire);
+bool InputEngine::HasHeldOpenKey() const {
+    return open_hold_.WheelHeld();
 }
 
-bool InputEngine::TransferDisruptorHoldToMacroGuard() {
-    SetDisruptorDeferHoldGuard(false, 0);
-    if (disruptor_hold_swallowed_up_.exchange(false, std::memory_order_acq_rel)) {
-        hold_guard_state_.fetch_or(kHoldGuardActive | kHoldGuardSwallowedUp, std::memory_order_acq_rel);
-        return true;
-    }
-    return false;
+uint64_t InputEngine::TransferWheelHoldToMacro() {
+    const auto token = open_hold_.TransferToMacro(wheel_press_);
+    wheel_hold_deadline_ms_.store(0);
+    return token;
 }
 
 bool InputEngine::BeginSyntheticDisruptorHoldDown(UINT open_vk) {
+    if (!open_hold_.BeginSyntheticHold()) return false;
+    wheel_press_ = open_hold_.Generation();
     DWORD gle = 0;
     const HardwareScanKey hk =
         IsBindableMouseButtonVk(open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(open_vk);
-    if (!SendOpenKey(open_vk, hk, false, gle)) {
-        return false;
-    }
-    disruptor_hold_swallowed_up_.store(true, std::memory_order_release);
-    return true;
+    if (SendOpenKey(open_vk, hk, false, gle)) return true;
+    open_hold_.Finish(0);
+    return false;
 }
 
-void InputEngine::ReleaseDisruptorDeferHold(bool send_key_up_if_released) {
-    SetDisruptorDeferHoldGuard(false, 0);
-    if (disruptor_hold_swallowed_up_.exchange(false, std::memory_order_acq_rel)) {
-        if (send_key_up_if_released && !open_key_down_.load(std::memory_order_acquire)) {
-            DWORD ignored = 0;
-            const UINT open_vk = open_key_vk_.load(std::memory_order_relaxed);
-            const HardwareScanKey hk =
-                IsBindableMouseButtonVk(open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(open_vk);
-            SendOpenKey(open_vk, hk, true, ignored);
+void InputEngine::ReleaseOpenKeyIfIdle(UINT open_vk) {
+    if (open_vk == open_key_vk_.load() && open_hold_.Engaged()) return;
+    DWORD ignored = 0;
+    const HardwareScanKey hk =
+        IsBindableMouseButtonVk(open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(open_vk);
+    SendOpenKey(open_vk, hk, true, ignored);
+}
+
+void InputEngine::ResetOpenKey() {
+    wheel_hold_deadline_ms_.store(0);
+    if (open_hold_.Reset()) ReleaseOpenKeyIfIdle(open_key_vk_.load());
+}
+
+void InputEngine::ReleaseWheelHold() {
+    wheel_hold_deadline_ms_.store(0);
+    if (open_hold_.Finish(0)) ReleaseOpenKeyIfIdle(open_key_vk_.load());
+}
+
+bool InputEngine::HandleOpenKeyEdge(bool down) {
+    if (down) {
+        if (open_hold_.Press()) {
+            PostMessageW(msg_hwnd_, kWmOpenKey, 1, static_cast<LPARAM>(open_hold_.Generation()));
         }
+        return false;
     }
+    const bool armed = GetTickCount64() < wheel_hold_deadline_ms_.exchange(0);
+    const auto release = open_hold_.Lift(armed);
+    if (release == OpenKeyHold::Release::NoEdge) return false;
+    if (release == OpenKeyHold::Release::DeferToMacro) return true;
+    if (!PostMessageW(msg_hwnd_, kWmOpenKey, 0, 0)) {
+        open_hold_.Finish(0);
+        return false;
+    }
+    return release == OpenKeyHold::Release::DeferToWheel;
 }
 
 void InputEngine::SetDisruptorCancelGate(bool active, bool allow_rmb, uint64_t max_duration_ms) {
@@ -580,37 +673,23 @@ bool InputEngine::ShouldAcceptMacroJob(const MacroJob& job) noexcept {
 
 void InputEngine::EnqueueMacro(MacroJob job) {
     if (!ShouldAcceptMacroJob(job)) return;
-    const bool next_use_hold_guard =
-        (job.open_action == MacroOpenAction::NoneMenuAlreadyOpen) && job.guard_open_key_release;
-    bool dropped_guard_job = false;
-    UINT dropped_open_vk = 0;
+    job.queued_tick = GetTickCount64();
+    MacroJob dropped;
     {
         std::lock_guard<std::mutex> lk(job_mtx_);
-        // Drop stale queued jobs if user rapidly double-triggered; keep at most 1 pending job.
-        while (!job_queue_.empty()) {
-            const auto& old_job = job_queue_.front();
-            if (old_job.open_action == MacroOpenAction::NoneMenuAlreadyOpen &&
-                old_job.guard_open_key_release) {
-                dropped_guard_job = true;
-                dropped_open_vk = old_job.open_key_vk;
-            }
+        // Keep only the latest pending call. The running job owns its own hold token.
+        if (!job_queue_.empty()) {
+            dropped = std::move(job_queue_.front());
             job_queue_.pop();
-        }
-        if (next_use_hold_guard) {
-            // Pre-arm HoldGuard immediately at enqueue time so an ultra-fast physical release
-            // during the 5-25ms worker wakeup window never leaks to the game and cuts off the macro.
-            hold_guard_state_.fetch_or(kHoldGuardActive, std::memory_order_acq_rel);
         }
         job_queue_.push(std::move(job));
     }
-    if (dropped_guard_job && !next_use_hold_guard) {
-        const uint32_t prev_st = hold_guard_state_.exchange(0, std::memory_order_acq_rel);
-        if ((prev_st & kHoldGuardSwallowedUp) != 0 && !open_key_down_.load(std::memory_order_acquire)) {
-            DWORD ignored = 0;
-            const HardwareScanKey hk =
-                IsBindableMouseButtonVk(dropped_open_vk) ? HardwareScanKey{} : VkToHardwareScanKey(dropped_open_vk);
-            SendOpenKey(dropped_open_vk, hk, true, ignored);
-        }
+    if (dropped.hold_token && open_hold_.Finish(dropped.hold_token)) {
+        ReleaseOpenKeyIfIdle(dropped.open_key_vk);
+    }
+    if (dropped.queued_tick && cb_.on_macro_done) {
+        cb_.on_macro_done(false, ERROR_CANCELLED, dropped.label + " ABORT(superseded) session=" +
+                          std::to_string(dropped.wheel_session));
     }
     job_cv_.notify_one();
 }
@@ -622,7 +701,10 @@ LRESULT CALLBACK InputEngine::MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             if (self) self->HandleRawInput(reinterpret_cast<HRAWINPUT>(lp));
             return 0;
         case kWmOpenKey:
-            if (self && self->cb_.on_open_key_edge) self->cb_.on_open_key_edge(wp != 0);
+            if (self && self->cb_.on_open_key_edge) {
+                if (wp) self->wheel_press_ = static_cast<uint64_t>(lp);
+                self->cb_.on_open_key_edge(wp != 0);
+            }
             return 0;
         case kWmWheelConfirm:
             if (self && self->cb_.on_wheel_confirm_trigger) {
@@ -760,10 +842,12 @@ void InputEngine::HandleRawInput(HRAWINPUT hraw) {
         if (DecodeRawMouseOpenFlags(bf, open_vk, raw_open_down, raw_open_up)) {
             const uint64_t ll_open_tick = last_ll_mouse_open_tick_ms_.load(std::memory_order_acquire);
             if (!WithinMs(now, ll_open_tick, kLlRawOpenDedupMs)) {
-                if (raw_open_down && !open_key_down_.exchange(true, std::memory_order_acq_rel)) {
+                if (raw_open_down && open_hold_.Press()) {
+                    wheel_press_ = open_hold_.Generation();
                     if (cb_.on_open_key_edge) cb_.on_open_key_edge(true);
                 }
-                if (raw_open_up && open_key_down_.exchange(false, std::memory_order_acq_rel)) {
+                // Raw input observes an UP that already reached the game.
+                if (raw_open_up && open_hold_.Lift(false) == OpenKeyHold::Release::Pass) {
                     if (cb_.on_open_key_edge) cb_.on_open_key_edge(false);
                 }
             }
@@ -873,41 +957,10 @@ LRESULT CALLBACK InputEngine::LowLevelMouseProc(int code, WPARAM wp, LPARAM lp) 
                     }
                 }
 
-                // Open-wheel key bound to mouse button (MMB / X1 / X2) — normally never swallowed so game
-                // opens/closes its list naturally; ONLY defer an early physical UP while a Hold+Click-Confirm
-                // macro is mid-sequence so releasing the side button right after clicking doesn't cut it off.
                 const UINT open_vk = self->open_key_vk_.load(std::memory_order_relaxed);
                 if (IsBindableMouseButtonVk(open_vk) && btn_vk == open_vk) {
                     self->last_ll_mouse_open_tick_ms_.store(GetTickCount64(), std::memory_order_release);
-                    if (is_down) {
-                        self->hold_guard_state_.fetch_and(~kHoldGuardSwallowedUp, std::memory_order_acq_rel);
-                        self->disruptor_defer_hold_guard_.store(false, std::memory_order_release);
-                        self->disruptor_hold_swallowed_up_.store(false, std::memory_order_release);
-                        if (!self->open_key_down_.exchange(true, std::memory_order_acq_rel)) {
-                            PostMessageW(self->msg_hwnd_, kWmOpenKey, 1, 0);
-                        }
-                    } else if (is_up) {
-                        const bool was_down = self->open_key_down_.exchange(false, std::memory_order_acq_rel);
-                        uint32_t st = self->hold_guard_state_.load(std::memory_order_acquire);
-                        while ((st & kHoldGuardActive) != 0) {
-                            if (self->hold_guard_state_.compare_exchange_weak(
-                                    st, st | kHoldGuardSwallowedUp,
-                                    std::memory_order_acq_rel, std::memory_order_acquire)) {
-                                return 1;
-                            }
-                        }
-                        if (was_down &&
-                            self->disruptor_defer_hold_guard_.load(std::memory_order_acquire) &&
-                            GetTickCount64() < self->disruptor_defer_hold_deadline_ms_.load(std::memory_order_acquire) &&
-                            self->disruptor_defer_hold_guard_.exchange(false, std::memory_order_acq_rel)) {
-                            self->disruptor_hold_swallowed_up_.store(true, std::memory_order_release);
-                            PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
-                            return 1;
-                        }
-                        if (was_down) {
-                            PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
-                        }
-                    }
+                    if (self->HandleOpenKeyEdge(is_down)) return 1;
                 } else if (is_down && self->wheel_gate_active_.load(std::memory_order_acquire)) {
                     // Surgical swallow ONLY for the configured wheel-confirm mouse button while wheel is open.
                     const uint64_t now = GetTickCount64();
@@ -1033,41 +1086,8 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                 }
             }
 
-            // Open-wheel key (e.g. Left Ctrl) — normally never swallowed so game opens/closes its list naturally;
-            // ONLY defer an early physical KEYUP while a Hold+Click-Confirm macro is mid-sequence so releasing Ctrl
-            // right after clicking doesn't cut off the stratagem input (WorkerLoop always sends the matching KEYUP!).
             if (MatchesVk(vk, self->open_key_vk_.load(std::memory_order_relaxed))) {
-                if (is_down) {
-                    // If the player physically presses open_key DOWN while hold-guard is active,
-                    // clear any deferred synthetic KEYUP so HoldGuardCleanup never interrupts a new wheel open.
-                    self->hold_guard_state_.fetch_and(~kHoldGuardSwallowedUp, std::memory_order_acq_rel);
-                    self->disruptor_defer_hold_guard_.store(false, std::memory_order_release);
-                    self->disruptor_hold_swallowed_up_.store(false, std::memory_order_release);
-                    if (!self->open_key_down_.exchange(true, std::memory_order_acq_rel)) {
-                        PostMessageW(self->msg_hwnd_, kWmOpenKey, 1, 0);
-                    }
-                } else if (is_up) {
-                    const bool was_down = self->open_key_down_.exchange(false, std::memory_order_acq_rel);
-                    uint32_t st = self->hold_guard_state_.load(std::memory_order_acquire);
-                    while ((st & kHoldGuardActive) != 0) {
-                        if (self->hold_guard_state_.compare_exchange_weak(
-                                st, st | kHoldGuardSwallowedUp,
-                                std::memory_order_acq_rel, std::memory_order_acquire)) {
-                            return 1;
-                        }
-                    }
-                    if (was_down &&
-                        self->disruptor_defer_hold_guard_.load(std::memory_order_acquire) &&
-                        GetTickCount64() < self->disruptor_defer_hold_deadline_ms_.load(std::memory_order_acquire) &&
-                        self->disruptor_defer_hold_guard_.exchange(false, std::memory_order_acq_rel)) {
-                        self->disruptor_hold_swallowed_up_.store(true, std::memory_order_release);
-                        PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
-                        return 1;
-                    }
-                    if (was_down) {
-                        PostMessageW(self->msg_hwnd_, kWmOpenKey, 0, 0);
-                    }
-                }
+                if (self->HandleOpenKeyEdge(is_down)) return 1;
             } else if (is_down &&
                        self->wheel_gate_active_.load(std::memory_order_acquire) &&
                        static_cast<TriggerMode>(self->wheel_trigger_mode_.load(std::memory_order_relaxed)) == TriggerMode::CustomKey &&
@@ -1279,55 +1299,10 @@ void InputEngine::WorkerLoop() {
             return !job.only_in_game || IsForegroundHelldivers2();
         };
 
-        auto ensure_release = [&]() {
-            if (open_key_pressed_by_us) {
-                DWORD ignored = 0;
-                SendOpenKey(job.open_key_vk, open_hk, true, ignored);
-                open_key_pressed_by_us = false;
-            }
-        };
-
-        const bool use_hold_guard =
-            (job.open_action == MacroOpenAction::NoneMenuAlreadyOpen) && job.guard_open_key_release;
-
+        const uint64_t queued_ms = GetTickCount64() - job.queued_tick;
+        size_t sent_count = 0;
+        const char* release_status = "none";
         {
-            if (use_hold_guard) {
-                // Preserve any kHoldGuardSwallowedUp bit already set after EnqueueMacro pre-armed the guard.
-                hold_guard_state_.fetch_or(kHoldGuardActive, std::memory_order_acq_rel);
-            }
-
-            struct HoldGuardCleanup {
-                bool active = false;
-                std::atomic<uint32_t>& state;
-                std::atomic<bool>& open_key_down;
-                UINT open_vk = VK_LCONTROL;
-                const HardwareScanKey& hk;
-                HANDLE timer;
-                HANDLE stop_ev;
-                int gap_ms;
-                ~HoldGuardCleanup() {
-                    if (!active) return;
-                    bool waited = false;
-                    if ((state.load(std::memory_order_acquire) & kHoldGuardSwallowedUp) != 0) {
-                        PreciseWaitMs(timer, stop_ev, gap_ms);
-                        waited = true;
-                    }
-                    const uint32_t final_st = state.exchange(0, std::memory_order_acq_rel);
-                    if ((final_st & kHoldGuardSwallowedUp) != 0) {
-                        if (!waited && gap_ms > 0) {
-                            PreciseWaitMs(timer, stop_ev, gap_ms);
-                        }
-                        if (!open_key_down.load(std::memory_order_acquire)) {
-                            DWORD ignored = 0;
-                            SendOpenKey(open_vk, hk, true, ignored);
-                        }
-                    }
-                }
-            } hold_guard_cleanup{
-                use_hold_guard, hold_guard_state_, open_key_down_,
-                job.open_key_vk, open_hk, wait_timer, stop_event_, job.key_gap_ms
-            };
-
             if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) {
                 if (job.pre_open_delay_ms > 0) {
                     if (!PreciseWaitMs(wait_timer, stop_event_, job.pre_open_delay_ms)) {
@@ -1466,6 +1441,7 @@ void InputEngine::WorkerLoop() {
                         all_directions_sent = false;
                         break;
                     }
+                    ++sent_count;
                     if (!hold_ok) {
                         ok = false;
                         aborted_stop = true;
@@ -1483,11 +1459,17 @@ void InputEngine::WorkerLoop() {
                 }
             }
 
-            if (open_key_pressed_by_us) {
-                if (ok) {
-                    PreciseWaitMs(wait_timer, stop_event_, job.key_gap_ms);
+            if (open_key_pressed_by_us || job.hold_token) {
+                if (ok) PreciseWaitMs(wait_timer, stop_event_, job.key_gap_ms);
+                const bool owes_up = open_key_pressed_by_us || open_hold_.Finish(job.hold_token);
+                if (!owes_up || (job.open_key_vk == open_key_vk_.load() && open_hold_.Engaged())) {
+                    release_status = "preserved";
+                } else if (SendOpenKey(job.open_key_vk, open_hk, true, gle)) {
+                    release_status = "sent";
+                } else {
+                    ok = false;
+                    release_status = "failed";
                 }
-                ensure_release();
             } else if (toggle_menu_opened_by_us && !all_directions_sent) {
                 // Close the toggle-mode stratagem menu cleanly if direction playback aborted early
                 // while Helldivers 2 is still foreground (never tap into another app after Alt-Tab).
@@ -1544,8 +1526,16 @@ void InputEngine::WorkerLoop() {
             } else {
                 status_str = "FAIL gle=" + std::to_string(gle);
             }
+            const char* menu = "already-open";
+            if (job.hold_token) menu = "extended";
+            else if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) menu = "hold";
+            else if (job.open_action == MacroOpenAction::TapToggleOpenKey) menu = "toggle";
             payload.info = job.label + " [" + CodeToString(job.code) + "] " + status_str +
-                           " (" + std::to_string(static_cast<int>(elapsed_ms)) + "ms)";
+                           " session=" + std::to_string(job.wheel_session) + " menu=" + menu +
+                           " sent=" + std::to_string(sent_count) + "/" + std::to_string(job.code.size()) +
+                           " hold=" + std::to_string(job.key_hold_ms) + "ms gap=" + std::to_string(job.key_gap_ms) +
+                           "ms queue=" + std::to_string(queued_ms) + "ms elapsed=" +
+                           std::to_string(static_cast<int>(elapsed_ms)) + "ms key_up=" + release_status;
             {
                 std::lock_guard<std::mutex> lk(done_mtx_);
                 done_queue_.push(std::move(payload));

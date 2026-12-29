@@ -35,6 +35,30 @@ enum class AutoEquipUserCancelReason : uint8_t {
     RightClick = 3,
 };
 
+// Each physical press owns a separate hold. A worker finishing an earlier call
+// must never release a new press, even if its UP has already been deferred too.
+class OpenKeyHold {
+public:
+    enum class Release { NoEdge, Pass, DeferToWheel, DeferToMacro };
+    bool Press() noexcept;
+    uint64_t Generation() const noexcept;
+    void Arm(uint64_t generation) noexcept;
+    Release Lift(bool defer_for_wheel) noexcept;
+    bool BeginSyntheticHold() noexcept;
+    bool WheelHeld() const noexcept;
+    bool Engaged() const noexcept;
+    uint64_t TransferToMacro(uint64_t generation) noexcept;
+    // Returns true if the caller owes a key-up. Token 0 addresses the wheel only.
+    bool Finish(uint64_t token) noexcept;
+    bool Reset() noexcept;
+
+private:
+    enum Phase : uint64_t { Idle, Down, Armed, WheelReleased, MacroDown, MacroReleased };
+    static constexpr uint64_t kGenerationStep = 8;
+    static constexpr uint64_t kPhaseMask = kGenerationStep - 1;
+    std::atomic<uint64_t> state_{0};
+};
+
 struct MacroJob {
     std::vector<Direction> code;
     UINT open_key_vk = VK_LCONTROL;
@@ -47,7 +71,9 @@ struct MacroJob {
     int pre_open_delay_ms = 0;       // Settle wait before pressing open_key (0 for direct hotkeys, >0 after ReleaseOpenKey)
     int post_open_delay_ms = 35;
     MacroOpenAction open_action = MacroOpenAction::HoldOpenKeyDuring;
-    bool guard_open_key_release = false;  // In Hold + click-confirm mode, defer early physical open_key UP until macro finishes
+    uint64_t hold_token = 0;
+    uint64_t wheel_session = 0;
+    uint64_t queued_tick = 0;
     bool only_in_game = true;             // Abort remaining keystrokes cleanly if helldivers2.exe loses foreground mid-macro
     std::string label;
 };
@@ -95,14 +121,12 @@ public:
     // Moving the mouse or clicking LMB never cancels; ignore_vk_until_up prevents held launch keys from self-cancelling.
     void SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up = 0, uint64_t max_duration_ms = 90000);
 
-    // Zero-close Hold-mode open-key extend during Cognitive Disruptor wipe/scan boundaries:
-    // While armed, physical open_key UP is swallowed (keeping HD2's HUD open with 0ms reopen animation)
-    // while still posting on_open_key_edge(false) so CloseWheel() can decide to defer, fire, or release.
-    void SetDisruptorDeferHoldGuard(bool active, uint64_t max_duration_ms = 1200);
-    bool HasDisruptorHeldOpenKey() const;
-    bool TransferDisruptorHoldToMacroGuard();
+    // Keep the game menu open while CloseWheel decides to fire, defer or cancel.
+    void SetWheelHoldGuard(bool active);
+    bool HasHeldOpenKey() const;
+    uint64_t TransferWheelHoldToMacro();
     bool BeginSyntheticDisruptorHoldDown(UINT open_vk);
-    void ReleaseDisruptorDeferHold(bool send_key_up_if_released = true);
+    void ReleaseWheelHold();
 
     // While a deferred Cognitive Disruptor call is waiting for post-wipe capture, observes RMB (pass-through,
     // never swallowed so ADS stays instant!) and Esc (swallowed so HD2 pause menu doesn't pop up) to cancel immediately.
@@ -139,8 +163,9 @@ private:
     static bool SendMouseButton(UINT btn_vk, bool button_up, DWORD& err_out);
     static bool SendOpenKey(UINT open_vk, const HardwareScanKey& open_hk, bool key_up, DWORD& err_out);
 
-    static constexpr uint32_t kHoldGuardActive = 1u << 0;
-    static constexpr uint32_t kHoldGuardSwallowedUp = 1u << 1;
+    bool HandleOpenKeyEdge(bool down);
+    void ReleaseOpenKeyIfIdle(UINT open_vk);
+    void ResetOpenKey();
 
     static inline std::atomic<InputEngine*> g_self_{nullptr};
     static inline std::atomic<bool> g_last_fg_access_denied_{false};
@@ -158,16 +183,15 @@ private:
 
     // Atomic state read inside low-level hooks (lock-free, zero Win32 queries inside hook!)
     std::atomic<UINT> open_key_vk_{VK_LCONTROL};
-    std::atomic<bool> open_key_down_{false};
+    OpenKeyHold open_hold_;
+    uint64_t wheel_press_ = 0;  // main-thread press associated with the dispatched DOWN
+    std::atomic<uint64_t> wheel_hold_deadline_ms_{0};
     std::atomic<UINT> loadout_scan_vk_{VK_F8};
     std::atomic<UINT> loadout_equip_vk_{VK_F9};
     std::atomic<UINT> crosshair_toggle_vk_{0};
     std::atomic<UINT> repeat_last_vk_{0};
     std::atomic<bool> crosshair_observe_aim_{false};
     std::atomic<bool> crosshair_hide_on_mmb_{false};
-
-    // Packed hold-guard bitmask (kHoldGuardActive | kHoldGuardSwallowedUp) for race-free CAS transitions.
-    std::atomic<uint32_t> hold_guard_state_{0};
 
     std::atomic<bool> wheel_gate_active_{false};
     std::atomic<int> wheel_trigger_mode_{static_cast<int>(TriggerMode::ReleaseOpenKey)};
@@ -185,10 +209,7 @@ private:
     std::atomic<uint64_t> auto_equip_cancel_gate_deadline_ms_{0};
     std::atomic<UINT> auto_equip_ignore_vk_{0};
 
-    // Zero-close Cognitive Disruptor open-key hold-extend & RMB/Esc instant cancel gates.
-    std::atomic<bool> disruptor_defer_hold_guard_{false};
-    std::atomic<uint64_t> disruptor_defer_hold_deadline_ms_{0};
-    std::atomic<bool> disruptor_hold_swallowed_up_{false};
+    // Cognitive Disruptor RMB/Esc instant cancel gates.
     std::atomic<bool> disruptor_cancel_gate_active_{false};
     std::atomic<bool> disruptor_cancel_allow_rmb_{false};
     std::atomic<uint64_t> disruptor_cancel_gate_deadline_ms_{0};

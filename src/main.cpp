@@ -210,6 +210,7 @@ public:
     struct PendingDisruptorCall {
         bool active = false;
         uint64_t call_id = 0;
+        uint64_t wheel_session = 0;
         uint64_t created_tick = 0;
         uint64_t deadline_tick = 0;
         bool was_gamepad = false;
@@ -959,9 +960,7 @@ public:
                 DispatchHudScanAsync(fg, true);
             }
         }
-        if (wheel_active) {
-            SyncDisruptorDeferHoldGuard(now);
-        }
+        if (wheel_active) SyncWheelHoldGuard(now);
         if (wheel_active && dirty_render && !wheel_hidden_for_scan) {
             RenderWheel();
         }
@@ -1116,41 +1115,29 @@ public:
         return cands;
     }
 
-    void SyncDisruptorDeferHoldGuard(uint64_t now) {
-        const bool eligible =
-            wheel_active && !wheel_preview_mode && !wheel_opened_by_gamepad &&
-            cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
-            cfg.disruptor_auto_defer_call &&
-            cfg.trigger_mode == hd2::TriggerMode::ReleaseOpenKey &&
-            cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold &&
-            !cfg.hud_always_visible_poll &&
-            (active_items_are_disruptor || disruptor_state.IsStickyActive(now));
-        if (!eligible) {
-            input.SetDisruptorDeferHoldGuard(false, 0);
+    void SyncWheelHoldGuard(uint64_t now) {
+        if (wheel_preview_mode || wheel_opened_by_gamepad || cfg.open_key_behavior != hd2::OpenKeyBehavior::Hold) {
             return;
         }
-        const bool should_arm = disruptor_phase.ShouldArmDeferHoldGuard(
-            now,
-            last_disruptor_scan_tick,
-            wheel_sync_state == hd2::WheelSyncState::Scanning,
-            wheel_opened_tick,
-            cfg.post_open_delay_ms,
-            /*lookahead_ms=*/60ULL);
-        input.SetDisruptorDeferHoldGuard(should_arm, 900u);
+        // Preserve phase-based scheduling for release calls inside an active Disruptor zone.
+        const bool phase_controlled = cfg.trigger_mode == hd2::TriggerMode::ReleaseOpenKey &&
+            cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud && cfg.disruptor_auto_defer_call &&
+            !cfg.hud_always_visible_poll && (active_items_are_disruptor || disruptor_state.IsStickyActive(now));
+        const bool should_arm = !phase_controlled || disruptor_phase.ShouldArmDeferHoldGuard(
+            now, last_disruptor_scan_tick, wheel_sync_state == hd2::WheelSyncState::Scanning,
+            wheel_opened_tick, cfg.post_open_delay_ms);
+        input.SetWheelHoldGuard(should_arm);
     }
 
     void CancelPendingDisruptorCall(bool hide_banner = true,
                                     bool user_cancelled = false,
                                     bool close_toggle_menu = true) {
         input.SetDisruptorCancelGate(false, false, 0);
-        if (!pending_disruptor_call.active) {
-            input.ReleaseDisruptorDeferHold(true);
-            return;
-        }
+        if (!pending_disruptor_call.active) return;
         const bool was_toggle_open = pending_disruptor_call.toggle_menu_opened_by_us;
         pending_disruptor_call = {};
         scan_service.SetActiveDisruptorCall(0);
-        input.ReleaseDisruptorDeferHold(true);
+        input.ReleaseWheelHold();
         if (close_toggle_menu && was_toggle_open && hd2::InputEngine::IsForegroundHelldivers2()) {
             hd2::MacroJob close_job = MakeBaseMacroJob({}, "DisruptorDeferCancelClose");
             close_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
@@ -1306,7 +1293,7 @@ public:
         }
 
         auto cleanup_held_menu = [&](bool game_still_fg) {
-            input.ReleaseDisruptorDeferHold(true);
+            input.ReleaseWheelHold();
             if (call.toggle_menu_opened_by_us && game_still_fg) {
                 hd2::MacroJob close_job = MakeBaseMacroJob({}, "DisruptorDeferAbortClose");
                 close_job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
@@ -1402,34 +1389,17 @@ public:
         hd2::MacroJob job = MakeBaseMacroJob(matched->code, chosen_name);
         job.pre_open_delay_ms = 0;
 
-        if (call.holding_menu_open && input.TransferDisruptorHoldToMacroGuard()) {
-            // Zero-close Hold extend (or synthetic pre-open Hold): menu is ALREADY open -> fire straight in
-            // and let HoldGuardCleanup send the matching open_key UP right after the final arrow!
+        job.wheel_session = call.wheel_session;
+        const bool click_confirm = !call.was_gamepad && !call.triggered_by_release_or_2nd_tap;
+        if (call.holding_menu_open || (click_confirm && cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold)) {
+            job.hold_token = input.TransferWheelHoldToMacro();
+        }
+        const bool toggle = cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle;
+        if (job.hold_token || call.toggle_menu_opened_by_us || (click_confirm && toggle)) {
             job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
-            job.guard_open_key_release = true;
-        } else if (call.toggle_menu_opened_by_us) {
-            // Overlapped Toggle pre-open already opened the menu -> fire straight in!
-            job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
-        } else if (call.was_gamepad) {
-            job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
-                                  ? hd2::MacroOpenAction::TapToggleOpenKey
-                                  : hd2::MacroOpenAction::HoldOpenKeyDuring;
-        } else if (!call.triggered_by_release_or_2nd_tap) {
-            if (cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold) {
-                const bool open_still_held = (GetAsyncKeyState(static_cast<int>(cfg.open_key_vk)) & 0x8000) != 0;
-                if (open_still_held) {
-                    job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
-                    job.guard_open_key_release = true;
-                } else {
-                    job.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
-                }
-            } else {
-                job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
-            }
         } else {
-            job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
-                                  ? hd2::MacroOpenAction::TapToggleOpenKey
-                                  : hd2::MacroOpenAction::HoldOpenKeyDuring;
+            job.open_action = toggle ? hd2::MacroOpenAction::TapToggleOpenKey
+                                     : hd2::MacroOpenAction::HoldOpenKeyDuring;
         }
 
         input.EnqueueMacro(std::move(job));
@@ -1945,6 +1915,7 @@ public:
             hud_scan_attempts = 0;
         }
 
+        SyncWheelHoldGuard(wheel_opened_tick);
         // Hide crosshair while wheel is open so it never overlaps the center hub.
         crosshair.ClearToTransparent();
 
@@ -1959,7 +1930,6 @@ public:
         // Arm confirm click/key swallow gate ONLY when opened via keyboard/mouse and TriggerMode uses click/custom key.
         const bool need_click_gate = !by_gamepad && (cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey);
         input.SetWheelConfirmGate(need_click_gate, cfg.trigger_mode, cfg.trigger_custom_vk, 12000);
-        SyncDisruptorDeferHoldGuard(wheel_opened_tick);
         force_render = true;
         dirty_render = true;
         UpdateGamepadPolling();
@@ -1999,12 +1969,15 @@ public:
                                !hd2::IsWheelItemBlockedByCooldown(active_items[math.sector]);
         const bool was_disruptor_wheel = active_items_are_disruptor;
         const bool was_scanning_before_close = (wheel_sync_state == hd2::WheelSyncState::Scanning);
-        const bool had_swallowed_open_up = input.HasDisruptorHeldOpenKey();
+        const bool had_swallowed_open_up = input.HasHeldOpenKey();
         const size_t active_count_before_close = active_items.size();
         hd2::WheelItem chosen{};
         if (valid_sel) chosen = active_items[math.sector];
 
-        input.SetDisruptorDeferHoldGuard(false, 0);
+        const bool fire = valid_sel && !chosen.code.empty();
+        if (!fire || was_gamepad || cfg.open_key_behavior != hd2::OpenKeyBehavior::Hold) {
+            input.ReleaseWheelHold();
+        }
         wheel_active = false;
         scan_service.SetActiveWheelSession(0);
         wheel_preview_mode = false;
@@ -2037,19 +2010,26 @@ public:
         UpdateGamepadPolling();
         UpdateTimerCadence();
 
-        if (!was_preview) {
-            char close_log[160];
+        if (!was_preview && cfg.enable_file_logging) {
+            const char* reason = "selected";
+            if (!game_fg && cfg.only_in_game) reason = "focus-lost";
+            else if (!commit) reason = triggered_by_release_or_2nd_tap ? "no-confirm" : "cancel";
+            else if (active_items.empty()) reason = "no-items";
+            else if (math.sector < 0) reason = "deadzone";
+            else if (math.sector >= static_cast<int>(active_items.size())) reason = "invalid-sector";
+            else if (!valid_sel) reason = "cooldown";
+            else if (chosen.code.empty()) reason = "empty-code";
+            char close_log[256];
             std::snprintf(close_log, sizeof(close_log),
-                          "CloseWheel session=%llu src=%s commit=%d held=%llums keep_standby=%d",
-                          static_cast<unsigned long long>(closed_session),
-                          was_gamepad ? "gamepad" : "kbd",
-                          valid_sel ? 1 : 0,
-                          static_cast<unsigned long long>(held_ms),
-                          keep_standby ? 1 : 0);
+                          "CloseWheel session=%llu src=%s commit=%d held=%llums keep_standby=%d "
+                          "sector=%d items=%zu reason=%s deferred_up=%d",
+                          static_cast<unsigned long long>(closed_session), was_gamepad ? "gamepad" : "kbd",
+                          fire ? 1 : 0, static_cast<unsigned long long>(held_ms), keep_standby ? 1 : 0,
+                          math.sector, active_count_before_close, reason, had_swallowed_open_up ? 1 : 0);
             AppendDiskLog(close_log);
         }
 
-        if (valid_sel && !chosen.code.empty()) {
+        if (fire) {
             const bool is_disruptor_call =
                 was_disruptor_wheel || chosen.scrambled_live ||
                 (cfg.wheel_source_mode == hd2::WheelSourceMode::DynamicHud &&
@@ -2099,6 +2079,7 @@ public:
                     PendingDisruptorCall p{};
                     p.active = true;
                     p.call_id = ++next_disruptor_call_id;
+                    p.wheel_session = closed_session;
                     p.created_tick = now;
                     p.deadline_tick = std::max(capture_tick + 900ULL, now + 1500ULL);
                     p.was_gamepad = was_gamepad;
@@ -2150,33 +2131,18 @@ public:
             const std::string chosen_name = chosen.LocalizedName(cfg.language);
             hd2::MacroJob job = MakeBaseMacroJob(chosen.code, chosen_name);
 
-            if (had_swallowed_open_up && input.TransferDisruptorHoldToMacroGuard()) {
-                // Zero-close fast path: open_key UP was held back -> fire immediately into ALREADY-OPEN menu!
+            job.wheel_session = closed_session;
+            const bool toggle = cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle;
+            if (!was_gamepad && !toggle) {
+                job.hold_token = input.TransferWheelHoldToMacro();
+            }
+            if (job.hold_token || (!was_gamepad && toggle && !triggered_by_release_or_2nd_tap)) {
                 job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
-                job.pre_open_delay_ms = 0;
-                job.guard_open_key_release = true;
-            } else if (was_gamepad) {
-                // Helldivers 2 accepts simultaneous Gamepad Left-Stick movement + Keyboard ScanCode stratagem input.
-                // Using HoldOpenKeyDuring (or TapToggleOpenKey if keyboard open_key is Toggle) ensures reliable
-                // execution even if the player releases LB while arrows are still being sent!
-                job.open_action = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle)
-                                      ? hd2::MacroOpenAction::TapToggleOpenKey
-                                      : hd2::MacroOpenAction::HoldOpenKeyDuring;
-                job.pre_open_delay_ms = triggered_by_release_or_2nd_tap ? cfg.post_open_delay_ms : 0;
-            } else if (!triggered_by_release_or_2nd_tap) {
-                // Player confirmed via LMB/RMB/CustomKey while game stratagem list is ALREADY open!
-                // Guard against early physical Ctrl release during Hold mode so the macro never gets cut off.
-                job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
-                job.pre_open_delay_ms = 0;
-                job.guard_open_key_release = (cfg.open_key_behavior == hd2::OpenKeyBehavior::Hold);
-            } else if (cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle) {
-                // 2nd tap just closed game menu -> settle briefly, tap open_key once to reopen, then send directions.
-                job.open_action = hd2::MacroOpenAction::TapToggleOpenKey;
-                job.pre_open_delay_ms = cfg.post_open_delay_ms;
             } else {
-                // Hold release just closed game menu -> settle briefly, hold open_key, send directions, release.
-                job.open_action = hd2::MacroOpenAction::HoldOpenKeyDuring;
-                job.pre_open_delay_ms = cfg.post_open_delay_ms;
+                // Gamepad, toggle tap or UP already passed through before the hook was armed.
+                job.open_action = toggle ? hd2::MacroOpenAction::TapToggleOpenKey
+                                         : hd2::MacroOpenAction::HoldOpenKeyDuring;
+                job.pre_open_delay_ms = triggered_by_release_or_2nd_tap ? cfg.post_open_delay_ms : 0;
             }
             input.EnqueueMacro(std::move(job));
             if (is_disruptor_call) {
@@ -2187,9 +2153,6 @@ public:
                    chosen_name + " [" + hd2::CodeToString(chosen.code) + "]");
             if (settings_wnd.IsVisible()) PushStatusToUi();
         } else {
-            if (had_swallowed_open_up) {
-                input.ReleaseDisruptorDeferHold(true);
-            }
             if (!was_preview && !was_gamepad && !triggered_by_release_or_2nd_tap &&
                 cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle && game_fg) {
                 // Cancelled via click in deadzone/cooldown while in Toggle mode: send a single closing tap
@@ -4402,7 +4365,7 @@ public:
                 CloseWheel(false, false);
                 return;
             }
-            SyncDisruptorDeferHoldGuard(now);
+            SyncWheelHoldGuard(now);
             // Keep wheel visibility strictly aligned with InputEngine's 12s confirm swallow-gate timeout
             // so a click after timeout never passes through to fire a weapon in-game.
             if (!wheel_opened_by_gamepad && cfg.trigger_mode != hd2::TriggerMode::ReleaseOpenKey &&
@@ -4797,7 +4760,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         app.OnAimMouseEvent(ev);
     };
     icb.on_macro_done = [&](bool ok, DWORD error_code, const std::string& info) {
-        if (!ok) {
+        if (ok || error_code == ERROR_CANCELLED) {
+            if (app.cfg.enable_file_logging) app.AppendDiskLog("MacroInput " + info);
+        } else {
             app.AddLog(std::string(app.Tr("发键异常: ", "Input error: ")) + info);
             if (error_code == ERROR_ACCESS_DENIED && !app.is_elevated) {
                 app.AddLog(app.Tr("提示：检测到权限不足（UIPI 拦截），若游戏以管理员运行请同样以管理员启动本工具",
