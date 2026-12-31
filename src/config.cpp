@@ -148,6 +148,7 @@ void GamepadFromJson(const nlohmann::json& j, GamepadConfig& gp) {
                                  static_cast<int>(GamepadButton::DpadRight));
         gp.confirm_button = static_cast<GamepadButton>(v);
     }
+    if (gp.ConfirmWithOpenButton()) gp.confirm_button = GamepadButton::None;
     if (j.contains("repeat_last_button") && j["repeat_last_button"].is_number_integer()) {
         const int v = std::clamp(j["repeat_last_button"].get<int>(),
                                  static_cast<int>(GamepadButton::None),
@@ -159,6 +160,52 @@ void GamepadFromJson(const nlohmann::json& j, GamepadConfig& gp) {
     }
     if (j.contains("aim_crosshair_on_lt") && j["aim_crosshair_on_lt"].is_boolean()) {
         gp.aim_crosshair_on_lt = j["aim_crosshair_on_lt"].get<bool>();
+    }
+}
+
+nlohmann::json WheelPreferencesToJson(const WheelPreferences& cfg) {
+    const char* cache = cfg.hud_cache_policy == HudCachePolicy::Fast ? "fast" :
+                        cfg.hud_cache_policy == HudCachePolicy::Strict ? "strict" : "smart";
+    return {
+        {"hud_cache_policy", cache},
+        {"key_hold_ms", cfg.key_hold_ms},
+        {"key_gap_ms", cfg.key_gap_ms},
+        {"post_open_delay_ms", cfg.post_open_delay_ms},
+        {"hud_settle_delay_ms", cfg.hud_settle_delay_ms},
+        {"wheel_deadzone_px", cfg.wheel_deadzone_px},
+        {"wheel_max_radius_px", cfg.wheel_max_radius_px},
+        {"wheel_mouse_sensitivity", cfg.wheel_mouse_sensitivity},
+        {"wheel_scale", cfg.wheel_scale},
+        {"wheel_opacity", cfg.wheel_opacity},
+        {"repeat_last_hotkey_vk", cfg.repeat_last_hotkey_vk},
+        {"loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk},
+        {"loadout_equip_hotkey_vk", cfg.loadout_equip_hotkey_vk},
+    };
+}
+
+void WheelPreferencesFromJson(const nlohmann::json& j, WheelPreferences& cfg) {
+    const auto policy = JsonString(j, "hud_cache_policy", "");
+    if (policy == "fast") cfg.hud_cache_policy = HudCachePolicy::Fast;
+    if (policy == "smart") cfg.hud_cache_policy = HudCachePolicy::Smart;
+    if (policy == "strict") cfg.hud_cache_policy = HudCachePolicy::Strict;
+    cfg.key_hold_ms = std::clamp(JsonInt(j, "key_hold_ms", cfg.key_hold_ms), 12, 150);
+    cfg.key_gap_ms = std::clamp(JsonInt(j, "key_gap_ms", cfg.key_gap_ms), 12, 150);
+    cfg.post_open_delay_ms = std::clamp(JsonInt(j, "post_open_delay_ms", cfg.post_open_delay_ms), 15, 200);
+    cfg.hud_settle_delay_ms = std::clamp(JsonInt(j, "hud_settle_delay_ms", cfg.hud_settle_delay_ms), 50, 500);
+    cfg.wheel_deadzone_px = std::clamp(JsonFloat(j, "wheel_deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
+    cfg.wheel_max_radius_px = std::clamp(JsonFloat(j, "wheel_max_radius_px", cfg.wheel_max_radius_px),
+                                         cfg.wheel_deadzone_px + 20.0f, 280.0f);
+    cfg.wheel_mouse_sensitivity = std::clamp(JsonFloat(j, "wheel_mouse_sensitivity", cfg.wheel_mouse_sensitivity), 0.20f, 2.00f);
+    cfg.wheel_scale = std::clamp(JsonFloat(j, "wheel_scale", cfg.wheel_scale), 0.65f, 1.60f);
+    cfg.wheel_opacity = std::clamp(JsonFloat(j, "wheel_opacity", cfg.wheel_opacity), 0.35f, 1.00f);
+
+    cfg.repeat_last_hotkey_vk = JsonUint(j, "repeat_last_hotkey_vk", cfg.repeat_last_hotkey_vk);
+    cfg.loadout_scan_hotkey_vk = JsonUint(j, "loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
+    if (j.contains("loadout_equip_hotkey_vk") && j["loadout_equip_hotkey_vk"].is_number_integer()) {
+        const int64_t vk = j["loadout_equip_hotkey_vk"].get<int64_t>();
+        if (vk >= 0 && vk <= 0xFF) {
+            cfg.loadout_equip_hotkey_vk = static_cast<UINT>(vk);
+        }
     }
 }
 
@@ -178,6 +225,7 @@ nlohmann::json ProfileToJson(const ConfigProfile& p) {
     return nlohmann::json{
         {"id", p.id},
         {"name", p.name},
+        {"wheel", WheelPreferencesToJson(p.wheel)},
         {"wheel_source_mode", p.wheel_source_mode == WheelSourceMode::Loadout4Plus6 ? "loadout_4_plus_6" : "dynamic_hud"},
         {"pin_mission_sectors", p.pin_mission_sectors},
         {"loadout_slots", std::move(loadout_arr)},
@@ -191,6 +239,7 @@ ConfigProfile ProfileFromJson(const nlohmann::json& j, const ConfigProfile& fall
     if (!j.is_object()) return p;
     p.id = JsonString(j, "id", p.id);
     p.name = JsonString(j, "name", p.name);
+    if (j.contains("wheel") && j["wheel"].is_object()) WheelPreferencesFromJson(j["wheel"], p.wheel);
     if (j.contains("wheel_source_mode") && j["wheel_source_mode"].is_string()) {
         const std::string mode_str = j["wheel_source_mode"].get<std::string>();
         p.wheel_source_mode = (mode_str == "loadout_4_plus_6")
@@ -220,6 +269,7 @@ ConfigProfile ProfileFromJson(const nlohmann::json& j, const ConfigProfile& fall
 }
 
 void CopyActiveToProfile(const AppConfig& cfg, ConfigProfile& dst) {
+    dst.wheel = cfg;
     dst.wheel_source_mode = cfg.wheel_source_mode;
     dst.pin_mission_sectors = cfg.pin_mission_sectors;
     dst.loadout_slots = cfg.loadout_slots;
@@ -228,6 +278,7 @@ void CopyActiveToProfile(const AppConfig& cfg, ConfigProfile& dst) {
 }
 
 void CopyProfileToActive(const ConfigProfile& src, AppConfig& cfg) {
+    static_cast<WheelPreferences&>(cfg) = src.wheel;
     cfg.wheel_source_mode = src.wheel_source_mode;
     cfg.pin_mission_sectors = src.pin_mission_sectors;
     cfg.loadout_slots = src.loadout_slots;
@@ -982,7 +1033,7 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         loadout_presets_arr.push_back(LoadoutPresetToJson(lp));
     }
 
-    return nlohmann::json{
+    nlohmann::json result{
         {"schema_version", 2},
         {"language", LanguageToString(synced.language)},
         {"wheel_source_mode", synced.wheel_source_mode == WheelSourceMode::Loadout4Plus6 ? "loadout_4_plus_6" : "dynamic_hud"},
@@ -995,10 +1046,6 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"dir_down_vk", synced.dir_down_vk},
         {"dir_left_vk", synced.dir_left_vk},
         {"dir_right_vk", synced.dir_right_vk},
-        {"key_hold_ms", synced.key_hold_ms},
-        {"key_gap_ms", synced.key_gap_ms},
-        {"post_open_delay_ms", synced.post_open_delay_ms},
-        {"hud_settle_delay_ms", synced.hud_settle_delay_ms},
         {"only_in_game", synced.only_in_game},
         {"hud_always_visible_poll", synced.hud_always_visible_poll},
         {"pin_mission_sectors", synced.pin_mission_sectors},
@@ -1008,18 +1055,10 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"debug_save_hud_captures", synced.debug_save_hud_captures},
         {"enable_file_logging", synced.enable_file_logging},
         {"capture_backend", CaptureBackendToString(synced.capture_backend)},
-        {"wheel_deadzone_px", synced.wheel_deadzone_px},
-        {"wheel_max_radius_px", synced.wheel_max_radius_px},
-        {"wheel_mouse_sensitivity", synced.wheel_mouse_sensitivity},
-        {"wheel_scale", synced.wheel_scale},
-        {"wheel_opacity", synced.wheel_opacity},
-        {"repeat_last_hotkey_vk", synced.repeat_last_hotkey_vk},
         {"crosshair", CrosshairToJson(synced.crosshair)},
         {"gamepad", GamepadToJson(synced.gamepad)},
         {"loadout_slots", std::move(loadout_arr)},
         {"custom_slots", std::move(custom_arr)},
-        {"loadout_scan_hotkey_vk", synced.loadout_scan_hotkey_vk},
-        {"loadout_equip_hotkey_vk", synced.loadout_equip_hotkey_vk},
         {"loadout_equip_step_delay_ms", synced.loadout_equip_step_delay_ms},
         {"loadout_equip_debug_captures", synced.loadout_equip_debug_captures},
         {"active_loadout_preset_id", synced.active_loadout_preset_id},
@@ -1035,6 +1074,8 @@ nlohmann::json ConfigToJson(const AppConfig& cfg) {
         {"active_profile_id", synced.active_profile_id},
         {"profiles", std::move(profiles_arr)},
     };
+    result.update(WheelPreferencesToJson(synced));
+    return result;
 }
 
 void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
@@ -1042,6 +1083,11 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
 
     const std::string prev_active_id = cfg.active_profile_id;
     const bool has_profile_scoped_top_fields =
+        j.contains("key_hold_ms") || j.contains("key_gap_ms") || j.contains("post_open_delay_ms") ||
+        j.contains("hud_settle_delay_ms") || j.contains("hud_cache_policy") || j.contains("wheel_deadzone_px") ||
+        j.contains("wheel_max_radius_px") || j.contains("wheel_mouse_sensitivity") || j.contains("wheel_scale") ||
+        j.contains("wheel_opacity") || j.contains("repeat_last_hotkey_vk") || j.contains("loadout_scan_hotkey_vk") ||
+        j.contains("loadout_equip_hotkey_vk") || j.contains("loadout_picker_hotkey_vk") ||
         j.contains("wheel_source_mode") || j.contains("pin_mission_sectors") ||
         j.contains("loadout_slots") || j.contains("custom_slots") || j.contains("crosshair");
 
@@ -1108,10 +1154,7 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         cfg.dir_right_vk = JsonUint(j, "dir_right_vk", cfg.dir_right_vk);
     }
 
-    cfg.key_hold_ms = std::clamp(JsonInt(j, "key_hold_ms", cfg.key_hold_ms), 12, 150);
-    cfg.key_gap_ms = std::clamp(JsonInt(j, "key_gap_ms", cfg.key_gap_ms), 12, 150);
-    cfg.post_open_delay_ms = std::clamp(JsonInt(j, "post_open_delay_ms", cfg.post_open_delay_ms), 15, 200);
-    cfg.hud_settle_delay_ms = std::clamp(JsonInt(j, "hud_settle_delay_ms", cfg.hud_settle_delay_ms), 50, 500);
+    WheelPreferencesFromJson(j, cfg);
 
     cfg.only_in_game = JsonBool(j, "only_in_game", cfg.only_in_game);
     cfg.hud_always_visible_poll = JsonBool(j, "hud_always_visible_poll", cfg.hud_always_visible_poll);
@@ -1125,14 +1168,6 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         cfg.capture_backend = StringToCaptureBackend(j["capture_backend"].get<std::string>());
     }
 
-    cfg.wheel_deadzone_px = std::clamp(JsonFloat(j, "wheel_deadzone_px", cfg.wheel_deadzone_px), 10.0f, 120.0f);
-    cfg.wheel_max_radius_px = std::clamp(JsonFloat(j, "wheel_max_radius_px", cfg.wheel_max_radius_px),
-                                         cfg.wheel_deadzone_px + 20.0f, 280.0f);
-    cfg.wheel_mouse_sensitivity = std::clamp(JsonFloat(j, "wheel_mouse_sensitivity", cfg.wheel_mouse_sensitivity), 0.20f, 2.00f);
-    cfg.wheel_scale = std::clamp(JsonFloat(j, "wheel_scale", cfg.wheel_scale), 0.65f, 1.60f);
-    cfg.wheel_opacity = std::clamp(JsonFloat(j, "wheel_opacity", cfg.wheel_opacity), 0.35f, 1.00f);
-
-    cfg.repeat_last_hotkey_vk = JsonUint(j, "repeat_last_hotkey_vk", cfg.repeat_last_hotkey_vk);
     if (j.contains("crosshair") && j["crosshair"].is_object()) {
         CrosshairFromJson(j["crosshair"], cfg.crosshair);
     }
@@ -1157,13 +1192,6 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
         }
     }
 
-    cfg.loadout_scan_hotkey_vk = JsonUint(j, "loadout_scan_hotkey_vk", cfg.loadout_scan_hotkey_vk);
-    if (j.contains("loadout_equip_hotkey_vk") && j["loadout_equip_hotkey_vk"].is_number_integer()) {
-        const int64_t vk = j["loadout_equip_hotkey_vk"].get<int64_t>();
-        if (vk >= 0 && vk <= 0xFF) {
-            cfg.loadout_equip_hotkey_vk = static_cast<UINT>(vk);
-        }
-    }
     // Legacy migration: if an older config cleared F9 (loadout_equip_hotkey_vk == 0) and only kept
     // a custom loadout_picker_hotkey_vk, carry that hotkey over into the unified loadout_equip_hotkey_vk.
     if (cfg.loadout_equip_hotkey_vk == 0 &&
@@ -1216,7 +1244,9 @@ void ConfigFromJson(const nlohmann::json& j, AppConfig& cfg) {
     bool has_profiles_array = false;
     if (j.contains("profiles") && j["profiles"].is_array() && !j["profiles"].empty()) {
         std::vector<ConfigProfile> parsed;
-        const ConfigProfile clean_base{};
+        ConfigProfile clean_base{};
+        // Older profiles shared the top-level values. Seed every profile from that same configuration.
+        clean_base.wheel = cfg;
         for (const auto& pj : j["profiles"]) {
             if (!pj.is_object()) continue;
             ConfigProfile p = ProfileFromJson(pj, clean_base);

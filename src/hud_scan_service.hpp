@@ -3,12 +3,14 @@
 #include "capture.hpp"
 #include "hud_cooldown_reader.hpp"
 #include "hud_recognizer.hpp"
+#include "loadout_auto_equip.hpp"
 #include "loadout_recognizer.hpp"
 #include "stratagem_db.hpp"
 #include "types.hpp"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +28,7 @@
 namespace hd2 {
 
 struct LoadoutScanRequest {
+    uint64_t generation = 0;
     HWND fg_wnd = nullptr;
     CaptureBackend backend = CaptureBackend::GdiSafe;
     RectI anchor_rect{};
@@ -34,6 +38,7 @@ struct LoadoutScanRequest {
 };
 
 struct LoadoutScanResponse {
+    uint64_t generation = 0;
     bool cap_ok = false;
     std::string cap_error;
     LoadoutScanResult res;
@@ -47,11 +52,11 @@ struct IconSaveJob {
 };
 
 struct HudScanRequest {
+    uint64_t generation = 0;
     uint64_t wheel_session_id = 0;
     uint64_t wheel_opened_tick = 0;
     bool has_wheel_opened_tp = false;
     std::chrono::steady_clock::time_point wheel_opened_tp{};
-    bool has_capture_not_before = false;
     std::chrono::steady_clock::time_point capture_not_before{};
     HWND fg_wnd = nullptr;
     CaptureBackend backend = CaptureBackend::GdiSafe;
@@ -75,6 +80,7 @@ struct HudScanRequest {
 };
 
 struct HudCooldownScanResponse {
+    uint64_t generation = 0;
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
     uint64_t capture_start_tick = 0;
@@ -82,6 +88,7 @@ struct HudCooldownScanResponse {
 };
 
 struct HudScanResponse {
+    uint64_t generation = 0;
     uint64_t wheel_session_id = 0;
     bool from_wheel_open = false;
     bool is_disruptor_call_capture = false;
@@ -95,11 +102,142 @@ struct HudScanResponse {
     bool used_hdr = false;
     bool cap_ok = false;
     double cap_elapsed_ms = 0.0;
+    double cap_setup_ms = 0.0;
+    double warmup_ms = 0.0;
     std::string cap_error;
     bool disruptor_double_frame_verified = false;
     bool disruptor_wipe_observed = false;
     uint64_t observed_wipe_start_tick = 0;
     HudRecognitionResult rec;
+
+    bool HasCallableItems() const noexcept {
+        return !cancelled && cap_ok && rec.ok && !rec.items.empty() && !rec.wipe_in_progress_detected;
+    }
+
+    // A sliding menu can leave just the tail of the previous code on the second frame.
+    // Only an open wheel can confirm a sharp drop with a further scan.
+    bool DeferWheelDrop(bool current_open) const noexcept {
+        if (!from_wheel_open) return false;
+        if (!current_open || attempt_num == 1) return true;
+        return attempt_num == 2 && std::none_of(rec.items.begin(), rec.items.end(),
+                                                [](const WheelItem& item) { return item.db_verified; });
+    }
+};
+
+// Only phase 1 can verify a preview. Its result may arrive after release or during
+// the next opening. A background poll has a timestamp but no wheel session.
+struct HudCacheVerification {
+    uint64_t captured_tick = 0;
+    uint64_t wheel_session = 0;
+    bool missed_once = false;
+
+    void Observe(const HudScanResponse& resp) noexcept {
+        if (resp.cancelled) return;
+        if (resp.HasCallableItems()) {
+            captured_tick = resp.capture_start_tick;
+            wheel_session = resp.wheel_session_id;
+            missed_once = false;
+            return;
+        }
+        if (missed_once || resp.rec.wipe_in_progress_detected || resp.is_disruptor_call_capture) {
+            captured_tick = 0;
+            wheel_session = 0;
+        }
+        missed_once = true;
+    }
+
+    bool VerifiedFor(uint64_t session) const noexcept {
+        return session != 0 && wheel_session == session;
+    }
+};
+
+// The previous call's activation banner can be the only visible row while the
+// next menu slides in. Keep its preview local to this opening. Two misses still
+// invalidate HudCacheVerification for subsequent openings.
+struct HudFollowupPreview {
+    static constexpr uint64_t kReopenMs = 1500;
+    static constexpr uint64_t kSettleMs = 700;
+
+    uint64_t verified_tick = 0;
+    bool activating = false;
+
+    static bool IsImmediateReopen(uint64_t previous_session, uint64_t sent_tick,
+                                  uint64_t session, uint64_t opened_tick) noexcept {
+        return previous_session != 0 && previous_session + 1 == session && sent_tick != 0 &&
+               opened_tick >= sent_tick && opened_tick - sent_tick <= kReopenMs;
+    }
+
+    void ObserveStatus(const std::vector<HudCooldownObservation>& rows, std::string_view previous_id) {
+        // Empty grid slots over bright scenery can look like untimed activations.
+        // Ignore them only alongside the previous ID, or for a single obscured icon.
+        activating = false;
+        bool matched = false;
+        for (const auto& row : rows) {
+            if (row.kind != HudRowTimerKind::InboundOrActive) return;
+            if (row.matched_stratagem_id.empty()) {
+                if (row.seconds_remaining >= 0) return;
+                continue;
+            }
+            if (row.matched_stratagem_id != previous_id) return;
+            matched = true;
+        }
+        activating = matched || rows.size() == 1;
+    }
+
+    bool RetryWhileOpening(const HudScanResponse& resp, uint64_t held_ms) {
+        if (!verified_tick || held_ms >= kSettleMs || !resp.cap_ok || !resp.rec.items.empty() ||
+            resp.rec.red_header_detected || resp.rec.disruptor_detected || resp.rec.wipe_in_progress_detected) {
+            *this = {};
+            return false;
+        }
+        if (resp.rec.hud_sliding_in) activating = true;
+        // A detected slide on attempt 2 already gets a faster retry in the normal scheduler.
+        return (resp.attempt_num == 2 && !resp.rec.hud_sliding_in) || (resp.attempt_num == 3 && activating);
+    }
+
+    bool CanUseFor(const WheelItem& item, std::string_view previous_id, uint64_t held_ms,
+                   bool require_live_check = false) const {
+        // Phase 2 can still be in flight when the player releases. Only a pending
+        // selection that must pass a new live check may proceed without its hint.
+        return verified_tick && (activating || require_live_check) && held_ms < kSettleMs && item.stratagem_id != previous_id &&
+               !item.scrambled_live && IsPinnableMissionStratagem(item);
+    }
+};
+
+// A quick selection is bound to a HUD session and a code, never a sector index.
+struct PendingHudSelection {
+    enum class Decision { Ignore, Retry, Confirm, Reject };
+    uint64_t session = 0;
+    uint64_t selected_tick = 0;
+    uint64_t deadline = 0;
+    HWND window = nullptr;
+    WheelItem target;
+
+    static uint64_t Deadline(uint64_t opened, uint64_t selected, int settle_ms) noexcept {
+        // Leave room for a last check on a late release or a longer configured settle.
+        return std::max(opened + std::max<uint64_t>(450, settle_ms + 150), selected + 150);
+    }
+
+    Decision Check(const HudScanResponse& scan, uint64_t now) const {
+        if (!session || !scan.from_wheel_open || scan.wheel_session_id != session) return Decision::Ignore;
+        const auto& hud = scan.rec;
+        if (now >= deadline || scan.cancelled || !scan.cap_ok || hud.red_header_detected ||
+            hud.disruptor_detected || hud.wipe_in_progress_detected || scan.disruptor_wipe_observed) {
+            return Decision::Reject;
+        }
+        if (!scan.HasCallableItems() || hud.hud_sliding_in) return Decision::Retry;
+        for (const auto& item : hud.items) {
+            if (item.stratagem_id != target.stratagem_id) continue;
+            if (item.scrambled_live || item.unknown_new || IsWheelItemBlockedByCooldown(item) ||
+                item.code.empty() || item.code != target.code) return Decision::Reject;
+            if (!item.db_verified || item.fuzzy_repaired) return Decision::Retry;
+            return Decision::Confirm;
+        }
+        // A sliding frame sometimes contains just a stray, unidentified tail.
+        const bool partial = hud.pre_recognized_mid_slide || std::none_of(hud.items.begin(), hud.items.end(),
+            [](const WheelItem& item) { return item.db_verified; });
+        return partial ? Decision::Retry : Decision::Reject;
+    }
 };
 
 struct DebugItemSummary {
@@ -166,6 +304,7 @@ struct DebugSaveDoneEvent {
     int p90_lum = 0;
     std::string stem;
     int total_debug_files = 0;
+    bool auto_equip = false;
 };
 
 struct HudScanServiceNotify {
@@ -196,6 +335,7 @@ public:
     void SetActiveDisruptorCall(uint64_t call_id);
     void SubmitHudScan(HudScanRequest req);
     void SubmitLoadoutScan(LoadoutScanRequest req);
+    void RequestCaptureWarmup(HWND game, float roi_w, float roi_h);
     void RequestReleaseCaptureSession();
     void RequestResetGridHint();
 
@@ -207,6 +347,7 @@ public:
     std::vector<std::string> DrainSavedIconIds();
     int ClearIconCacheSafe(LoadoutRecognizer& rec, const std::filesystem::path& icon_cache_dir, int& out_remaining);
 
+    void EnqueueAutoEquipCapture(AutoEquipDebugTask save);
     void EnqueueDebugCapture(DebugCaptureJob job);
     std::deque<DebugSaveDoneEvent> DrainDebugSaveEvents();
 
@@ -215,8 +356,10 @@ public:
     static int CountIconCacheFiles(const std::filesystem::path& icon_cache_dir);
 
 private:
+    void CancelHudScanLocked(const HudScanRequest& req);
     void HudWorkerLoop();
     void DebugWorkerLoop();
+    void PublishDebugSave(DebugSaveDoneEvent ev, uint64_t generation);
     int CountDebugCaptureFilesUnlocked() const;
     void PruneOldDebugCapturesUnlocked(size_t max_keep) const;
 
@@ -233,6 +376,11 @@ private:
     HANDLE hud_wait_wake_event_ = nullptr;
     bool hud_req_pending_ = false;
     bool loadout_req_pending_ = false;
+    struct WarmupRequest {
+        HWND game = nullptr;
+        float roi_w = 0;
+        float roi_h = 0;
+    } pending_warmup_;
     bool hud_release_session_req_ = false;
     bool hud_reset_grid_hint_req_ = false;
     HudScanRequest pending_hud_req_{};
@@ -254,6 +402,9 @@ private:
     std::deque<IconSaveJob> icon_save_queue_;
     std::vector<std::string> saved_icon_ids_;
     std::deque<DebugCaptureJob> debug_save_queue_;
+    std::deque<AutoEquipDebugTask> auto_equip_saves_;
+    // Clearing takes both locks. Queue and filesystem work can each read under their own lock.
+    uint64_t debug_generation_ = 0;
     std::deque<DebugSaveDoneEvent> debug_done_events_;
     std::thread debug_thread_;
 };

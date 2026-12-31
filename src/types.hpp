@@ -57,6 +57,8 @@ enum class WheelSourceMode : uint8_t {
     Loadout4Plus6 = 1,  // 4 carried loadout slots + 6 custom slots
 };
 
+enum class HudCachePolicy : uint8_t { Smart, Strict, Fast };
+
 enum class OpenKeyBehavior : uint8_t {
     Hold = 0,    // Hold open key to show wheel, release to close/trigger
     Toggle = 1,  // Tap once to open, tap again to close/trigger
@@ -170,6 +172,10 @@ struct GamepadConfig {
     bool aim_crosshair_on_lt = true;                       // Also show AimOnly crosshair while holding LT (L2)
 
     bool operator==(const GamepadConfig&) const = default;
+
+    bool ConfirmWithOpenButton() const noexcept {
+        return confirm_button == GamepadButton::None || confirm_button == open_button;
+    }
 };
 
 struct BgraImage {
@@ -208,6 +214,23 @@ struct CustomSlotConfig {
     bool hotkey_enabled = false;
 };
 
+// Keep game bindings global. Profiles can tune timing, wheel feel and utility hotkeys.
+struct WheelPreferences {
+    int key_hold_ms = 30;
+    int key_gap_ms = 30;
+    int post_open_delay_ms = 35;
+    int hud_settle_delay_ms = 130;
+    HudCachePolicy hud_cache_policy = HudCachePolicy::Smart;
+    float wheel_deadzone_px = 30.0f;
+    float wheel_max_radius_px = 128.0f;
+    float wheel_mouse_sensitivity = 1.0f;
+    float wheel_scale = 1.0f;
+    float wheel_opacity = 0.88f;
+    UINT repeat_last_hotkey_vk = 0;
+    UINT loadout_scan_hotkey_vk = VK_F8;
+    UINT loadout_equip_hotkey_vk = VK_F9;
+};
+
 struct ConfigProfile {
     std::string id;
     std::string name;
@@ -216,6 +239,7 @@ struct ConfigProfile {
     std::array<std::string, 4> loadout_slots{};
     std::array<CustomSlotConfig, 6> custom_slots{};
     CrosshairConfig crosshair{};
+    WheelPreferences wheel{};
 };
 
 struct LoadoutPreset {
@@ -240,7 +264,7 @@ struct RectI {
     }
 };
 
-struct AppConfig {
+struct AppConfig : WheelPreferences {
     UiLanguage language = UiLanguage::ZhCn;
     WheelSourceMode wheel_source_mode = WheelSourceMode::DynamicHud;
 
@@ -255,11 +279,6 @@ struct AppConfig {
     UINT dir_left_vk = 'A';
     UINT dir_right_vk = 'D';
 
-    int key_hold_ms = 30;
-    int key_gap_ms = 30;
-    int post_open_delay_ms = 35;
-    int hud_settle_delay_ms = 130;
-
     bool only_in_game = true;
     bool hud_always_visible_poll = false;
     bool pin_mission_sectors = false;
@@ -270,20 +289,11 @@ struct AppConfig {
     bool enable_file_logging = false;
     CaptureBackend capture_backend = CaptureBackend::Auto;
 
-    float wheel_deadzone_px = 30.0f;
-    float wheel_max_radius_px = 128.0f;
-    float wheel_mouse_sensitivity = 1.0f;
-    float wheel_scale = 1.0f;
-    float wheel_opacity = 0.88f;
-
-    UINT repeat_last_hotkey_vk = 0;  // Default 0 (unbound); optional repeat-last stratagem hotkey
     CrosshairConfig crosshair{};
     GamepadConfig gamepad{};
 
     std::array<std::string, 4> loadout_slots{};
     std::array<CustomSlotConfig, 6> custom_slots{};
-    UINT loadout_scan_hotkey_vk = VK_F8;
-    UINT loadout_equip_hotkey_vk = VK_F9;
     int loadout_equip_step_delay_ms = 180;
     bool loadout_equip_debug_captures = false;
     RectI loadout_anchor_rect{};
@@ -806,11 +816,46 @@ enum class WheelSyncState : uint8_t {
     Unverified = 4,     // DynamicHud: initial scans found 0 callable stratagems (jammer/ion storm/all CD)
 };
 
+inline bool CanCommitWheelItem(HudCachePolicy policy, WheelSyncState state, const WheelItem& chosen,
+                               const std::vector<WheelItem>& latest, uint64_t last_verified, uint64_t now,
+                               bool verified_this_open) {
+    if (chosen.code.empty() || IsWheelItemBlockedByCooldown(chosen)) return false;
+    if (state == WheelSyncState::StaticReady || policy == HudCachePolicy::Fast) return true;
+    if (state == WheelSyncState::Synced) return verified_this_open;
+    if (state == WheelSyncState::Unverified) return false;
+    if (state == WheelSyncState::Scanning) {
+        if (policy != HudCachePolicy::Smart || last_verified == 0 || now < last_verified ||
+            now - last_verified >= 15000) return false;
+    } else if (!verified_this_open) {
+        return false;
+    }
+    // A late result can change the cache while the player is aiming at the previous layout.
+    return !chosen.stratagem_id.empty() && !chosen.unknown_new &&
+           std::any_of(latest.begin(), latest.end(), [&](const WheelItem& item) {
+               return item.stratagem_id == chosen.stratagem_id && item.code == chosen.code &&
+                      !item.unknown_new && !IsWheelItemBlockedByCooldown(item);
+           });
+}
+
 enum class WheelLiveSyncDecision : uint8_t {
     ApplyAndSync = 0,         // Replace active_items (or confirm unchanged) and transition to Synced
     ApplyInPlaceAndSync = 1,  // Same sector layout (angles unchanged): refresh cooldown/icons/codes in-place
     DeferUntilDeadzone = 2,   // Layout/order changed while aiming: keep cursor safe and show UpdatePending
 };
+
+// Keep the angles under the cursor, but let live arrows unlock an old grey pin
+// even when a contextual command was added or removed elsewhere on the wheel.
+inline void RefreshPendingPinnedCooldowns(std::vector<WheelItem>& active, const std::vector<WheelItem>& latest) {
+    for (auto& slot : active) {
+        if (slot.scrambled_live || !IsPinnableMissionStratagem(slot)) continue;
+        for (const auto& item : latest) {
+            if (item.stratagem_id != slot.stratagem_id || item.code != slot.code ||
+                item.scrambled_live || !IsPinnableMissionStratagem(item)) continue;
+            slot.on_cooldown = item.on_cooldown;
+            break;
+        }
+    }
+}
 
 inline bool HasSameSectorLayout(const std::vector<WheelItem>& a,
                                 const std::vector<WheelItem>& b) noexcept {

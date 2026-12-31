@@ -8,19 +8,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <mutex>
-#include <objbase.h>
 #include <string>
-#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -1652,82 +1647,10 @@ void PruneAutoEquipDebugFiles(const std::filesystem::path& dir, size_t max_files
 }
 
 struct DebugCaptureWriter {
-    struct PendingJob {
-        BgraImage img;
-        std::filesystem::path dir;
-        std::filesystem::path png_path;
-        std::filesystem::path json_path;
-        nlohmann::json meta;
-    };
-
-    bool enabled = false;
-    std::filesystem::path dir;
+    bool enabled;
+    const std::filesystem::path& dir;
+    const std::function<void(AutoEquipDebugTask)>& enqueue;
     int saved_count = 0;
-
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::deque<PendingJob> queue;
-    bool stopping = false;
-    std::thread worker;
-
-    DebugCaptureWriter(bool is_enabled, std::filesystem::path capture_dir)
-        : enabled(is_enabled), dir(std::move(capture_dir)) {}
-    DebugCaptureWriter(const DebugCaptureWriter&) = delete;
-    DebugCaptureWriter& operator=(const DebugCaptureWriter&) = delete;
-
-    ~DebugCaptureWriter() {
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            stopping = true;
-        }
-        cv.notify_all();
-        if (worker.joinable()) {
-            worker.join();
-        }
-    }
-
-    void EnsureWorkerStartedLocked() {
-        if (worker.joinable()) return;
-        worker = std::thread([this]() {
-            const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            {
-                FastScreenCapturer worker_cap;
-                for (;;) {
-                    PendingJob job{};
-                    {
-                        std::unique_lock<std::mutex> lk(mtx);
-                        cv.wait(lk, [&]() { return stopping || !queue.empty(); });
-                        if (queue.empty()) {
-                            if (stopping) break;
-                            continue;
-                        }
-                        job = std::move(queue.front());
-                        queue.pop_front();
-                    }
-
-                    try {
-                        std::error_code ec;
-                        std::filesystem::create_directories(job.dir, ec);
-                        std::string save_err;
-                        const bool png_ok = worker_cap.SavePng(job.img, job.png_path, save_err);
-                        job.meta["png_saved"] = png_ok;
-                        if (!png_ok && !save_err.empty()) {
-                            job.meta["png_error"] = save_err;
-                        }
-                        std::ofstream ofs(job.json_path, std::ios::binary | std::ios::trunc);
-                        if (ofs) {
-                            ofs << job.meta.dump(2);
-                        }
-                        PruneAutoEquipDebugFiles(job.dir, kMaxAutoEquipDebugFiles);
-                    } catch (...) {
-                    }
-                }
-            }
-            if (SUCCEEDED(hr)) {
-                ::CoUninitialize();
-            }
-        });
-    }
 
     void Save(const BgraImage& img,
               const std::string& tag,
@@ -1780,27 +1703,29 @@ struct DebugCaptureWriter {
             meta["detail"] = extra_meta;
         }
 
-        PendingJob job{};
-        job.img = img;
-        job.dir = dir;
-        job.png_path = dir / (wstem + L".png");
-        job.json_path = dir / (wstem + L".json");
-        job.meta = std::move(meta);
-
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            constexpr size_t kMaxPendingJobs = 8u;
-            if (queue.size() >= kMaxPendingJobs) {
-                return;
-            }
-            EnsureWorkerStartedLocked();
-            queue.push_back(std::move(job));
+        // The job owns its pixels and paths even after Run returns or another preset starts.
+        auto save = [image = img, folder = dir, wstem, meta = std::move(meta)](FastScreenCapturer& saver) mutable {
+            std::error_code ec;
+            std::filesystem::create_directories(folder, ec);
+            std::string error;
+            const bool saved = saver.SavePng(image, folder / (wstem + L".png"), error);
+            meta["png_saved"] = saved;
+            if (!saved && !error.empty()) meta["png_error"] = error;
+            std::ofstream ofs(folder / (wstem + L".json"), std::ios::binary | std::ios::trunc);
+            if (ofs) ofs << meta.dump(2);
+            ofs.close();
+            PruneAutoEquipDebugFiles(folder, kMaxAutoEquipDebugFiles);
+        };
+        if (enqueue) {
+            enqueue(std::move(save));
+        } else {
+            FastScreenCapturer saver;
+            save(saver);
         }
-        cv.notify_one();
     }
 };
 
-template <typename CaptureFn>
+template <typename CaptureFn, typename SettleFn>
 ScrollStepOutcome ScrollPickerVerified(bool down,
                                        BgraImage& frame,
                                        int& cli_x,
@@ -1809,6 +1734,7 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
                                        ScrollState& st,
                                        AutomationGuard& guard,
                                        CaptureFn&& capture_frame,
+                                       SettleFn&& capture_settled,
                                        int step_delay_ms,
                                        std::string& last_cap_err,
                                        int wheel_ticks = kNormalWheelTicks,
@@ -1846,11 +1772,9 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
                                      st.hover_settled &&
                                      cursor_still_at_target;
 
-        BgraImage pre_frame;
+        BgraImage hovered_frame;
         std::string cap_err;
-        if (already_settled) {
-            pre_frame = frame;
-        } else {
+        if (!already_settled) {
             // Tiny +1px nudge wakes up Stingray UI pointer-over-scroll-container focus reliably.
             if (!guard.MoveMouseAbs(cli_x + std::min(frame.width - 1, static_cast<int>(pt.x) + 1), target_abs_y)) {
                 return false;
@@ -1859,26 +1783,21 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
             if (!guard.MoveMouseAbs(target_abs_x, target_abs_y)) return false;
             if (!guard.SleepInterruptible(40)) return false;
 
-            if (!capture_frame(pre_frame, cli_x, cli_y, cap_err)) {
+            if (!capture_frame(hovered_frame, cli_x, cli_y, cap_err)) {
                 if (!cap_err.empty()) last_cap_err = cap_err;
                 return false;
             }
         }
+        const auto& pre_frame = already_settled ? frame : hovered_frame;
         if (!guard.SendWheelTicks(down, eff_wheel_ticks)) return false;
-        if (!guard.SleepInterruptible(wheel_settle_ms)) return false;
-
         BgraImage next_frame;
-        if (!capture_frame(next_frame, cli_x, cli_y, cap_err)) {
-            if (!cap_err.empty()) last_cap_err = cap_err;
-            return false;
-        }
+        if (!capture_settled(pre_frame, next_frame, grid_roi, layout.player_col, wheel_settle_ms, false)) return false;
         out_mad = LoadoutAutoEquipper::ComputeRoiMad(pre_frame, next_frame, grid_roi);
         frame = std::move(next_frame);
         return true;
     };
 
     auto try_keys = [&](float& out_mad) -> bool {
-        BgraImage pre_frame = frame;
         // 7 presses push past the 5 visible rows so the list actually scrolls (not just shifting the focus border).
         if (!guard.ScrollByKeys(down, 7)) return false;
         if (!guard.SleepInterruptible(step_delay_ms)) return false;
@@ -1889,14 +1808,13 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
             if (!cap_err.empty()) last_cap_err = cap_err;
             return false;
         }
-        out_mad = LoadoutAutoEquipper::ComputeRoiMad(pre_frame, next_frame, grid_roi);
+        out_mad = LoadoutAutoEquipper::ComputeRoiMad(frame, next_frame, grid_roi);
         frame = std::move(next_frame);
         return true;
     };
 
     auto try_category_btn = [&](float& out_mad) -> bool {
         const POINT btn = down ? layout.btn_c_pt : layout.btn_z_pt;
-        BgraImage pre_frame = frame;
         if (!guard.ClickAbs(cli_x + static_cast<int>(btn.x), cli_y + static_cast<int>(btn.y), 50, 40)) {
             return false;
         }
@@ -1908,7 +1826,7 @@ ScrollStepOutcome ScrollPickerVerified(bool down,
             if (!cap_err.empty()) last_cap_err = cap_err;
             return false;
         }
-        out_mad = LoadoutAutoEquipper::ComputeRoiMad(pre_frame, next_frame, grid_roi);
+        out_mad = LoadoutAutoEquipper::ComputeRoiMad(frame, next_frame, grid_roi);
         frame = std::move(next_frame);
         return true;
     };
@@ -2090,6 +2008,34 @@ float LoadoutAutoEquipper::ComputeRoiMad(const BgraImage& a,
 
     if (samples == 0) return 0.0f;
     return static_cast<float>(static_cast<double>(sum_abs) / (static_cast<double>(samples) * 3.0));
+}
+
+bool LoadoutAutoEquipper::PanelHasSettled(const BgraImage& before, const BgraImage& probe,
+                                          const BgraImage& after, const RectI& roi, bool slot_click) {
+    if (probe.Empty() || after.Empty() || before.Empty() || !roi.Valid() || roi.x < 0 || roi.y < 0 ||
+        !roi.MatchesResolution(after.width, after.height) || before.width != after.width || before.height != after.height ||
+        roi.x > after.width - roi.w || roi.y > after.height - roi.h || probe.width != roi.w || probe.height != roi.h) {
+        return false;
+    }
+
+    // Use a stronger threshold than the final verification. A hover highlight alone
+    // must not shorten the delay, nor should the picker closing after a replacement.
+    const float change = ComputeRoiMad(before, after, roi);
+    if (change < (slot_click ? 8.0f : kScrollMadThreshold)) return false;
+    if (slot_click && change >= kPickerClosedTopMad) return false;
+    uint64_t diff = 0, samples = 0;
+    for (int y = 0; y < roi.h; y += 4) {
+        const auto* earlier = probe.bgra.data() + static_cast<size_t>(y) * roi.w * 4u;
+        const auto* latest = after.bgra.data() + (static_cast<size_t>(y + roi.y) * after.width + roi.x) * 4u;
+        for (int x = 0; x < roi.w; x += 4) {
+            for (int channel = 0; channel < 3; ++channel) {
+                const int i = x * 4 + channel;
+                diff += std::abs(earlier[i] - latest[i]);
+                ++samples;
+            }
+        }
+    }
+    return diff <= samples;  // At most one RGB level per channel between observations.
 }
 
 bool LoadoutAutoEquipper::PassesStratagemColorGate(const BgraImage& frame,
@@ -2639,10 +2585,13 @@ AutoEquipResult LoadoutAutoEquipper::Run(
     std::function<void(int step_done, int total_steps, const std::string& status_msg)> on_progress) {
     AutoEquipResult res{};
     const bool en = IsEnglish(req.language);
+    const auto run_started = std::chrono::steady_clock::now();
 
     auto trace = [&](const std::string& line) {
         if (res.trace_lines.size() < 48u) {
-            res.trace_lines.push_back(line);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - run_started).count();
+            res.trace_lines.push_back(line + " elapsed=" + std::to_string(elapsed) + "ms");
         }
     };
 
@@ -2760,6 +2709,40 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         return true;
     };
 
+    // Keep the small probe DIB separate so an extra check never evicts the full 4K buffer.
+    FastScreenCapturer panel_probe;
+    int cli_x = 0, cli_y = 0;
+    std::string last_cap_err;
+    auto capture_settled = [&](const BgraImage& before, BgraImage& after, const RectI& roi,
+                               int col, int wait_ms, bool slot_click) {
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + milliseconds(wait_ms);
+        if (req.backend == CaptureBackend::GdiSafe && step_delay_ms <= 180 && wait_ms >= 180 && roi.Valid()) {
+            if (!guard.SleepInterruptible(wait_ms / 2 - 10)) return false;
+            const BgraImage probe = panel_probe.CaptureGdiRegion(effective_wnd, roi);
+            if (!probe.Empty() && steady_clock::now() + milliseconds(55) < deadline) {
+                if (!guard.SleepInterruptible(40)) return false;
+                std::string error;
+                if (capture_frame(after, cli_x, cli_y, error) && PanelHasSettled(before, probe, after, roi, slot_click) &&
+                    DetectPickerLayout(after, col).open) {
+                    trace("AutoEquip panel stable, normal wait=" + std::to_string(wait_ms) + "ms");
+                    return !guard.CheckAbort();
+                }
+            }
+        }
+        const auto remaining = std::chrono::ceil<milliseconds>(deadline - steady_clock::now()).count();
+        if (!guard.SleepInterruptible(static_cast<int>(remaining))) return false;
+        return capture_frame(after, cli_x, cli_y, last_cap_err);
+    };
+
+    auto capture_open_picker = [&](BgraImage& image, int col, int wait_ms) {
+        const auto slots = ComputePlayerSlotRects(image.width, image.height, col, true);
+        RectI strip = slots.front();
+        if (strip.Valid() && slots.back().Valid()) strip.w = slots.back().x + slots.back().w - strip.x;
+        const auto before = std::move(image);
+        return capture_settled(before, image, strip, col, wait_ms, false);
+    };
+
     const int total_steps = static_cast<int>(targets.size());
     if (on_progress) {
         on_progress(0, total_steps, en ? "Detecting Hellpod stratagem picker..." : "正在定位空投舱战备选择列表...");
@@ -2767,9 +2750,6 @@ AutoEquipResult LoadoutAutoEquipper::Run(
 
     // Step 1: Capture initial frame and detect whether the Stratagem Picker is already open (or open it from Shot 1).
     BgraImage frame;
-    int cli_x = 0;
-    int cli_y = 0;
-    std::string last_cap_err;
     if (!capture_frame(frame, cli_x, cli_y, last_cap_err)) {
         if (guard.Aborted()) {
             res.cancelled = true;
@@ -2799,6 +2779,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
     DebugCaptureWriter dbg{
         req.save_debug_captures && !req.debug_capture_dir.empty(),
         req.debug_capture_dir,
+        req.enqueue_debug_capture,
     };
 
     {
@@ -2890,12 +2871,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                     }
                     return res;
                 }
-                if (!guard.SleepInterruptible(step_delay_ms + (open_try == 0 ? 150 : 210))) {
-                    res.cancelled = true;
-                    res.message = FormatAbortMessage(guard.abort_reason, res, en);
-                    return res;
-                }
-                if (!capture_frame(frame, cli_x, cli_y, last_cap_err)) {
+                if (!capture_open_picker(frame, closed_col, step_delay_ms + (open_try == 0 ? 150 : 210))) {
                     res.cancelled = guard.Aborted();
                     res.message = res.cancelled
                         ? FormatAbortMessage(guard.abort_reason, res, en)
@@ -3049,11 +3025,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
         if (!guard.ClickAbs(cli_x + static_cast<int>(slot_pt.x), cli_y + static_cast<int>(slot_pt.y), 65, 45)) {
             return false;
         }
-        if (!guard.SleepInterruptible(step_delay_ms + 140)) return false;
-        if (!capture_frame(frame, cli_x, cli_y, cap_err)) {
-            if (!cap_err.empty()) last_cap_err = cap_err;
-            return false;
-        }
+        if (!capture_open_picker(frame, locked_col, step_delay_ms + 140)) return false;
         layout = DetectPickerLayout(frame, locked_col);
         if (layout.open) {
             current_open_slot_idx = chosen_slot;
@@ -3079,16 +3051,13 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                               std::to_string(total_steps) + ")：" + name));
         }
 
-        const BgraImage pre_click_frame = frame;
         scroll_state.hover_settled = false;
         if (!guard.ClickAbs(cli_x + target_fx, cli_y + target_fy, 65, 45)) return false;
-        if (!guard.SleepInterruptible(std::max(step_delay_ms, 180))) return false;
+        const BgraImage pre_click_frame = std::move(frame);
+        if (!capture_settled(pre_click_frame, frame, layout.top_slots_roi, locked_col,
+                             std::max(step_delay_ms, 180), true)) return false;
 
         std::string cap_err;
-        if (!capture_frame(frame, cli_x, cli_y, cap_err)) {
-            if (!cap_err.empty()) last_cap_err = cap_err;
-            return false;
-        }
 
         float top_mad = ComputeRoiMad(pre_click_frame, frame, layout.top_slots_roi);
         HellpodPickerLayout post_layout = DetectPickerLayout(frame, locked_col);
@@ -3283,7 +3252,7 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                     layout, down, min_target_cat, max_target_cat, /*reverse_pass=*/(dir_pass > 0));
                 const ScrollStepOutcome step = ScrollPickerVerified(
                     down, frame, cli_x, cli_y, layout, scroll_state, guard,
-                    capture_frame, step_delay_ms, last_cap_err,
+                    capture_frame, capture_settled, step_delay_ms, last_cap_err,
                     wheel_ticks,
                     /*allow_category_fallback=*/(dir_pass > 0));
                 if (!step.ok) {

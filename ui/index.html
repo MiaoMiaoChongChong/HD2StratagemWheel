@@ -146,6 +146,7 @@
             <span id="hudTimingText" style="color:var(--muted);font-weight:400;font-size:12px;">尚未在战局触发识别</span>
           </span>
         </h3>
+        <div id="lastCallStatus" class="sub" style="margin-bottom:10px;" hidden></div>
         <div id="hudItemsBox" class="hud-chip-grid">
           <div style="color:var(--muted);grid-column:1 / -1;" data-i18n="hudEmptyHint">进入游戏按呼出键（默认左 Ctrl）后，此处将显示从左上角 HUD 实时识别出的全部可用战备与双向校验状态。</div>
         </div>
@@ -159,7 +160,7 @@
       <div class="card">
         <h3>
           <span data-i18n="profilesCardTitle">配置预设管理（虫族 / 机器人 / 光能族等一键切换）</span>
-          <span style="color:var(--muted);font-size:12px;font-weight:400;" data-i18n="profilesCardSub">独立保存：轮盘模式、固定扇区、4+6 槽位快捷键、辅助准星</span>
+          <span style="color:var(--muted);font-size:12px;font-weight:400;" data-i18n="profilesCardSub">每套预设独立保存轮盘模式与手感、发键和抓帧时间、槽位、快捷键及准星</span>
         </h3>
         <div class="inline-form" style="margin-top:0;">
           <select id="selProfileOverview" style="min-width:170px;" onchange="onSwitchProfile(this.value)"></select>
@@ -335,13 +336,31 @@
           <div class="row"><div class="row-label"><div class="name" data-i18n="dirRightLabel">右 (Right)</div></div><button id="btnDirRight" class="key-btn" onclick="startRecordKey('dir_right_vk', this)">Right</button></div>
         </div>
         <div class="row">
-          <div class="row-label"><div class="name" data-i18n="keyTimingName">单键按压时长 / 键间间隔（ms）</div><div class="sub" data-i18n="keyTimingSub">默认 30ms / 30ms（已在 4K 实机验证 100% 稳定）</div></div>
+          <div class="row-label"><div class="name" data-i18n="keyTimingName">单键按压时长 / 键间间隔（ms）</div><div class="sub" data-i18n="keyTimingSub">默认 30 / 30 ms。开启帧生成时请参考原始渲染帧率，低帧漏键时可同时调大两项。</div></div>
           <div style="display:flex;gap:8px;align-items:center;">
-            <input id="inpHoldMs" type="number" min="12" max="150" style="width:74px" oninput="markDirty()" onchange="markDirty()" />
+            <input id="inpHoldMs" type="number" min="12" max="150" style="width:74px" oninput="markDirty(); renderTimingSuggestion()" onchange="markDirty()" />
             <span style="color:var(--muted)">/</span>
-            <input id="inpGapMs" type="number" min="12" max="150" style="width:74px" oninput="markDirty()" onchange="markDirty()" />
+            <input id="inpGapMs" type="number" min="12" max="150" style="width:74px" oninput="markDirty(); renderTimingSuggestion()" onchange="markDirty()" />
           </div>
         </div>
+        <details class="timing-calibration">
+          <summary data-i18n="timingCalibrate">低帧率发键校准（实验性）</summary>
+          <div class="row">
+            <div class="row-label">
+              <label class="name" for="inpBaseFps" data-i18n="baseFpsLabel">实战原始低帧率（FPS）</label>
+              <div class="sub" data-i18n="baseFpsHint">填写帧生成前的低帧率，或导入战斗期间的 PresentMon CSV。按单帧耗时或 CSV 的 P99 帧耗时加 20% 余量，建议范围 30～150 ms。只延长偏短的按压或间隔，保存后生效。</div>
+            </div>
+            <div class="timing-actions">
+              <input id="inpBaseFps" type="number" min="10" max="1000" step="any" placeholder="FPS" oninput="previewBaseFps()" />
+              <input id="timingCsv" type="file" accept=".csv" hidden onchange="readTimingCapture(this)" />
+              <button class="btn" type="button" data-i18n="importTimingCsv" onclick="document.getElementById('timingCsv').click()">导入 CSV</button>
+            </div>
+          </div>
+          <div class="timing-actions">
+            <span id="timingSuggestion" role="status"></span>
+            <button class="btn" type="button" id="applyTimingFloor" hidden data-i18n="applyTimingFloor" onclick="applyTimingFloor()">填入建议值</button>
+          </div>
+        </details>
         <div class="row">
           <div class="row-label"><div class="name" data-i18n="hudDelayName">HUD 展开后等待抓帧延迟（ms）</div><div class="sub" data-i18n="hudDelaySub">按 Ctrl 后等待游戏战备栏动画展开的毫秒数，默认 130ms</div></div>
           <input id="inpHudDelay" type="number" min="50" max="500" style="width:86px" oninput="markDirty()" onchange="markDirty()" />
@@ -363,6 +382,17 @@
             <div class="sub" data-i18n="hudPollSub">若你在游戏设置里开了「战备列表：常显」，开启此项可后台静默刷新，按 Ctrl 零延迟出最新轮盘</div>
           </div>
           <input id="chkHudPoll" type="checkbox" onchange="markDirty()" />
+        </div>
+        <div class="row">
+          <div class="row-label">
+            <div class="name" id="cachePolicyLabel" data-i18n="cachePolicyName">实时轮盘缓存呼叫</div>
+            <div class="sub" data-i18n="cachePolicySub">智能模式可提前选择 15 秒内核验过的战备。按住呼出键时，提前松手会短暂等待战备栏确认目标，超时自动取消。严格模式需等本轮识别完成再选择，极速模式允许直接使用旧缓存。</div>
+          </div>
+          <select id="selCachePolicy" onchange="markDirty()" aria-labelledby="cachePolicyLabel">
+            <option value="smart" data-i18n="cacheSmart">智能（推荐）</option>
+            <option value="strict" data-i18n="cacheStrict">严格</option>
+            <option value="fast" data-i18n="cacheFast">极速</option>
+          </select>
         </div>
         <div class="row">
           <div class="row-label">
@@ -608,7 +638,7 @@
         <div class="row">
           <div class="row-label">
             <div class="name" data-i18n="loadoutEquipDelayName">配装点击/滚轮间隔 (ms)</div>
-            <div class="sub" data-i18n="loadoutEquipDelaySub">每次点选槽位或滚轮翻页后的等待时间（80~500ms，默认 180ms；帧率较低或动画偏慢时可适当调大）</div>
+            <div class="sub" data-i18n="loadoutEquipDelaySub">默认 180 ms。打开列表、点选或滚动后，画面变化并停稳可提前继续。设置高于 180 ms 时使用固定等待。</div>
           </div>
           <input id="inpLoadoutEquipDelay" type="number" min="80" max="500" value="180" style="width:86px" oninput="markDirty()" onchange="markDirty()" />
         </div>
@@ -823,7 +853,7 @@
         <div class="row">
           <div class="row-label">
             <div class="name" data-i18n="gpConfirmBtnName">确认呼叫按键</div>
-            <div class="sub" data-i18n="gpConfirmBtnSub">默认松开呼出键确认（点按切换模式下为再次点按呼出键），避免误开枪或误切武器</div>
+            <div class="sub" data-i18n="gpConfirmBtnSub">默认或与呼出键相同时，按住模式松手确认，点按切换模式再次点按确认。</div>
           </div>
           <select id="selGpConfirmBtn" onchange="markDirty()">
             <option value="0" data-i18n="gpConfirmRelease">松开呼出键确认（推荐 · 无误触）</option>
@@ -983,6 +1013,7 @@
 
 <script src="js/i18n.js"></script>
 <script src="js/core.js"></script>
+<script src="js/timing.js"></script>
 <script src="js/controls.js"></script>
 <script src="js/autoequip.js"></script>
 <script src="js/slots_library.js"></script>

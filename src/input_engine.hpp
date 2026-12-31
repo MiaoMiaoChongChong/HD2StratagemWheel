@@ -18,7 +18,7 @@
 namespace hd2 {
 
 enum class MacroOpenAction : uint8_t {
-    NoneMenuAlreadyOpen = 0,  // User is already holding/toggled open key -> send directions directly
+    NoneMenuAlreadyOpen = 0,  // The open key is already held or the menu was toggled open
     HoldOpenKeyDuring = 1,    // Press open_key down -> send directions -> release open_key (for Hold mode after release or direct hotkeys)
     TapToggleOpenKey = 2,     // Tap open_key once to re-open menu -> send directions (for Toggle mode)
 };
@@ -70,12 +70,30 @@ struct MacroJob {
     int key_gap_ms = 30;
     int pre_open_delay_ms = 0;       // Settle wait before pressing open_key (0 for direct hotkeys, >0 after ReleaseOpenKey)
     int post_open_delay_ms = 35;
+    uint64_t selected_tick = 0; // Wheel confirmation, before any live HUD verification.
     MacroOpenAction open_action = MacroOpenAction::HoldOpenKeyDuring;
     uint64_t hold_token = 0;
     uint64_t wheel_session = 0;
     uint64_t queued_tick = 0;
     bool only_in_game = true;             // Abort remaining keystrokes cleanly if helldivers2.exe loses foreground mid-macro
     std::string label;
+    uint64_t call_id = 0;  // Zero for menu-only jobs.
+    std::string stratagem_id;
+    std::string name_zh;
+    std::string name_en;
+    bool scrambled = false;
+};
+
+struct MacroResult {
+    bool ok = false;
+    DWORD error_code = 0;
+    std::string info;
+    uint64_t finished_tick = 0;
+    MacroJob job;
+
+    bool CanCommitAfter(uint64_t previous_call_id) const noexcept {
+        return ok && !job.code.empty() && job.call_id > previous_call_id;
+    }
 };
 
 struct InputCallbacks {
@@ -91,7 +109,7 @@ struct InputCallbacks {
     std::function<void()> on_crosshair_toggle_hotkey;
     std::function<void()> on_repeat_last_hotkey;
     std::function<void(AimMouseEvent ev)> on_aim_mouse_event;
-    std::function<void(bool ok, DWORD error_code, const std::string& info)> on_macro_done;
+    std::function<void(const MacroResult&)> on_macro_done;
 };
 
 class InputEngine {
@@ -128,9 +146,10 @@ public:
     bool BeginSyntheticDisruptorHoldDown(UINT open_vk);
     void ReleaseWheelHold();
 
-    // While a deferred Cognitive Disruptor call is waiting for post-wipe capture, observes RMB (pass-through,
+    // While a deferred call is waiting for HUD verification, observes RMB (pass-through,
     // never swallowed so ADS stays instant!) and Esc (swallowed so HD2 pause menu doesn't pop up) to cancel immediately.
     void SetDisruptorCancelGate(bool active, bool allow_rmb, uint64_t max_duration_ms = 1800);
+    bool ClaimDeferredCall() { return disruptor_cancel_gate_active_.exchange(false); }
 
     // Enqueues a ScanCode SendInput stratagem call on the dedicated worker thread.
     void EnqueueMacro(MacroJob job);
@@ -146,12 +165,6 @@ public:
     static bool ShouldAcceptMacroJob(const MacroJob& job) noexcept;
 
 private:
-    struct MacroDonePayload {
-        bool ok = false;
-        DWORD error_code = 0;
-        std::string info;
-    };
-
     static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wp, LPARAM lp);
@@ -241,7 +254,7 @@ private:
     std::thread worker_thread_;
 
     std::mutex done_mtx_;
-    std::queue<MacroDonePayload> done_queue_;
+    std::queue<MacroResult> done_queue_;
 };
 
 }  // namespace hd2

@@ -4,6 +4,7 @@
 #include "hd2_settings.hpp"
 #include "hud_cooldown_reader.hpp"
 #include "hud_recognizer.hpp"
+#include "hud_scan_service.hpp"
 #include "input_engine.hpp"
 #include "loadout_auto_equip.hpp"
 #include "loadout_picker_overlay.hpp"
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <string>
 #include <unordered_set>
@@ -791,10 +793,41 @@ void TestGamepadAndWheelMath() {
     hd2::AppConfig restored = hd2::DefaultConfig();
     hd2::ConfigFromJson(j, restored);
     CHECK(restored.gamepad == cfg.gamepad, "GamepadConfig JSON round-trips identically");
+    CHECK(!restored.gamepad.ConfirmWithOpenButton(), "A distinct confirmation key stays independent");
+    hd2::ConfigFromJson({{"gamepad", {{"open_button", 1}, {"confirm_button", 1}, {"open_behavior", "hold"}}}}, restored);
+    CHECK(restored.gamepad.confirm_button == hd2::GamepadButton::None && restored.gamepad.ConfirmWithOpenButton(),
+          "Holding and confirming with LB normalizes to release-to-confirm");
+    hd2::Hd2UserSettings settings{};
+    settings.input.gamepad_open_from_file = true;
+    settings.input.gamepad_open_button = hd2::GamepadButton::A;
+    hd2::ApplyHd2SettingsToConfig(cfg, settings, false, false, true);
+    CHECK(cfg.gamepad.open_button == hd2::GamepadButton::A && cfg.gamepad.confirm_button == hd2::GamepadButton::None,
+          "Syncing the gamepad opener also resolves a newly overlapping confirmation key");
 }
 
 void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
     std::cout << "--- TestLoadoutAutoEquipLocator ---\n";
+
+    {
+        using Equip = hd2::LoadoutAutoEquipper;
+        const hd2::RectI strip{12, 4, 16, 8, 32, 16};
+        const hd2::BgraImage before{32, 16, std::vector<uint8_t>(32 * 16 * 4, 0)};
+        hd2::BgraImage after = before;
+        hd2::BgraImage probe{16, 8, std::vector<uint8_t>(16 * 8 * 4, 15)};
+        for (int y = 4; y < 12; ++y) {
+            auto first = after.bgra.begin() + (y * 32 + 12) * 4;
+            std::fill_n(first, 16 * 4, static_cast<uint8_t>(15));
+        }
+        CHECK(Equip::PanelHasSettled(before, probe, after, strip, true), "Stable changed top slots can proceed early");
+        CHECK(Equip::PanelHasSettled(before, probe, after, strip, false), "Stable changed scroll ROI can proceed early");
+        CHECK(!Equip::PanelHasSettled(after, probe, after, strip, true), "An unchanged slot still waits for verification");
+        CHECK(!Equip::PanelHasSettled(before, {}, after, strip, false), "A missing ROI sample uses normal wait");
+        CHECK(!Equip::PanelHasSettled(before, probe, after, {20, 4, 16, 8}, true), "Out of bounds ROI is rejected");
+        std::fill(probe.bgra.begin(), probe.bgra.end(), uint8_t{60});
+        CHECK(!Equip::PanelHasSettled(before, probe, after, strip, false), "A moving list cannot finish early");
+        std::fill(after.bgra.begin(), after.bgra.end(), uint8_t{60});
+        CHECK(!Equip::PanelHasSettled(before, probe, after, strip, true), "Picker closing still waits the full delay");
+    }
 
     // Build 4 visually distinct synthetic 96x96 icons (2 red, 1 blue, 1 green) via software SVG rasterizer.
     const std::pair<std::string, std::string> samples[4] = {
@@ -1274,6 +1307,30 @@ void TestLoadoutAutoEquipLocator(const hd2::StratagemDatabase& db) {
 }
 
 void TestOpenKeyHold() {
+    hd2::MacroResult result{};
+    result.job.code = hd2::StringToCode("URR");
+    result.job.call_id = 4;
+    CHECK(!result.CanCommitAfter(2), "Failed or superseded inputs never replace the last completed call");
+    result.ok = true;
+    CHECK(result.CanCommitAfter(2) && !result.CanCommitAfter(4) && !result.CanCommitAfter(5),
+          "Only a newly completed call may update history and cooldowns");
+    result.job.code.clear();
+    CHECK(!result.CanCommitAfter(2), "Menu taps never replace the last completed stratagem");
+    hd2::HudCooldownObservation evidence{};
+    evidence.matched_stratagem_id = "orbital_laser";
+    evidence.kind = hd2::HudRowTimerKind::InboundOrActive;
+    CHECK(hd2::IsRecentCallObservation(evidence, "orbital_laser", 1000, 1300) &&
+          !hd2::IsRecentCallObservation(evidence, "orbital_laser", 1000, 950) &&
+          !hd2::IsRecentCallObservation(evidence, "orbital_laser", 1000, 16001) &&
+          !hd2::IsRecentCallObservation(evidence, "resupply", 1000, 1300),
+          "Only matching HUD rows captured soon after sending count as follow-up observations");
+    evidence.kind = hd2::HudRowTimerKind::Cooldown;
+    CHECK(!hd2::IsRecentCallObservation(evidence, "orbital_laser", 1000, 1300), "Unreadable timers are inconclusive");
+    evidence.seconds_remaining = 30;
+    CHECK(hd2::IsRecentCallObservation(evidence, "orbital_laser", 1000, 1300), "Matching positive timers are reported");
+    evidence.kind = hd2::HudRowTimerKind::AirDefenseBlocked;
+    CHECK(!hd2::IsRecentCallObservation(evidence, "orbital_laser", 1000, 1300), "AA block is not evidence of deployment");
+
     using Release = hd2::OpenKeyHold::Release;
     hd2::OpenKeyHold hold;
     auto start_press = [&]() {
@@ -1794,6 +1851,35 @@ void TestLowRiskReliabilityFixes() {
               "Partial switch preserves target profile loadout_slots (not clobbered by p1)");
     }
 
+    {
+        auto cfg = hd2::DefaultConfig();
+        const std::string first = cfg.active_profile_id;
+        const auto second = hd2::CreateProfileFromActive(cfg, "Second");
+        auto legacy = hd2::ConfigToJson(cfg);
+        for (auto& profile : legacy["profiles"]) profile.erase("wheel");
+        legacy["key_hold_ms"] = 36;
+        legacy["hud_settle_delay_ms"] = 125;
+        legacy["wheel_mouse_sensitivity"] = 0.6f;
+        legacy["loadout_scan_hotkey_vk"] = VK_F6;
+        auto restored = hd2::DefaultConfig();
+        hd2::ConfigFromJson(legacy, restored);
+        CHECK(restored.key_hold_ms == 36 && restored.hud_settle_delay_ms == 125 &&
+              restored.wheel_mouse_sensitivity == 0.6f && restored.loadout_scan_hotkey_vk == VK_F6,
+              "Legacy profiles inherit shared timing, sensitivity and hotkeys");
+        hd2::ConfigFromJson({{"active_profile_id", first}, {"key_gap_ms", 42}, {"wheel_scale", 1.3f},
+                             {"hud_cache_policy", "strict"}, {"loadout_scan_hotkey_vk", VK_F7}}, restored);
+        CHECK(restored.key_hold_ms == 36 && restored.key_gap_ms == 42 && restored.hud_settle_delay_ms == 125,
+              "Legacy inactive profiles inherit settings before a partial profile change");
+        auto reloaded = hd2::DefaultConfig();
+        hd2::ConfigFromJson(hd2::ConfigToJson(restored), reloaded);
+        CHECK(hd2::SwitchActiveProfile(reloaded, second) && reloaded.key_gap_ms == 30 &&
+              reloaded.wheel_scale == 1.0f && reloaded.loadout_scan_hotkey_vk == VK_F6 &&
+              reloaded.hud_cache_policy == hd2::HudCachePolicy::Smart, "Second profile retains independent preferences");
+        CHECK(hd2::SwitchActiveProfile(reloaded, first) && reloaded.key_gap_ms == 42 &&
+              reloaded.wheel_scale == 1.3f && reloaded.loadout_scan_hotkey_vk == VK_F7 &&
+              reloaded.hud_cache_policy == hd2::HudCachePolicy::Strict, "Profile preferences survive a round trip");
+    }
+
     // 3. MergeWikiCargoJson survives null fields in Cargo rows
     {
         nlohmann::json rows = nlohmann::json::array();
@@ -2177,34 +2263,59 @@ void TestWgcHdrCaptureAndToneMapping() {
           "HDR LUT maps NaN to 0");
 
     // Live MTA worker test: verify persistent WGC HDR capture (or clean GDI fallback on SDR) + clean teardown.
-    bool cap1_ok = false;
-    bool cap2_ok = false;
-    bool used_hdr = false;
-    double ms1 = 0.0;
-    double ms2 = 0.0;
-    std::string err1;
+    hd2::CaptureFrameResult cold, next, warm;
+    bool prepared = false;
+    bool region_ok = false;
+    bool bad_region_rejected = false;
+    bool session_released = false;
+    double cold_wall_ms = 0.0;
+    double prepare_ms = 0.0;
+    double warm_wall_ms = 0.0;
     std::thread worker([&]() {
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             hd2::FastScreenCapturer cap;
-            const auto r1 = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
-            cap1_ok = r1.ok && !r1.image.Empty();
-            used_hdr = r1.used_hdr;
-            ms1 = r1.elapsed_ms;
-            err1 = r1.error;
-            const auto r2 = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
-            cap2_ok = r2.ok && !r2.image.Empty();
-            ms2 = r2.elapsed_ms;
+            using Clock = std::chrono::steady_clock;
+            auto elapsed = [](Clock::time_point start) {
+                return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            };
+            const auto cold_start = Clock::now();
+            cold = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
+            cold_wall_ms = elapsed(cold_start);
+            next = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
             cap.ReleaseCaptureSession();
+            const auto prepare_start = Clock::now();
+            prepared = cap.PrepareHudCapture(nullptr, 0.26f, 0.66f);
+            prepare_ms = elapsed(prepare_start);
+            const auto warm_start = Clock::now();
+            warm = cap.CaptureHudRoi(nullptr, 0.26f, 0.66f, hd2::CaptureBackend::WgcHdr);
+            warm_wall_ms = elapsed(warm_start);
+            cap.ReleaseCaptureSession();
+            session_released = !cap.HasWgcSession();
+            const auto probe = cap.CaptureGdiRegion(nullptr, {5, 8, 32, 24, cold.full_width, cold.full_height});
+            region_ok = !probe.Empty() && probe.width == 32 && probe.height == 24;
+            bad_region_rejected = cap.CaptureGdiRegion(nullptr, {-1, 0, 32, 24}).Empty() &&
+                                  cap.CaptureGdiRegion(nullptr, {0, 0, 32, 24, 1, 1}).Empty();
             cap.ReleaseGdiCache();
         }
         if (SUCCEEDED(hr)) CoUninitialize();
     });
     worker.join();
-    std::cout << "  Live WGC HDR probe: ok1=" << cap1_ok << " ok2=" << cap2_ok
-              << " used_hdr=" << used_hdr << " ms1=" << ms1 << "ms ms2=" << ms2
-              << "ms" << (err1.empty() ? "" : (" note=" + err1)) << "\n";
-    CHECK(cap1_ok && cap2_ok, "FastScreenCapturer WgcHdr captures two consecutive frames cleanly (with GDI fallback on SDR)");
+    std::cout << "  Live WGC HDR probe: ok1=" << cold.ok << " ok2=" << next.ok
+              << " used_hdr=" << cold.used_hdr << " ms1=" << cold.elapsed_ms << "ms ms2=" << next.elapsed_ms
+              << "ms" << (cold.error.empty() ? "" : (" note=" + cold.error)) << "\n";
+    CHECK(cold.ok && !cold.image.Empty() && next.ok && !next.image.Empty(),
+          "FastScreenCapturer WgcHdr captures two consecutive frames cleanly (with GDI fallback on SDR)");
+    std::cout << "  Cold capture: wall=" << cold_wall_ms << "ms setup=" << cold.setup_ms << "ms reported=" << cold.elapsed_ms
+              << "ms; prepared=" << prepared << " in " << prepare_ms << "ms; warm capture: used_hdr=" << warm.used_hdr
+              << " wall=" << warm_wall_ms << "ms setup=" << warm.setup_ms << "ms reported=" << warm.elapsed_ms << "ms\n";
+    CHECK(cold.elapsed_ms >= cold.setup_ms && cold.elapsed_ms <= cold_wall_ms &&
+          warm.elapsed_ms >= warm.setup_ms && warm.elapsed_ms <= warm_wall_ms,
+          "HUD capture elapsed time includes setup and stays within the caller's measured time");
+    CHECK(warm.ok && !warm.image.Empty() && warm.image.width == cold.image.width &&
+          warm.image.height == cold.image.height && session_released,
+          "Prepared capture preserves ROI sizing and session teardown");
+    CHECK(region_ok && bad_region_rejected, "GDI accepts small offset regions and rejects invalid or resized regions");
 }
 
 void TestWheelSyncStateLogic() {
@@ -2244,6 +2355,70 @@ void TestWheelSyncStateLogic() {
         make_item("di_2_shield_piercer", "DLRUD", hd2::StratagemColor::Blue, false),
     };
 
+    using Policy = hd2::HudCachePolicy;
+    using State = hd2::WheelSyncState;
+    const auto& pack = base_pinned[1];
+    hd2::HudCacheVerification verification;
+    hd2::HudScanResponse live{};
+    live.cap_ok = true;
+    live.rec.ok = true;
+    live.rec.items = {pack};
+    live.capture_start_tick = 1000;
+    live.wheel_session_id = 7;
+    verification.Observe(live);
+    CHECK(verification.VerifiedFor(7) && !verification.VerifiedFor(8),
+          "A ready HUD scan verifies only its own wheel opening");
+    hd2::HudScanResponse empty_scan{};
+    verification.Observe(empty_scan);
+    empty_scan.cancelled = true;
+    verification.Observe(empty_scan);
+    CHECK(verification.captured_tick == 1000, "A cancelled scan does not count as a second miss");
+    empty_scan.cancelled = false;
+    verification.Observe(empty_scan);
+    CHECK(!verification.VerifiedFor(7) && !verification.captured_tick,
+          "Two empty background or late results invalidate the recent preview");
+    live.wheel_session_id = 0;
+    verification.Observe(live);
+    CHECK(verification.captured_tick == 1000 && !verification.VerifiedFor(0) && !verification.VerifiedFor(7),
+          "A background scan can restore the preview but cannot verify an open wheel");
+    live.rec.wipe_in_progress_detected = true;
+    verification.Observe(live);
+    CHECK(!verification.captured_tick && !live.HasCallableItems(),
+          "A partial Disruptor wipe invalidates cached codes even if some rows are readable");
+    CHECK(hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, pack, base_pinned, 1000, 1500, false),
+          "Smart permits a quick flick with a recently verified preview");
+    CHECK(!hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, pack, base_pinned, 1000, 16000, false) &&
+          !hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, pack, base_pinned, 0, 1500, false),
+          "Smart rejects stale or invalidated previews");
+    CHECK(!hd2::CanCommitWheelItem(Policy::Smart, State::Unverified, pack, base_pinned, 1000, 1500, false) &&
+          hd2::CanCommitWheelItem(Policy::Fast, State::Unverified, pack, base_pinned, 1000, 1500, false),
+          "Repeated empty scans block stale input unless explicitly configured for fast cache");
+    CHECK(!hd2::CanCommitWheelItem(Policy::Strict, State::Scanning, pack, base_pinned, 1000, 1500, false) &&
+          hd2::CanCommitWheelItem(Policy::Strict, State::Synced, pack, base_pinned, 1000, 1500, true) &&
+          hd2::CanCommitWheelItem(Policy::Strict, State::StaticReady, pack, empty_items, 0, 1500, false),
+          "Strict waits for live scans and leaves the 4+6 wheel usable");
+    CHECK(!hd2::CanCommitWheelItem(Policy::Strict, State::UpdatePending, pack, base_pinned, 1000, 1500, false) &&
+          !hd2::CanCommitWheelItem(Policy::Strict, State::Synced, pack, base_pinned, 1000, 1500, false) &&
+          hd2::CanCommitWheelItem(Policy::Strict, State::UpdatePending, pack, base_pinned, 1000, 1500, true),
+          "Strict requires a ready scan from this wheel even if the cooldown pass changes the layout");
+    CHECK(!hd2::CanCommitWheelItem(Policy::Fast, State::Unverified, base_pinned.back(), base_pinned, 1000, 1500, false),
+          "Fast cache does not bypass cooldowns");
+    CHECK(hd2::CanCommitWheelItem(Policy::Smart, State::UpdatePending, pack, swapped_loadout, 1000, 1500, true) &&
+          !hd2::CanCommitWheelItem(Policy::Smart, State::UpdatePending, added_hellbomb.back(), swapped_loadout, 1000, 1500, true),
+          "A changed layout preserves a matching selection and blocks disappeared mission items");
+    auto changed = pack;
+    changed.code = hd2::StringToCode("UDRL");
+    CHECK(!hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, pack, {changed}, 1000, 1500, false) &&
+          !hd2::CanCommitWheelItem(Policy::Smart, State::UpdatePending, pack, {changed}, 1000, 1500, true),
+          "A late scan with a rotated code invalidates both cached and pending selections");
+    auto reinforce = base_pinned.front();
+    reinforce.on_cooldown = true;
+    CHECK(hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, reinforce, {reinforce}, 1000, 1500, false),
+          "Reinforce keeps the normal cooldown exemption in the verified preview");
+    reinforce.scrambled_live = true;
+    CHECK(!hd2::CanCommitWheelItem(Policy::Fast, State::Scanning, reinforce, {reinforce}, 1000, 1500, false),
+          "A missing scrambled Reinforce code stays blocked");
+
     CHECK(!hd2::HasSameSectorLayout(empty_items, empty_items),
           "HasSameSectorLayout returns false for empty wheels");
     CHECK(hd2::HasSameSectorLayout(base_pinned, cd_ready_same_layout),
@@ -2252,6 +2427,19 @@ void TestWheelSyncStateLogic() {
           "HasSameSectorLayout returns false when a contextual mission stratagem is added");
     CHECK(!hd2::HasSameSectorLayout(base_pinned, swapped_loadout),
           "HasSameSectorLayout returns false when a slot changes to a different stratagem");
+
+    auto aiming = base_pinned;
+    auto new_layout = cd_ready_same_layout;
+    new_layout.insert(new_layout.begin(), added_hellbomb.back());
+    new_layout[2].on_cooldown = true;
+    hd2::RefreshPendingPinnedCooldowns(aiming, new_layout);
+    CHECK(hd2::HasSameSectorLayout(aiming, base_pinned) && aiming[1].on_cooldown && !aiming[2].on_cooldown &&
+          hd2::CanCommitWheelItem(Policy::Smart, State::UpdatePending, aiming[2], new_layout, 1000, 1500, true),
+          "Live cooldowns follow matching pins while a new layout waits for the cursor to center");
+    auto scrambled = pack;
+    scrambled.scrambled_live = true;
+    hd2::RefreshPendingPinnedCooldowns(aiming, {changed, scrambled});
+    CHECK(aiming[1].on_cooldown, "Changed or scrambled arrows cannot unlock a pending pin");
 
     CHECK(!hd2::DidWheelItemsChange(base_pinned, base_pinned),
           "DidWheelItemsChange is false for identical wheel items");
@@ -2278,6 +2466,196 @@ void TestWheelSyncStateLogic() {
     CHECK(hd2::EvaluateWheelLiveSyncDecision(true, true, true, false, true) ==
               hd2::WheelLiveSyncDecision::ApplyAndSync,
           "Sync decision immediately replaces wheel when Cognitive Disruptor codes rotate");
+}
+
+void TestAutoEquipDebugQueue() {
+    std::cout << "--- TestAutoEquipDebugQueue ---\n";
+    std::promise<void> started, release;
+    auto resume = release.get_future();
+    const auto caller = std::this_thread::get_id();
+    bool background = false;
+    int completed = 0;
+    hd2::HudScanService service;
+    service.Start({});
+    service.EnqueueAutoEquipCapture([&](hd2::FastScreenCapturer&) {
+        background = std::this_thread::get_id() != caller;
+        started.set_value();
+        if (resume.wait_for(std::chrono::seconds(3)) == std::future_status::ready) ++completed;
+    });
+    CHECK(started.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+          "An F9 diagnostic job starts independently of the caller");
+    service.EnqueueAutoEquipCapture([&](hd2::FastScreenCapturer&) { ++completed; });
+    release.set_value();
+    service.Stop();
+    CHECK(background && completed == 2, "A slow save does not hold up F9 and shutdown drains both queued captures");
+}
+
+void TestWheelFollowupPreview(const std::filesystem::path& repo, const hd2::StratagemDatabase& db) {
+    std::cout << "--- TestWheelFollowupPreview ---\n";
+    using Preview = hd2::HudFollowupPreview;
+    using Policy = hd2::HudCachePolicy;
+    using State = hd2::WheelSyncState;
+    hd2::WheelItem pack{};
+    pack.stratagem_id = "b_1_supply_pack";
+    pack.code = hd2::StringToCode("DLDUUD");
+    pack.color = hd2::StratagemColor::Blue;
+    pack.db_verified = true;
+    auto piercer = pack;
+    piercer.stratagem_id = "di_2_shield_piercer";
+    piercer.code = hd2::StringToCode("DULRDU");
+
+    hd2::HudScanResponse drop{};
+    drop.from_wheel_open = true;
+    drop.attempt_num = 2;
+    hd2::WheelItem fragment{};
+    fragment.unknown_new = true;
+    fragment.code = hd2::StringToCode("UDDUU");
+    drop.rec.items = {fragment};
+    CHECK(drop.DeferWheelDrop(false) && drop.DeferWheelDrop(true),
+          "A second-frame unknown flyby tail cannot replace the cache before or after release");
+    drop.rec.items = {piercer};
+    CHECK(!drop.DeferWheelDrop(true) && drop.DeferWheelDrop(false),
+          "Only a still-open wheel can confirm a sharp drop on its second pass");
+    drop.attempt_num = 3;
+    drop.rec.items = {fragment};
+    CHECK(!drop.DeferWheelDrop(true) && drop.DeferWheelDrop(false),
+          "A persistent unknown remains usable after rescan, late drops are still ignored");
+
+    CHECK(Preview::IsImmediateReopen(3, 10000, 4, 10522) && Preview::IsImmediateReopen(23, 10000, 24, 10615),
+          "Reopen immediately after sending either support stratagem");
+    CHECK(!Preview::IsImmediateReopen(3, 10000, 5, 10522) && !Preview::IsImmediateReopen(0, 10000, 1, 10522) &&
+          !Preview::IsImmediateReopen(3, 10000, 4, 12000) && !Preview::IsImmediateReopen(3, 10000, 4, 9900),
+          "Skip older wheels, direct hotkeys and calls outside the reopen window");
+
+    hd2::HudScanResponse ready{};
+    ready.cap_ok = ready.rec.ok = true;
+    ready.rec.items = {pack, piercer};
+    ready.wheel_session_id = 3;
+    ready.capture_start_tick = 9000;
+    hd2::HudCacheVerification cache{};
+    cache.Observe(ready);
+    auto latest = std::move(ready.rec.items);
+    CHECK(cache.VerifiedFor(3) && hd2::CanCommitWheelItem(Policy::Strict, State::Synced, pack, latest,
+          cache.captured_tick, 9500, cache.VerifiedFor(3)), "Unpinned HUD items stay verified after moving to the cache");
+
+    Preview preview{cache.captured_tick};
+    hd2::HudScanResponse empty{};
+    empty.from_wheel_open = true;
+    empty.wheel_session_id = 4;
+    empty.cap_ok = true;
+    empty.attempt_num = 1;
+    cache.Observe(empty);
+    CHECK(!preview.RetryWhileOpening(empty, 152), "First miss keeps the normal fast retry");
+    empty.attempt_num = 2;
+    cache.Observe(empty);
+    CHECK(!cache.captured_tick && preview.RetryWhileOpening(empty, 233) &&
+          !preview.CanUseFor(pack, piercer.stratagem_id, 250),
+          "Two empty frames trigger an earlier rescan but cannot authorize a cached call on their own");
+    CHECK(preview.CanUseFor(pack, piercer.stratagem_id, 250, true),
+          "Waiting for a live target is allowed even if phase 2 has not returned yet");
+
+    hd2::HudCooldownObservation startup{};
+    startup.kind = hd2::HudRowTimerKind::InboundOrActive;
+    preview.ObserveStatus({startup}, piercer.stratagem_id);
+    empty.attempt_num = 3;
+    CHECK(preview.RetryWhileOpening(empty, 365) && preview.CanUseFor(pack, piercer.stratagem_id, 437) &&
+          hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, pack, latest, preview.verified_tick, 10959, false),
+          "Piercer activating with a partly obscured icon permits the pack at 437 ms");
+    startup.matched_stratagem_id = pack.stratagem_id;
+    preview.ObserveStatus({startup}, pack.stratagem_id);
+    CHECK(preview.CanUseFor(piercer, pack.stratagem_id, 609) &&
+          hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, piercer, latest, preview.verified_tick, 11224, false),
+          "Pack activating permits the piercer at 609 ms");
+    auto mission = piercer;
+    mission.color = hd2::StratagemColor::Yellow;
+    mission.stratagem_id = "hellbomb";
+    CHECK(!preview.CanUseFor(pack, pack.stratagem_id, 437) && !preview.CanUseFor(mission, pack.stratagem_id, 437) &&
+          !preview.CanUseFor(piercer, pack.stratagem_id, Preview::kSettleMs),
+          "Follow-up excludes the previous target, contextual codes and late releases");
+    latest.back().on_cooldown = true;
+    CHECK(!hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, piercer, latest, preview.verified_tick, 11224, false) &&
+          !hd2::CanCommitWheelItem(Policy::Strict, State::Scanning, pack, latest, preview.verified_tick, 11224, false) &&
+          !hd2::CanCommitWheelItem(Policy::Smart, State::Scanning, pack, latest, preview.verified_tick, 24000, false),
+          "A follow-up still obeys live cooldowns, strict mode and the original 15 s verification limit");
+    preview.ObserveStatus({startup}, piercer.stratagem_id);
+    CHECK(!preview.CanUseFor(pack, piercer.stratagem_id, 437), "A different activation cannot authorize a follow-up");
+    hd2::HudCooldownObservation noise{};
+    noise.kind = hd2::HudRowTimerKind::InboundOrActive;
+    startup.seconds_remaining = 14;
+    preview.ObserveStatus({noise, startup, noise, noise}, pack.stratagem_id);
+    CHECK(preview.CanUseFor(piercer, pack.stratagem_id, 300),
+          "A matched inbound pack survives three untimed grid artifacts on a quick release");
+    preview.ObserveStatus({noise, noise}, pack.stratagem_id);
+    CHECK(!preview.activating, "Multiple unidentified rows cannot confirm startup");
+    auto conflict = noise;
+    conflict.matched_stratagem_id = piercer.stratagem_id;
+    preview.ObserveStatus({startup, conflict}, pack.stratagem_id);
+    CHECK(!preview.activating, "A second identified activation rejects the partial-menu hint");
+    conflict.kind = hd2::HudRowTimerKind::AirDefenseBlocked;
+    preview.ObserveStatus({startup, conflict}, pack.stratagem_id);
+    CHECK(!preview.activating, "Air defense blocks the activation hint");
+    noise.seconds_remaining = 9;
+    preview.ObserveStatus({startup, noise}, pack.stratagem_id);
+    CHECK(!preview.activating, "An unidentified timer is not an empty grid slot");
+    preview.ObserveStatus({startup}, pack.stratagem_id);
+    empty.rec.red_header_detected = true;
+    CHECK(!preview.RetryWhileOpening(empty, 360) && !preview.CanUseFor(piercer, pack.stratagem_id, 437),
+          "A red HUD warning discards the follow-up immediately");
+
+    using Pending = hd2::PendingHudSelection;
+    using Decision = Pending::Decision;
+    Pending pending{4, 10219, Pending::Deadline(10000, 10219, 125), nullptr, piercer};
+    CHECK(pending.deadline == 10450 && Pending::Deadline(10000, 10609, 125) == 10759 &&
+          Pending::Deadline(10000, 10141, 500) == 10650, "Allow a final scan for slow HUD settings and late releases");
+    CHECK(pending.Check(empty, 10240) == Decision::Reject, "Red warnings invalidate a released selection");
+    empty.rec.red_header_detected = false;
+    CHECK(pending.Check(empty, 10240) == Decision::Retry && pending.Check(empty, 10450) == Decision::Reject,
+          "219 ms release cannot send through an empty menu, even after the old 210 ms gate");
+    ready.from_wheel_open = true;
+    ready.rec.items = {piercer};
+    CHECK(pending.Check(ready, 10350) == Decision::Ignore, "An older wheel cannot fire a new pending selection");
+    ready.wheel_session_id = 4;
+    CHECK(pending.Check(ready, 10350) == Decision::Confirm && pending.Check(ready, 10451) == Decision::Reject,
+          "Exact target on a third scan confirms once within the deadline, independent of sector index");
+    ready.rec.items.front().fuzzy_repaired = true;
+    CHECK(pending.Check(ready, 10350) == Decision::Retry, "A repaired direction is insufficient for early release");
+    ready.rec.items = {pack};
+    CHECK(pending.Check(ready, 10350) == Decision::Reject, "Another ready item cannot replace the selection");
+    ready.rec.items = {piercer};
+    ready.rec.items.front().on_cooldown = true;
+    CHECK(pending.Check(ready, 10350) == Decision::Reject, "New cooldown blocks sending");
+    ready.rec.items = {piercer};
+    ready.rec.items.front().code.pop_back();
+    CHECK(pending.Check(ready, 10350) == Decision::Reject, "Incomplete direction codes are rejected");
+    ready.rec.items = {piercer};
+    ready.rec.disruptor_detected = true;
+    CHECK(pending.Check(ready, 10350) == Decision::Reject, "A newly detected disruptor cancels the normal code");
+    pending = {};
+    CHECK(pending.Check(ready, 10350) == Decision::Ignore, "A cancelled selection ignores late completions");
+
+    // Optional real 4K captures from the failed 219 ms attempt and the next menu opening.
+    const auto dir = repo / L"build" / L"debug_captures";
+    hd2::FastScreenCapturer cap;
+    hd2::HudStratagemRecognizer recognizer;
+    auto replay = [&](const wchar_t* file, Decision expected) {
+        if (!std::filesystem::exists(dir / file)) return;
+        hd2::BgraImage image;
+        std::string err;
+        hd2::HudScanResponse scan{};
+        scan.from_wheel_open = true;
+        scan.wheel_session_id = pending.session;
+        scan.cap_ok = cap.LoadPng(dir / file, image, err);
+        if (scan.cap_ok) scan.rec = recognizer.Recognize(image, 3840, 2160, db, false);
+        CHECK(scan.cap_ok && pending.Check(scan, pending.selected_tick + 30) == expected,
+              "Real HUD replay distinguishes activation, a full code, and cooldown");
+    };
+    pending = {2, 10219, 10450, nullptr, piercer};
+    replay(L"hud_20261231_173723_196_wgc_hdr_items0_blobs0.png", Decision::Retry);
+    replay(L"hud_20261231_173723_315_wgc_hdr_items0_blobs0.png", Decision::Retry);
+    pending = {3, 11140, 11450, nullptr, piercer};
+    replay(L"hud_20261231_173724_779_wgc_hdr_items7_blobs37.png", Decision::Confirm);
+    pending = {4, 12140, 12450, nullptr, piercer};
+    replay(L"hud_20261231_173736_273_wgc_hdr_items6_blobs31.png", Decision::Reject);
 }
 
 void TestHudSettleScheduleAndDefaults() {
@@ -2874,6 +3252,18 @@ void TestHudCooldownCalibration(const std::filesystem::path& repo_root, const hd
             return c;
         };
 
+        const auto initial = dbg_dir / L"hud_20261231_144013_637_wgc_hdr_items8_blobs44.png";
+        const auto inbound = dbg_dir / L"hud_20261231_144015_749_wgc_hdr_items0_blobs0.png";
+        if (std::filesystem::exists(initial, ec) && std::filesystem::exists(inbound, ec)) {
+            run_sample(initial, 3840, 2160, {}, {}); // Seed the grid before the arrows disappear.
+            const auto pack = make_cand("b_1_supply_pack", false, false, 0);
+            const auto res = run_sample(inbound, 3840, 2160, {pack}, {});
+            hd2::HudFollowupPreview preview;
+            preview.ObserveStatus(res.rows, pack.stratagem_id);
+            CHECK(has_timer(res, 14, hd2::HudRowTimerKind::InboundOrActive) && preview.activating,
+                  "144015 recognizes a full-color supply drop at 00:14 while the next HUD is opening");
+        }
+
         // 011217: Inbound 00:06 (380mm) vs Cooldown 00:33 / 02:42 (120mm) / 07:00 (Supply Pack)
         if (std::filesystem::exists(hdr_011217, ec)) {
             std::vector<hd2::HudCooldownCandidate> cands = {
@@ -3456,6 +3846,8 @@ int main(int argc, char** argv) {
     TestCognitiveDisruptor(repo, db);
     TestWgcHdrCaptureAndToneMapping();
     TestWheelSyncStateLogic();
+    TestAutoEquipDebugQueue();
+    TestWheelFollowupPreview(repo, db);
     TestHudSettleScheduleAndDefaults();
     TestMidSlideHudPreRecognition(db);
     TestLoadoutShareCode(db);

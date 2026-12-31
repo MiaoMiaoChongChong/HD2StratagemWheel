@@ -10,6 +10,7 @@ function saveConfig() {
   c.hud_settle_delay_ms = numVal("inpHudDelay", 130);
   c.only_in_game = document.getElementById("chkOnlyInGame").checked;
   c.hud_always_visible_poll = document.getElementById("chkHudPoll").checked;
+  c.hud_cache_policy = document.getElementById("selCachePolicy").value;
   c.pin_mission_sectors = document.getElementById("chkPinSectors").checked;
   const chkDisDefer = document.getElementById("chkDisruptorDefer");
   if (chkDisDefer) c.disruptor_auto_defer_call = chkDisDefer.checked;
@@ -51,6 +52,10 @@ if (window.chrome && window.chrome.webview) {
     const msg = ev.data;
     if (!msg) return;
     if (msg.type === "state") {
+      // Switching from the tray also changes the active form and its timing preview.
+      if (state.config && msg.config && msg.config.active_profile_id !== state.config.active_profile_id) {
+        pendingForceSync = true;
+      }
       const preserveUnsaved = isDirty && !pendingForceSync;
       const hadPresetPending = pendingPresetSyncCount > 0;
       const morePresetRepliesPending = pendingPresetSyncCount > 1;

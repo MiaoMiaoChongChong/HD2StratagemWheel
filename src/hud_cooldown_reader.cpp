@@ -1059,10 +1059,19 @@ HudCooldownScanResult HudCooldownReader::Analyze(
 
             row_used[p.ri] = true;
             cand_used[p.ci] = true;
-            res.rows[p.ri].matched_stratagem_id = cand.stratagem_id;
-            res.rows[p.ri].icon_match_score = p.isim;
-            res.rows[p.ri].assign_score = p.tot;
-            res.rows[p.ri].matched_from_preload = cand.is_preloaded_only;
+            auto& row = res.rows[p.ri];
+            row.matched_stratagem_id = cand.stratagem_id;
+            row.icon_match_score = p.isim;
+            row.assign_score = p.tot;
+            row.matched_from_preload = cand.is_preloaded_only;
+
+            // A support drop can start at 00:14 with a fully colored icon, before
+            // the inbound wipe is visible. Require a matched long-cooldown blue item.
+            if (row.kind == HudRowTimerKind::Cooldown && row.seconds_remaining <= 15 &&
+                row.name_brightness_ratio >= 0.95f && cand.color == StratagemColor::Blue &&
+                cand.base_cooldown_sec > 35) {
+                row.kind = HudRowTimerKind::InboundOrActive;
+            }
         }
     }
 

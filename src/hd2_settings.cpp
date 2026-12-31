@@ -1464,6 +1464,10 @@ bool ApplyHd2SettingsToConfig(AppConfig& cfg,
             cfg.gamepad.open_behavior = hd2_settings.input.gamepad_open_behavior;
             changed = true;
         }
+        if (cfg.gamepad.confirm_button != GamepadButton::None && cfg.gamepad.ConfirmWithOpenButton()) {
+            cfg.gamepad.confirm_button = GamepadButton::None;
+            changed = true;
+        }
     }
 
     if (sync_hdr && hd2_settings.found) {

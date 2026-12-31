@@ -448,6 +448,13 @@
     outline: none;
   }
   .row > select { max-width: 340px; }
+  .timing-calibration { padding: 8px 0; font-size: 12px; }
+  .timing-calibration summary { cursor: pointer; color: var(--gold); }
+  .timing-calibration .row { flex-wrap: wrap; }
+  .timing-calibration .row-label { min-width: min(100%, 240px); }
+  .timing-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .timing-actions [hidden] { display: none; }
+  #inpBaseFps { width: 82px; }
   select:focus, input:focus { border-color: var(--gold); }
   input[type="range"] { width: 150px; accent-color: var(--gold); }
   input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--gold); cursor: pointer; }

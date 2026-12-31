@@ -15,7 +15,7 @@ function refreshGamepadConflicts() {
 
   const bindings = [];
   if (openBtn > 0) bindings.push([openBtn, d.gpConflictOpen]);
-  if (confirmBtn > 0) bindings.push([confirmBtn, d.gpConflictConfirm]);
+  if (confirmBtn > 0 && confirmBtn !== openBtn) bindings.push([confirmBtn, d.gpConflictConfirm]);
   if (repeatBtn > 0) bindings.push([repeatBtn, d.gpConflictRepeat]);
 
   const byBtn = new Map();
@@ -273,6 +273,7 @@ function applyLanguageUi() {
 
   updateWikiIconsProgressUi();
   renderAutoEquipIconBadge();
+  renderTimingSuggestion();
   renderUpdateUi();
 
   document.getElementById("lblNewCode").textContent = newCodeStr ? codeToArrows(newCodeStr) : d.codeEmpty;
@@ -517,6 +518,7 @@ function renderProfiles() {
   if (!c || !Array.isArray(c.profiles)) return;
   if (lastActiveProfileId !== null && lastActiveProfileId !== c.active_profile_id) {
     resetDeleteProfileArm();
+    resetTimingSuggestion();
   }
   lastActiveProfileId = c.active_profile_id;
   const html = c.profiles.map(p =>
@@ -794,9 +796,11 @@ function renderConfigForm() {
 
   document.getElementById("inpHoldMs").value = c.key_hold_ms;
   document.getElementById("inpGapMs").value = c.key_gap_ms;
+  renderTimingSuggestion();
   document.getElementById("inpHudDelay").value = c.hud_settle_delay_ms;
   document.getElementById("chkOnlyInGame").checked = !!c.only_in_game;
   document.getElementById("chkHudPoll").checked = !!c.hud_always_visible_poll;
+  document.getElementById("selCachePolicy").value = c.hud_cache_policy || "smart";
   document.getElementById("chkPinSectors").checked = !!c.pin_mission_sectors;
   const chkDisDefer = document.getElementById("chkDisruptorDefer");
   if (chkDisDefer) chkDisDefer.checked = c.disruptor_auto_defer_call !== false;

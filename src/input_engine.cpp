@@ -688,8 +688,13 @@ void InputEngine::EnqueueMacro(MacroJob job) {
         ReleaseOpenKeyIfIdle(dropped.open_key_vk);
     }
     if (dropped.queued_tick && cb_.on_macro_done) {
-        cb_.on_macro_done(false, ERROR_CANCELLED, dropped.label + " ABORT(superseded) session=" +
-                          std::to_string(dropped.wheel_session));
+        MacroResult result;
+        result.error_code = ERROR_CANCELLED;
+        result.info = dropped.label + " ABORT(superseded) session=" + std::to_string(dropped.wheel_session) +
+                      " call=" + std::to_string(dropped.call_id);
+        result.finished_tick = GetTickCount64();
+        result.job = std::move(dropped);
+        cb_.on_macro_done(result);
     }
     job_cv_.notify_one();
 }
@@ -745,14 +750,13 @@ LRESULT CALLBACK InputEngine::MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         case kWmMacroDone:
             if (self) {
-                std::queue<MacroDonePayload> drained;
+                std::queue<MacroResult> drained;
                 {
                     std::lock_guard<std::mutex> lk(self->done_mtx_);
                     drained.swap(self->done_queue_);
                 }
                 while (!drained.empty()) {
-                    const auto& p = drained.front();
-                    if (self->cb_.on_macro_done) self->cb_.on_macro_done(p.ok, p.error_code, p.info);
+                    if (self->cb_.on_macro_done) self->cb_.on_macro_done(drained.front());
                     drained.pop();
                 }
             }
@@ -1301,6 +1305,7 @@ void InputEngine::WorkerLoop() {
 
         const uint64_t queued_ms = GetTickCount64() - job.queued_tick;
         size_t sent_count = 0;
+        uint64_t first_direction_tick = 0;
         const char* release_status = "none";
         {
             if (job.open_action == MacroOpenAction::HoldOpenKeyDuring) {
@@ -1435,6 +1440,7 @@ void InputEngine::WorkerLoop() {
                         all_directions_sent = false;
                         break;
                     }
+                    if (i == 0) first_direction_tick = GetTickCount64();
                     const bool hold_ok = PreciseWaitMs(wait_timer, stop_event_, job.key_hold_ms);
                     if (!SendHardwareKey(hk, true, gle)) {
                         ok = false;
@@ -1515,7 +1521,8 @@ void InputEngine::WorkerLoop() {
         const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - t0).count();
         if (!aborted_stop && cb_.on_macro_done && msg_hwnd_) {
-            MacroDonePayload payload{};
+            MacroResult payload{};
+            payload.finished_tick = GetTickCount64();
             payload.ok = ok;
             payload.error_code = ok ? 0 : gle;
             std::string status_str;
@@ -1534,8 +1541,14 @@ void InputEngine::WorkerLoop() {
                            " session=" + std::to_string(job.wheel_session) + " menu=" + menu +
                            " sent=" + std::to_string(sent_count) + "/" + std::to_string(job.code.size()) +
                            " hold=" + std::to_string(job.key_hold_ms) + "ms gap=" + std::to_string(job.key_gap_ms) +
-                           "ms queue=" + std::to_string(queued_ms) + "ms elapsed=" +
-                           std::to_string(static_cast<int>(elapsed_ms)) + "ms key_up=" + release_status;
+                           "ms queue=" + std::to_string(queued_ms) +
+                           "ms elapsed=" +
+                           std::to_string(static_cast<int>(elapsed_ms)) + "ms key_up=" + release_status +
+                           " call=" + std::to_string(job.call_id);
+            if (job.selected_tick && first_direction_tick >= job.selected_tick) {
+                payload.info += " selection_to_first_key=" + std::to_string(first_direction_tick - job.selected_tick) + "ms";
+            }
+            payload.job = std::move(job);
             {
                 std::lock_guard<std::mutex> lk(done_mtx_);
                 done_queue_.push(std::move(payload));

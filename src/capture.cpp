@@ -763,6 +763,22 @@ bool FastScreenCapturer::EnsureStaging(int w, int h, unsigned int dxgi_fmt, std:
     return true;
 }
 
+bool FastScreenCapturer::HasWgcSession() const noexcept {
+    return wgc_ && wgc_->session;
+}
+
+bool FastScreenCapturer::PrepareHudCapture(HWND target_wnd, float width_ratio, float height_ratio) {
+    std::string error;
+    if (!EnsureWgcForWindow(target_wnd, error)) return false;
+    RebuildFp16Lut(wgc_->sdr_white_nits);
+    const RECT base = ResolveTargetCaptureRect(target_wnd, wgc_->monitor_rect);
+    const int width = std::max<int>(1, base.right - base.left);
+    const int height = std::max<int>(1, base.bottom - base.top);
+    const int w = std::clamp(static_cast<int>(width * width_ratio), std::min(64, width), width);
+    const int h = std::clamp(static_cast<int>(height * height_ratio), std::min(64, height), height);
+    return EnsureStaging(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, error);
+}
+
 CaptureFrameResult FastScreenCapturer::CaptureRectWgc(HWND target_wnd,
                                                       float w_ratio,
                                                       float h_ratio,
@@ -772,14 +788,15 @@ CaptureFrameResult FastScreenCapturer::CaptureRectWgc(HWND target_wnd,
 
     std::string err;
     bool just_initialized = false;
-    if (!EnsureWgcForWindow(target_wnd, err, &just_initialized)) {
+    const auto setup_start = std::chrono::steady_clock::now();
+    const bool ready = EnsureWgcForWindow(target_wnd, err, &just_initialized);
+    res.setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - setup_start).count();
+    if (!ready) {
         res.error = err;
         return res;
     }
 
     const UINT effective_timeout_ms = just_initialized ? std::max<UINT>(timeout_ms, 150u) : timeout_ms;
-    const auto t0 = std::chrono::steady_clock::now();
-
     auto acquire_fresh_frame = [&](UINT wait_ms, ComPtr<WgcAbi::IDirect3D11CaptureFrame>& out_frame) -> bool {
         out_frame.Reset();
         auto bridge = wgc_->bridge;
@@ -1013,13 +1030,15 @@ CaptureFrameResult FastScreenCapturer::CaptureRectWgc(HWND target_wnd,
     }
 
     wgc_->context->Unmap(wgc_->staging_tex.Get(), 0);
-    res.elapsed_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - t0).count();
     res.ok = true;
     return res;
 }
 
-CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_ratio, float h_ratio) {
+BgraImage FastScreenCapturer::CaptureGdiRegion(HWND target_wnd, const RectI& region) {
+    return CaptureRectGdi(target_wnd, 1.0f, 1.0f, &region).image;
+}
+
+CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_ratio, float h_ratio, const RectI* region) {
     CaptureFrameResult res{};
     res.used_hdr = false;
 
@@ -1040,17 +1059,23 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
     res.full_width = base_w;
     res.full_height = base_h;
 
-    const int w = std::clamp<int>(static_cast<int>(base_w * w_ratio), std::min(64, base_w), base_w);
-    const int h = std::clamp<int>(static_cast<int>(base_h * h_ratio), std::min(64, base_h), base_h);
+    if (region && (!region->Valid() || !region->MatchesResolution(base_w, base_h) ||
+                   region->x < 0 || region->y < 0 || region->x > base_w - region->w || region->y > base_h - region->h)) {
+        res.error = "Invalid capture region";
+        return res;
+    }
+    const int x = base.left + (region ? region->x : 0);
+    const int y = base.top + (region ? region->y : 0);
+    const int w = region ? region->w : std::clamp<int>(static_cast<int>(base_w * w_ratio), std::min(64, base_w), base_w);
+    const int h = region ? region->h : std::clamp<int>(static_cast<int>(base_h * h_ratio), std::min(64, base_h), base_h);
 
-    const auto t0 = std::chrono::steady_clock::now();
     HDC screen_dc = GetDC(nullptr);
     if (!screen_dc) {
         res.error = "GetDC failed";
         return res;
     }
     if (EnsureGdiBuffer(screen_dc, w, h)) {
-        if (BitBlt(gdi_mem_dc_, 0, 0, w, h, screen_dc, base.left, base.top, SRCCOPY)) {
+        if (BitBlt(gdi_mem_dc_, 0, 0, w, h, screen_dc, x, y, SRCCOPY)) {
             res.image.width = w;
             res.image.height = h;
             const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
@@ -1068,38 +1093,37 @@ CaptureFrameResult FastScreenCapturer::CaptureRectGdi(HWND target_wnd, float w_r
         res.error = "CreateDIBSection failed";
     }
     ReleaseDC(nullptr, screen_dc);
-
-    res.elapsed_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - t0).count();
     return res;
+}
+
+CaptureFrameResult FastScreenCapturer::CaptureRect(HWND target_wnd, float w_ratio, float h_ratio,
+                                                    CaptureBackend backend, UINT timeout_ms) {
+    const auto start = std::chrono::steady_clock::now();
+    auto result = backend == CaptureBackend::GdiSafe
+                      ? CaptureRectGdi(target_wnd, w_ratio, h_ratio)
+                      : CaptureRectWgc(target_wnd, w_ratio, h_ratio, timeout_ms);
+    if (!result.ok && backend != CaptureBackend::GdiSafe) {
+        auto fallback = CaptureRectGdi(target_wnd, w_ratio, h_ratio);
+        if (fallback.ok) {
+            fallback.setup_ms = result.setup_ms;
+            result = std::move(fallback);
+        }
+    }
+    result.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return result;
 }
 
 CaptureFrameResult FastScreenCapturer::CaptureHudRoi(HWND target_wnd,
                                                      float width_ratio,
                                                      float height_ratio,
                                                      CaptureBackend backend) {
-    if (backend == CaptureBackend::GdiSafe) {
-        return CaptureRectGdi(target_wnd, width_ratio, height_ratio);
-    }
-    // Native HDR mode: try persistent WGC FP16 first (80ms wait for fresh post-Ctrl frame),
-    // cleanly falling back to GDI if the display is SDR or static timeout occurs.
-    auto r = CaptureRectWgc(target_wnd, width_ratio, height_ratio, 80);
-    if (r.ok) return r;
-    auto g = CaptureRectGdi(target_wnd, width_ratio, height_ratio);
-    if (g.ok) return g;
-    return r;
+    return CaptureRect(target_wnd, width_ratio, height_ratio, backend, 80);
 }
 
 CaptureFrameResult FastScreenCapturer::CaptureFullFrame(HWND target_wnd,
                                                         CaptureBackend backend,
                                                         bool keep_buffer) {
-    CaptureFrameResult res{};
-    if (backend == CaptureBackend::GdiSafe) {
-        res = CaptureRectGdi(target_wnd, 1.0f, 1.0f);
-    } else {
-        auto r = CaptureRectWgc(target_wnd, 1.0f, 1.0f, 100);
-        res = r.ok ? std::move(r) : CaptureRectGdi(target_wnd, 1.0f, 1.0f);
-    }
+    auto res = CaptureRect(target_wnd, 1.0f, 1.0f, backend, 100);
 
     if (!keep_buffer) {
         // Memory hygiene: release oversized full-frame DIB / staging texture immediately after a rare full-screen scan

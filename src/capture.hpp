@@ -18,6 +18,7 @@ struct CaptureFrameResult {
     bool ok = false;
     bool used_hdr = false;
     double elapsed_ms = 0.0;
+    double setup_ms = 0.0;  // Included in elapsed_ms, even on WGC -> GDI fallback.
     int full_width = 0;
     int full_height = 0;
     BgraImage image;
@@ -31,6 +32,11 @@ public:
 
     FastScreenCapturer(const FastScreenCapturer&) = delete;
     FastScreenCapturer& operator=(const FastScreenCapturer&) = delete;
+
+    // On the capture thread only. No frame is retained for a later HUD scan.
+    bool PrepareHudCapture(HWND target_wnd, float width_ratio, float height_ratio);
+    bool HasWgcSession() const noexcept;
+    BgraImage CaptureGdiRegion(HWND target_wnd, const RectI& region);
 
     // Captures top-left HUD ROI (default 26% x 66%).
     // GdiSafe (HDR OFF): pure GDI BitBlt with zero D3D11/GPU contact.
@@ -71,7 +77,8 @@ private:
     static RECT ResolveTargetCaptureRect(HWND target_wnd, const RECT& monitor_rect);
 
     CaptureFrameResult CaptureRectWgc(HWND target_wnd, float w_ratio, float h_ratio, UINT timeout_ms);
-    CaptureFrameResult CaptureRectGdi(HWND target_wnd, float w_ratio, float h_ratio);
+    CaptureFrameResult CaptureRect(HWND target_wnd, float w_ratio, float h_ratio, CaptureBackend backend, UINT timeout_ms);
+    CaptureFrameResult CaptureRectGdi(HWND target_wnd, float w_ratio, float h_ratio, const RectI* region = nullptr);
 
     std::unique_ptr<WgcState> wgc_;
 

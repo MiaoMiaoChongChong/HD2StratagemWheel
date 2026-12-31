@@ -166,6 +166,10 @@ function renderOverview() {
     ? d.hudTiming(st.last_capture_ms || 0, st.last_hud_ms, state.last_hud_items.length, !!st.disruptor_active)
     : d.hudNotTriggered;
 
+  const lastCall = document.getElementById("lastCallStatus");
+  lastCall.hidden = !st.last_called_name;
+  lastCall.textContent = st.last_called_name ? d.lastCallStatus(st.last_called_name, st.last_call_evidence) : "";
+
   const hudBox = document.getElementById("hudItemsBox");
   if (state.last_hud_items && state.last_hud_items.length > 0) {
     hudBox.innerHTML = state.last_hud_items.map((it, idx) => `

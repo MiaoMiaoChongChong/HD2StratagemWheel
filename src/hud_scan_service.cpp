@@ -31,6 +31,7 @@ void HudScanService::Start(const HudScanServiceNotify& notify) {
         hud_stop_ = false;
         hud_req_pending_ = false;
         loadout_req_pending_ = false;
+        pending_warmup_ = {};
         hud_release_session_req_ = false;
         hud_reset_grid_hint_req_ = false;
     }
@@ -78,9 +79,27 @@ void HudScanService::SetActiveDisruptorCall(uint64_t call_id) {
     if (hud_wait_wake_event_) ::SetEvent(hud_wait_wake_event_);
 }
 
+void HudScanService::CancelHudScanLocked(const HudScanRequest& req) {
+    HudScanResponse resp{};
+    resp.generation = req.generation;
+    resp.wheel_session_id = req.wheel_session_id;
+    resp.from_wheel_open = req.from_wheel_open;
+    resp.is_disruptor_call_capture = req.is_disruptor_call_capture;
+    resp.disruptor_call_id = req.disruptor_call_id;
+    resp.cancelled = true;
+    resp.attempt_num = req.attempt_num;
+    completed_hud_resps_.push_back(std::move(resp));
+    if (notify_.hwnd && notify_.wm_hud_scan_done) {
+        ::PostMessageW(notify_.hwnd, notify_.wm_hud_scan_done, 0, 0);
+    }
+}
+
 void HudScanService::SubmitHudScan(HudScanRequest req) {
     {
         std::lock_guard<std::mutex> lk(hud_mtx_);
+        // Deferred Disruptor work may preempt a wheel scan before the worker takes it.
+        // The main thread still needs the completion to release its in-flight flag.
+        if (hud_req_pending_) CancelHudScanLocked(pending_hud_req_);
         pending_hud_req_ = std::move(req);
         hud_req_pending_ = true;
     }
@@ -96,9 +115,18 @@ void HudScanService::SubmitLoadoutScan(LoadoutScanRequest req) {
     hud_cv_.notify_one();
 }
 
+void HudScanService::RequestCaptureWarmup(HWND game, float roi_w, float roi_h) {
+    {
+        std::lock_guard<std::mutex> lk(hud_mtx_);
+        pending_warmup_ = {game, roi_w, roi_h};
+    }
+    hud_cv_.notify_one();
+}
+
 void HudScanService::RequestReleaseCaptureSession() {
     {
         std::lock_guard<std::mutex> lk(hud_mtx_);
+        pending_warmup_ = {};
         hud_release_session_req_ = true;
     }
     hud_cv_.notify_one();
@@ -167,6 +195,16 @@ int HudScanService::ClearIconCacheSafe(LoadoutRecognizer& rec,
     return removed;
 }
 
+void HudScanService::EnqueueAutoEquipCapture(AutoEquipDebugTask save) {
+    {
+        std::lock_guard<std::mutex> lk(debug_mtx_);
+        // Bound the number of retained full-resolution frames across consecutive F9 runs.
+        if (debug_stop_ || auto_equip_saves_.size() >= 8) return;
+        auto_equip_saves_.push_back(std::move(save));
+    }
+    debug_cv_.notify_one();
+}
+
 void HudScanService::EnqueueDebugCapture(DebugCaptureJob job) {
     {
         std::lock_guard<std::mutex> lk(debug_mtx_);
@@ -213,6 +251,13 @@ int HudScanService::CountDebugCaptureFiles() const {
 
 int HudScanService::ClearDebugCaptures(int& out_remaining) {
     std::lock_guard<std::mutex> fs_lk(debug_fs_mtx_);
+    {
+        std::lock_guard<std::mutex> lk(debug_mtx_);
+        ++debug_generation_;
+        auto_equip_saves_.clear();
+        debug_save_queue_.clear();
+        debug_done_events_.clear();
+    }
     int removed = 0;
     std::error_code ec;
     if (!debug_capture_dir_.empty() && std::filesystem::exists(debug_capture_dir_, ec) && !ec) {
@@ -301,7 +346,9 @@ void HudScanService::HudWorkerLoop() {
         }
     };
 
+    double last_warmup_ms = 0;
     while (true) {
+        WarmupRequest warmup{};
         HudScanRequest req{};
         LoadoutScanRequest lreq{};
         bool do_scan = false;
@@ -312,7 +359,7 @@ void HudScanService::HudWorkerLoop() {
             std::unique_lock<std::mutex> lk(hud_mtx_);
             hud_cv_.wait(lk, [&]() {
                 return hud_stop_ || hud_req_pending_ || loadout_req_pending_ ||
-                       hud_release_session_req_ || hud_reset_grid_hint_req_;
+                       pending_warmup_.game || hud_release_session_req_ || hud_reset_grid_hint_req_;
             });
             if (hud_stop_) break;
             if (hud_release_session_req_) {
@@ -326,19 +373,44 @@ void HudScanService::HudWorkerLoop() {
             if (hud_req_pending_) {
                 req = std::move(pending_hud_req_);
                 hud_req_pending_ = false;
+                pending_warmup_ = {};
                 do_scan = true;
             } else if (loadout_req_pending_) {
                 lreq = std::move(pending_loadout_req_);
                 loadout_req_pending_ = false;
                 do_loadout = true;
+            } else {
+                warmup = pending_warmup_;
+                pending_warmup_ = {};
             }
         }
 
         if (do_release_session) {
             worker_cap.ReleaseCaptureSession();
+            last_warmup_ms = 0;
         }
         if (do_reset_grid_hint) {
             worker_rec.ResetGridHint();
+        }
+
+        // A very early Ctrl press can beat the idle warmup. Overlap setup with the
+        // original absolute settle deadline, then recheck the session and focus below.
+        if (do_scan && req.backend == CaptureBackend::WgcHdr &&
+            req.from_wheel_open && req.attempt_num == 1 && !req.is_disruptor_call_capture &&
+            req.wheel_session_id == active_wheel_session_id_.load() &&
+            req.capture_not_before > std::chrono::steady_clock::now() && !worker_cap.HasWgcSession()) {
+            warmup = {req.fg_wnd, req.roi_w, req.roi_h};
+        }
+        HWND foreground = nullptr;
+        if (warmup.game && InputEngine::IsForegroundHelldivers2(&foreground) && foreground == warmup.game) {
+            const auto start = std::chrono::steady_clock::now();
+            worker_cap.PrepareHudCapture(warmup.game, warmup.roi_w, warmup.roi_h);
+            last_warmup_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            if (::GetForegroundWindow() != warmup.game) {
+                worker_cap.ReleaseCaptureSession();
+                last_warmup_ms = 0;
+            }
         }
 
         if (do_loadout) {
@@ -346,6 +418,7 @@ void HudScanService::HudWorkerLoop() {
             // disturbing the persistent HUD WGC HDR session or allocating a 4K staging buffer.
             const auto cap = worker_cap.CaptureFullFrame(lreq.fg_wnd, CaptureBackend::GdiSafe);
             LoadoutScanResponse lresp{};
+            lresp.generation = lreq.generation;
             lresp.cap_ok = cap.ok && !cap.image.Empty();
             lresp.cap_error = cap.error;
             if (lresp.cap_ok && lreq.db && lreq.loadout_rec) {
@@ -366,40 +439,29 @@ void HudScanService::HudWorkerLoop() {
 
         const bool timed_wait_req = (req.from_wheel_open || req.is_disruptor_call_capture);
         const uint64_t expected_wait_id = req.is_disruptor_call_capture ? req.disruptor_call_id : req.wheel_session_id;
-        if (timed_wait_req && req.has_capture_not_before) {
+        if (timed_wait_req) {
             const bool ready = wait_until_capture_deadline(req.is_disruptor_call_capture,
                                                            expected_wait_id,
                                                            req.capture_not_before);
             const bool still_allowed = ready &&
                                        (!req.only_in_game || InputEngine::IsForegroundHelldivers2());
             if (!still_allowed) {
-                HudScanResponse cancel_resp{};
-                cancel_resp.wheel_session_id = req.wheel_session_id;
-                cancel_resp.from_wheel_open = req.from_wheel_open;
-                cancel_resp.is_disruptor_call_capture = req.is_disruptor_call_capture;
-                cancel_resp.disruptor_call_id = req.disruptor_call_id;
-                cancel_resp.cancelled = true;
-                cancel_resp.capture_attempted = false;
-                cancel_resp.attempt_num = req.attempt_num;
-                {
-                    std::lock_guard<std::mutex> lk(hud_mtx_);
-                    completed_hud_resps_.push_back(std::move(cancel_resp));
-                }
-                if (notify_.hwnd && notify_.wm_hud_scan_done) {
-                    ::PostMessageW(notify_.hwnd, notify_.wm_hud_scan_done, 0, 0);
-                }
+                std::lock_guard<std::mutex> lk(hud_mtx_);
+                CancelHudScanLocked(req);
                 continue;
             }
         }
 
         if (req.backend == CaptureBackend::GdiSafe) {
             worker_cap.ReleaseCaptureSession();
+            last_warmup_ms = 0;
         }
 
         auto cap_start_tp = std::chrono::steady_clock::now();
         uint64_t cap_start_tick = ::GetTickCount64();
         auto cap = worker_cap.CaptureHudRoi(req.fg_wnd, req.roi_w, req.roi_h, req.backend);
         HudScanResponse resp{};
+        resp.generation = req.generation;
         resp.wheel_session_id = req.wheel_session_id;
         resp.from_wheel_open = req.from_wheel_open;
         resp.is_disruptor_call_capture = req.is_disruptor_call_capture;
@@ -415,6 +477,8 @@ void HudScanService::HudWorkerLoop() {
         resp.used_hdr = cap.used_hdr;
         resp.cap_ok = cap.ok && !cap.image.Empty();
         resp.cap_elapsed_ms = cap.elapsed_ms;
+        resp.warmup_ms = last_warmup_ms;
+        last_warmup_ms = 0;
         resp.cap_error = cap.error;
 
         bool queue_debug = false;
@@ -531,6 +595,8 @@ void HudScanService::HudWorkerLoop() {
                                     rec2.wipe_in_progress_detected ||
                                     (rec2.ok && count_code_diffs(resp.rec.items, rec2.items) >= 1);
                                 if (genuine_mutation) {
+                                    // The previous codes are already stale if the follow-up capture fails.
+                                    resp.rec.wipe_in_progress_detected = true;
                                     // Codes mutated within 38ms -> wait 195ms for wipe to settle, then VERIFY that
                                     // the post-wipe codes truly differ from cap1 before locking the 2.004s phase!
                                     const auto pre_items = resp.rec.items;
@@ -661,6 +727,7 @@ void HudScanService::HudWorkerLoop() {
         }
 
         // Phase 1: Deliver ready stratagems to main thread IMMEDIATELY (0ms added to stratagem callability!).
+        resp.cap_setup_ms = cap.setup_ms;
         {
             std::lock_guard<std::mutex> lk(hud_mtx_);
             completed_hud_resps_.push_back(std::move(resp));
@@ -685,6 +752,7 @@ void HudScanService::HudWorkerLoop() {
                 static const std::unordered_map<std::string, int> kEmptySlots;
                 const auto& slots_map = req.known_hud_slots ? *req.known_hud_slots : kEmptySlots;
                 HudCooldownScanResponse cd_resp{};
+                cd_resp.generation = req.generation;
                 cd_resp.wheel_session_id = req.wheel_session_id;
                 cd_resp.from_wheel_open = req.from_wheel_open;
                 cd_resp.capture_start_tick = cap_start_tick;
@@ -744,14 +812,17 @@ void HudScanService::DebugWorkerLoop() {
     while (true) {
         IconSaveJob icon_job{};
         DebugCaptureJob job{};
+        AutoEquipDebugTask save_equip;
+        uint64_t generation = 0;
         bool has_icon_job = false;
-        bool has_debug_job = false;
         {
             std::unique_lock<std::mutex> lk(debug_mtx_);
             debug_cv_.wait(lk, [&]() {
-                return debug_stop_ || !icon_save_queue_.empty() || !debug_save_queue_.empty();
+                return debug_stop_ || !icon_save_queue_.empty() || !debug_save_queue_.empty() || !auto_equip_saves_.empty();
             });
-            if (debug_stop_) break;
+            // Stop drains accepted F9 screenshots after the producer has joined.
+            if (debug_stop_ && auto_equip_saves_.empty()) break;
+            generation = debug_generation_;
             if (!icon_save_queue_.empty()) {
                 icon_job = std::move(icon_save_queue_.front());
                 icon_save_queue_.pop_front();
@@ -759,7 +830,9 @@ void HudScanService::DebugWorkerLoop() {
             } else if (!debug_save_queue_.empty()) {
                 job = std::move(debug_save_queue_.front());
                 debug_save_queue_.pop_front();
-                has_debug_job = true;
+            } else {
+                save_equip = std::move(auto_equip_saves_.front());
+                auto_equip_saves_.pop_front();
             }
         }
 
@@ -786,9 +859,17 @@ void HudScanService::DebugWorkerLoop() {
             }
             continue;
         }
-        if (!has_debug_job) continue;
-
         try {
+            if (save_equip) {
+                std::lock_guard<std::mutex> fs_lk(debug_fs_mtx_);
+                if (generation != debug_generation_) continue;
+                save_equip(png_saver);
+                DebugSaveDoneEvent ev{};
+                ev.auto_equip = true;
+                ev.total_debug_files = CountDebugCaptureFilesUnlocked();
+                PublishDebugSave(std::move(ev), generation);
+                continue;
+            }
             const std::string ts = TimeStampFileCompact();
             const std::string backend_tag = job.used_hdr ? "wgc_hdr" : "gdi";
             const std::string stem = "hud_" + ts + "_" + backend_tag +
@@ -844,6 +925,7 @@ void HudScanService::DebugWorkerLoop() {
             int total_files = 0;
             {
                 std::lock_guard<std::mutex> fs_lk(debug_fs_mtx_);
+                if (generation != debug_generation_) continue;
                 const auto png_path = debug_capture_dir_ / (stem + ".png");
                 const auto json_path = debug_capture_dir_ / (stem + ".json");
                 std::error_code ec;
@@ -908,15 +990,20 @@ void HudScanService::DebugWorkerLoop() {
             ev.p90_lum = job.p90_lum;
             ev.stem = stem;
             ev.total_debug_files = total_files;
-            {
-                std::lock_guard<std::mutex> lk(debug_mtx_);
-                debug_done_events_.push_back(std::move(ev));
-            }
-            if (notify_.hwnd && notify_.wm_debug_save_done) {
-                ::PostMessageW(notify_.hwnd, notify_.wm_debug_save_done, 0, 0);
-            }
+            PublishDebugSave(std::move(ev), generation);
         } catch (...) {
         }
+    }
+}
+
+void HudScanService::PublishDebugSave(DebugSaveDoneEvent ev, uint64_t generation) {
+    {
+        std::lock_guard<std::mutex> lk(debug_mtx_);
+        if (debug_stop_ || generation != debug_generation_) return;
+        debug_done_events_.push_back(std::move(ev));
+    }
+    if (notify_.hwnd && notify_.wm_debug_save_done) {
+        ::PostMessageW(notify_.hwnd, notify_.wm_debug_save_done, 0, 0);
     }
 }
 

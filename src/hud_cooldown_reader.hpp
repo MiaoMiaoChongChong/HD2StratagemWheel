@@ -57,6 +57,15 @@ struct HudCooldownCandidate {
     std::array<std::array<float, 16 * 16>, 2> feats{};
 };
 
+// Record what a subsequent scan actually shows, without inferring a game-side success rate.
+inline bool IsRecentCallObservation(const HudCooldownObservation& row, std::string_view called_id,
+                                    uint64_t sent_tick, uint64_t frame_tick) noexcept {
+    if (sent_tick == 0 || frame_tick <= sent_tick || frame_tick - sent_tick > 15000) return false;
+    if (called_id.empty() || row.matched_stratagem_id != called_id) return false;
+    return row.kind == HudRowTimerKind::InboundOrActive ||
+           (row.kind == HudRowTimerKind::Cooldown && row.seconds_remaining > 0);
+}
+
 struct HudCooldownScanResult {
     bool ok = false;
     double elapsed_ms = 0.0;
@@ -159,7 +168,7 @@ public:
 
     void Clear();
 
-    // Called immediately when user fires a stratagem via wheel / custom hotkey / repeat-last.
+    // Called after all inputs have been sent via wheel / custom hotkey / repeat-last.
     // Does NOT prematurely block the stratagem (player may hold ball, cancel, or still have Eagle charges).
     void OnStratagemCalled(const std::string& stratagem_id, uint64_t now_ms);
 

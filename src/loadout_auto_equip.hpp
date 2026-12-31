@@ -58,6 +58,8 @@ enum class AutoEquipCancelSource : uint8_t {
     MouseRightClick = 4,
 };
 
+using AutoEquipDebugTask = std::function<void(FastScreenCapturer&)>;
+
 struct AutoEquipRequest {
     HWND target_wnd = nullptr;
     CaptureBackend backend = CaptureBackend::GdiSafe;
@@ -70,6 +72,7 @@ struct AutoEquipRequest {
     std::shared_ptr<const LoadoutRecognizer> loadout_rec;
     bool save_debug_captures = false;
     std::filesystem::path debug_capture_dir;
+    std::function<void(AutoEquipDebugTask)> enqueue_debug_capture;
     const std::atomic<uint8_t>* cancel_source = nullptr;
 };
 
@@ -93,6 +96,9 @@ public:
     static float ComputeRoiMad(const BgraImage& a,
                                const BgraImage& b,
                                const RectI& roi = {});
+
+    static bool PanelHasSettled(const BgraImage& before, const BgraImage& probe,
+                                const BgraImage& after, const RectI& roi, bool slot_click);
 
     // Detects whether the Hellpod Stratagem Picker popup is open in any of the 4 player columns (P1..P4)
     // and returns exact tight grid ROI, top-4-slot ROI, scroll hover center, [Z]/[C] buttons, and current category.

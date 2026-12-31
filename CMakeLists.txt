@@ -79,6 +79,8 @@ add_custom_command(TARGET HD2StratagemWheel POST_BUILD
 
 add_executable(HD2RegressionTests
     tests/regression_tests.cpp
+    src/app_runtime_utils.cpp
+    src/hud_scan_service.cpp
     src/config.cpp
     src/hd2_settings.cpp
     src/stratagem_db.cpp
