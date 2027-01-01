@@ -415,6 +415,25 @@ bool HudStratagemRecognizer::DetectDisruptorRedHeader(const BgraImage& roi,
     return (white_f < 0.015f) && (crimson_f >= 0.045f && crimson_f <= 0.36f) && (maroon_f >= 0.020f);
 }
 
+bool HudStratagemRecognizer::ShouldTriggerAutoDisruptor(bool any_shifted_left,
+                                                        bool red_header_detected,
+                                                        int crisp_unknown_rows,
+                                                        int color_conflict_rows,
+                                                        int icon_code_conflict_rows,
+                                                        int crisp_clean_exact_rows,
+                                                        size_t cand_row_count) noexcept {
+    if (any_shifted_left) return false;
+    // Require <2 clean DB-verified rows (or explicit crimson Disruptor header) for pure unknown-code triggers
+    // so bringing 2+ brand-new Day-0 Warbond stratagems alongside known mission stratagems never false-triggers Disruptor.
+    return (crisp_unknown_rows >= 2 && (crisp_clean_exact_rows < 2 || red_header_detected)) ||
+           (crisp_unknown_rows >= 1 && color_conflict_rows >= 1) ||
+           (color_conflict_rows >= 2) ||
+           (icon_code_conflict_rows >= 2) ||
+           (icon_code_conflict_rows >= 1 &&
+            (crisp_unknown_rows >= 1 || color_conflict_rows >= 1 || red_header_detected || cand_row_count == 1)) ||
+           (red_header_detected && crisp_unknown_rows >= 1 && crisp_clean_exact_rows == 0);
+}
+
 bool HudStratagemRecognizer::ShouldAcceptDisruptorRow(size_t slot_count,
                                                       bool orig_all_valid,
                                                       bool orig_all_strong,
@@ -2182,14 +2201,9 @@ HudRecognitionResult HudStratagemRecognizer::Recognize(
     // auto_disruptor_detected is true ONLY when this frame itself contains fresh scramble/color/icon-code conflict evidence
     // (used by the caller to refresh the 20s sticky window without self-renewing on low-CD/glare frames).
     // Never trigger Cognitive Disruptor on a mid-slide frame.
-    const bool auto_disruptor = !any_shifted_left && (
-        (crisp_unknown_rows >= 2) ||
-        (crisp_unknown_rows >= 1 && color_conflict_rows >= 1) ||
-        (color_conflict_rows >= 2) ||
-        (icon_code_conflict_rows >= 2) ||
-        (icon_code_conflict_rows >= 1 &&
-         (crisp_unknown_rows >= 1 || color_conflict_rows >= 1 || res.red_header_detected || cand_rows.size() == 1)) ||
-        (res.red_header_detected && crisp_unknown_rows >= 1 && crisp_clean_exact_rows == 0));
+    const bool auto_disruptor = ShouldTriggerAutoDisruptor(
+        any_shifted_left, res.red_header_detected, crisp_unknown_rows,
+        color_conflict_rows, icon_code_conflict_rows, crisp_clean_exact_rows, cand_rows.size());
     res.auto_disruptor_detected = auto_disruptor;
     res.disruptor_detected = !any_shifted_left && (auto_disruptor || (force_disruptor_mode && crisp_clean_exact_rows < 2));
 

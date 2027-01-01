@@ -168,6 +168,31 @@ private:
     Fn fn_;
 };
 
+template <typename Fn>
+class TrySuspendCompletedHandler final : public ICoreWebView2TrySuspendCompletedHandler {
+public:
+    explicit TrySuspendCompletedHandler(Fn fn) : fn_(std::move(fn)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(--ref_);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2TrySuspendCompletedHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT res, BOOL is_successful) override {
+        return fn_(res, is_successful);
+    }
+private:
+    std::atomic<long> ref_{1};
+    Fn fn_;
+};
+
 constexpr size_t kMaxPendingJsonQueue = 16;
 
 bool IsStateJsonPayload(const std::string& json_utf8) {
@@ -211,10 +236,15 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         }
         switch (msg) {
             case WM_SHOWWINDOW:
-                // Restore WebView2 visibility when shown externally (e.g. single-instance ShowWindow(SW_RESTORE)).
-                if (wp == TRUE && self->controller_) {
-                    self->controller_->put_IsVisible(TRUE);
-                    self->ResizeWebView();
+                // Restore WebView2 visibility & resume from tray suspension when shown externally
+                // (e.g. single-instance ShowWindow(SW_RESTORE)) and notify host to flush dirty UI state.
+                if (wp == TRUE) {
+                    self->ResumeWebView();
+                    if (self->controller_) {
+                        self->controller_->put_IsVisible(TRUE);
+                        self->ResizeWebView();
+                    }
+                    if (self->on_tray_or_cmd_) self->on_tray_or_cmd_(msg, wp, lp);
                 }
                 break;
             case WM_GETMINMAXINFO: {
@@ -593,6 +623,7 @@ void SettingsWindow::InitWebView2() {
                             env_.Reset();
                             webview_ready_ = false;
                             navigation_completed_ = false;
+                            webview_suspended_ = false;
                             virtual_host_mapped_ = false;
                             InitWebView2();
                         } else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
@@ -679,8 +710,58 @@ void SettingsWindow::SetTitle(const std::wstring& title) {
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
+void SettingsWindow::SuspendWebView() {
+    if (!webview_ || !webview_ready_ || !navigation_completed_) return;
+    if (hwnd_ && IsWindowVisible(hwnd_)) return;
+
+    Microsoft::WRL::ComPtr<ICoreWebView2_19> webview19;
+    if (SUCCEEDED(webview_.As(&webview19)) && webview19) {
+        webview19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+    }
+
+    Microsoft::WRL::ComPtr<ICoreWebView2_3> webview3;
+    if (SUCCEEDED(webview_.As(&webview3)) && webview3 && !webview_suspended_) {
+        auto alive = alive_;
+        auto* handler = new TrySuspendCompletedHandler(
+            [this, alive](HRESULT hr, BOOL ok) -> HRESULT {
+                if (!alive->load(std::memory_order_acquire)) return S_OK;
+                if (SUCCEEDED(hr) && ok) {
+                    if (hwnd_ && IsWindowVisible(hwnd_)) {
+                        // Window became visible while TrySuspend was in flight; resume immediately.
+                        ResumeWebView();
+                    } else {
+                        webview_suspended_ = true;
+                    }
+                }
+                return S_OK;
+            });
+        webview3->TrySuspend(handler);
+        handler->Release();
+    }
+}
+
+void SettingsWindow::ResumeWebView() {
+    if (!webview_) {
+        webview_suspended_ = false;
+        return;
+    }
+    Microsoft::WRL::ComPtr<ICoreWebView2_19> webview19;
+    if (SUCCEEDED(webview_.As(&webview19)) && webview19) {
+        webview19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+    }
+    Microsoft::WRL::ComPtr<ICoreWebView2_3> webview3;
+    if (SUCCEEDED(webview_.As(&webview3)) && webview3) {
+        BOOL is_susp = FALSE;
+        if (webview_suspended_ || (SUCCEEDED(webview3->get_IsSuspended(&is_susp)) && is_susp)) {
+            webview3->Resume();
+        }
+    }
+    webview_suspended_ = false;
+}
+
 void SettingsWindow::ShowAndFocus() {
     if (!hwnd_) return;
+    ResumeWebView();
     if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
     else ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
@@ -691,6 +772,7 @@ void SettingsWindow::ShowAndFocus() {
 void SettingsWindow::HideToTray() {
     if (controller_) controller_->put_IsVisible(FALSE);
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+    SuspendWebView();
 }
 
 bool SettingsWindow::IsVisible() const {
@@ -753,6 +835,7 @@ void SettingsWindow::Shutdown() {
     env_.Reset();
     webview_ready_ = false;
     navigation_completed_ = false;
+    webview_suspended_ = false;
     virtual_host_mapped_ = false;
     if (hwnd_) {
         DestroyWindow(hwnd_);

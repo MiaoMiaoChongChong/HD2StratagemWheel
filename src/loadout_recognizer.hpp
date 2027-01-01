@@ -6,6 +6,7 @@
 
 #include <array>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -120,8 +121,8 @@ private:
                                         const BgraImage& icon,
                                         float min_sim) const;
     static std::array<float, 32 * 32 * 3> BuildFeature(const BgraImage& img);
-    std::unordered_map<std::string, IconFeature> icon_cache_;
-    std::unordered_map<std::string, IconFeature> wiki_icon_cache_;
+    std::unordered_map<std::string, std::shared_ptr<const IconFeature>> icon_cache_;
+    std::unordered_map<std::string, std::shared_ptr<const IconFeature>> wiki_icon_cache_;
 };
 
 }  // namespace hd2

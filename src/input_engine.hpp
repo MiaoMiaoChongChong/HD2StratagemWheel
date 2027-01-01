@@ -163,6 +163,11 @@ public:
     static bool BuildMouseButtonInput(UINT btn_vk, bool button_up, INPUT& out_input) noexcept;
     static bool MatchesMouseConfirmTrigger(TriggerMode tm, UINT custom_vk, UINT btn_vk) noexcept;
     static bool ShouldAcceptMacroJob(const MacroJob& job) noexcept;
+    static bool ShouldPreserveAutoEquipIgnoreKey(UINT ignore_vk,
+                                                 bool async_key_down,
+                                                 UINT swallowed_picker_vk,
+                                                 uint64_t swallowed_picker_tick_ms,
+                                                 uint64_t now_ms) noexcept;
 
 private:
     static LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -241,6 +246,8 @@ private:
     std::array<std::atomic<UINT>, 6> custom_slot_vks_{};
     std::array<std::atomic<bool>, 6> custom_slot_down_{};
     std::array<std::atomic<bool>, 4> physical_wasd_down_{};  // Non-injected physical W, A, S, D state
+    std::atomic<uint8_t> macro_suppress_wasd_mask_{0};       // Bitmask (W=1,A=2,S=4,D=8) suppressed during WASD macro playback
+    std::atomic<uint64_t> macro_suppress_deadline_ms_{0};
     std::atomic<bool> loadout_key_down_{false};
     std::atomic<bool> loadout_equip_down_{false};
     std::atomic<bool> crosshair_key_down_{false};

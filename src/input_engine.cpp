@@ -540,6 +540,8 @@ void InputEngine::ResetTransientKeyStates() {
     swallowed_picker_vk_.store(0, std::memory_order_release);
     swallowed_mouse_confirm_btn_.store(0, std::memory_order_release);
     last_ll_mouse_open_tick_ms_.store(0, std::memory_order_release);
+    macro_suppress_wasd_mask_.store(0, std::memory_order_release);
+    macro_suppress_deadline_ms_.store(0, std::memory_order_release);
 }
 
 void InputEngine::SetWheelConfirmGate(bool active, TriggerMode mode, UINT custom_vk, uint64_t max_duration_ms) {
@@ -571,15 +573,35 @@ void InputEngine::SetLoadoutPickerGate(bool active, uint64_t max_duration_ms) {
     }
 }
 
+bool InputEngine::ShouldPreserveAutoEquipIgnoreKey(UINT ignore_vk,
+                                                   bool async_key_down,
+                                                   UINT swallowed_picker_vk,
+                                                   uint64_t swallowed_picker_tick_ms,
+                                                   uint64_t now_ms) noexcept {
+    if (ignore_vk == 0) return false;
+    if (async_key_down) return true;
+    // Swallowed picker confirm keys (Enter/Space/1-9) never set GetAsyncKeyState's high bit,
+    // so check whether the hook is still holding the paired swallowed KEYUP for this key.
+    return swallowed_picker_vk != 0 &&
+           MatchesVk(swallowed_picker_vk, ignore_vk) &&
+           WithinMs(now_ms, swallowed_picker_tick_ms, kConfirmUpSwallowTimeoutMs);
+}
+
 void InputEngine::SetAutoEquipCancelGate(bool active, UINT ignore_vk_until_up, uint64_t max_duration_ms) {
     if (active) {
+        const uint64_t now = GetTickCount64();
         UINT eff_ignore = ignore_vk_until_up;
-        if (eff_ignore != 0 && (::GetAsyncKeyState(static_cast<int>(eff_ignore)) & 0x8000) == 0) {
-            eff_ignore = 0;
+        if (eff_ignore != 0) {
+            const bool async_down = (::GetAsyncKeyState(static_cast<int>(eff_ignore)) & 0x8000) != 0;
+            const UINT sw_pk = swallowed_picker_vk_.load(std::memory_order_acquire);
+            const uint64_t sw_tick = swallowed_picker_tick_ms_.load(std::memory_order_acquire);
+            if (!ShouldPreserveAutoEquipIgnoreKey(eff_ignore, async_down, sw_pk, sw_tick, now)) {
+                eff_ignore = 0;
+            }
         }
         const uint64_t clamped = std::min<uint64_t>(max_duration_ms, 120000);
         auto_equip_ignore_vk_.store(eff_ignore, std::memory_order_release);
-        auto_equip_cancel_gate_deadline_ms_.store(GetTickCount64() + clamped, std::memory_order_release);
+        auto_equip_cancel_gate_deadline_ms_.store(now + clamped, std::memory_order_release);
         auto_equip_cancel_gate_active_.store(true, std::memory_order_release);
     } else {
         auto_equip_cancel_gate_active_.store(false, std::memory_order_release);
@@ -997,6 +1019,25 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
             const bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
             const UINT vk = info->vkCode;
 
+            // Always track non-injected physical WASD state BEFORE any swallow/return path so
+            // physical ground truth never goes stale, and suppress physical WASD typematic repeats
+            // during active WASD stratagem macro playback (never swallowing KEYUP so keys cannot stick).
+            const int wasd_idx = WasdVkToIndex(vk);
+            if (wasd_idx >= 0) {
+                if (is_down) {
+                    self->physical_wasd_down_[wasd_idx].store(true, std::memory_order_release);
+                    const uint8_t sup_mask = self->macro_suppress_wasd_mask_.load(std::memory_order_acquire);
+                    if ((sup_mask & static_cast<uint8_t>(1u << wasd_idx)) != 0) {
+                        if (GetTickCount64() < self->macro_suppress_deadline_ms_.load(std::memory_order_acquire)) {
+                            return 1;
+                        }
+                        self->macro_suppress_wasd_mask_.store(0, std::memory_order_release);
+                    }
+                } else if (is_up) {
+                    self->physical_wasd_down_[wasd_idx].store(false, std::memory_order_release);
+                }
+            }
+
             // Swallow the paired KEYUP of a swallowed custom confirm key or picker nav key even after
             // CloseWheel()/CloseLoadoutPicker() has disarmed the gate (with 2000ms safety timeout).
             if (is_up) {
@@ -1047,10 +1088,20 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
             // While Hellpod auto-equip is running, any non-injected physical keyboard press cancels immediately
             // (ignoring key-repeats of the key that launched auto-equip until it is released).
             if (self->auto_equip_cancel_gate_active_.load(std::memory_order_acquire)) {
-                if (GetTickCount64() < self->auto_equip_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
+                const uint64_t now_ms = GetTickCount64();
+                if (now_ms < self->auto_equip_cancel_gate_deadline_ms_.load(std::memory_order_acquire)) {
                     const UINT ign = self->auto_equip_ignore_vk_.load(std::memory_order_acquire);
                     if (is_up && ign != 0 && MatchesVk(vk, ign)) {
                         self->auto_equip_ignore_vk_.store(0, std::memory_order_release);
+                    } else if (is_down && ign != 0 && MatchesVk(vk, ign)) {
+                        // If this held launch key's initial press was swallowed by the picker (Enter/Space/1-9),
+                        // keep swallowing its typematic repeats and refresh the paired KEYUP window so held
+                        // Enter/Space never leaks into Helldivers 2's Hellpod UI and interferes with clicks.
+                        const UINT sw_pk = self->swallowed_picker_vk_.load(std::memory_order_acquire);
+                        if (sw_pk != 0 && MatchesVk(sw_pk, ign)) {
+                            self->swallowed_picker_tick_ms_.store(now_ms, std::memory_order_release);
+                            return 1;
+                        }
                     } else if (is_down && !(ign != 0 && MatchesVk(vk, ign))) {
                         if (self->auto_equip_cancel_gate_active_.exchange(false, std::memory_order_acq_rel)) {
                             const auto reason = (vk == VK_ESCAPE)
@@ -1162,16 +1213,6 @@ LRESULT CALLBACK InputEngine::LowLevelKeyboardProc(int code, WPARAM wp, LPARAM l
                             self->custom_slot_down_[i].store(false, std::memory_order_release);
                         }
                     }
-                }
-            }
-
-            // Track non-injected, non-swallowed physical WASD state for sprint restoration after WASD macros.
-            const int wasd_idx = WasdVkToIndex(vk);
-            if (wasd_idx >= 0) {
-                if (is_down) {
-                    self->physical_wasd_down_[wasd_idx].store(true, std::memory_order_release);
-                } else if (is_up) {
-                    self->physical_wasd_down_[wasd_idx].store(false, std::memory_order_release);
                 }
             }
         }
@@ -1292,8 +1333,25 @@ void InputEngine::WorkerLoop() {
         DWORD gle = 0;
         bool open_key_pressed_by_us = false;
         bool toggle_menu_opened_by_us = false;
-        bool wasd_seen[4] = {false, false, false, false};
-        bool wasd_need_restore[4] = {false, false, false, false};
+        uint8_t wasd_dir_mask = 0;
+        if (!job.code.empty()) {
+            for (size_t d = 0; d < 4; ++d) {
+                const int widx = WasdVkToIndex(dir_vks[d]);
+                if (widx >= 0) wasd_dir_mask |= static_cast<uint8_t>(1u << widx);
+            }
+        }
+        struct WasdSuppressGuard {
+            InputEngine* eng = nullptr;
+            bool armed = false;
+            void Disarm() noexcept {
+                if (armed && eng) {
+                    eng->macro_suppress_wasd_mask_.store(0, std::memory_order_release);
+                    eng->macro_suppress_deadline_ms_.store(0, std::memory_order_release);
+                    armed = false;
+                }
+            }
+            ~WasdSuppressGuard() { Disarm(); }
+        } wasd_suppress{this, false};
 
         auto is_stopped = [&]() -> bool {
             return worker_stop_.load(std::memory_order_acquire);
@@ -1364,6 +1422,37 @@ void InputEngine::WorkerLoop() {
                 }
             }
 
+            if (ok && !job.code.empty() && wasd_dir_mask != 0) {
+                // Arm physical WASD repeat suppression across the entire macro and pre-release every
+                // currently held WASD direction key up front so e.g. holding W never auto-repeats into
+                // an S/D/A stratagem sequence (zero effect in Arrows mode where wasd_dir_mask == 0).
+                macro_suppress_deadline_ms_.store(GetTickCount64() + 2500ULL, std::memory_order_release);
+                macro_suppress_wasd_mask_.store(wasd_dir_mask, std::memory_order_release);
+                wasd_suppress.armed = true;
+
+                bool released_any_wasd = false;
+                for (size_t d = 0; d < 4; ++d) {
+                    const int widx = WasdVkToIndex(dir_vks[d]);
+                    if (widx < 0) continue;
+                    const bool phys_down = physical_wasd_down_[widx].load(std::memory_order_acquire);
+                    const bool async_down = (GetAsyncKeyState(static_cast<int>(dir_vks[d])) & 0x8000) != 0;
+                    if (phys_down || async_down) {
+                        DWORD ignored = 0;
+                        SendHardwareKey(dir_hks[d], true, ignored);
+                        released_any_wasd = true;
+                    }
+                }
+                if (released_any_wasd) {
+                    if (!PreciseWaitMs(wait_timer, stop_event_, 12)) {
+                        ok = false;
+                        aborted_stop = true;
+                    } else if (!is_fg_allowed()) {
+                        ok = false;
+                        aborted_focus = true;
+                    }
+                }
+            }
+
             if (ok) {
                 all_directions_sent = true;
                 for (size_t i = 0; i < job.code.size(); ++i) {
@@ -1387,53 +1476,7 @@ void InputEngine::WorkerLoop() {
                         gle = ERROR_INVALID_PARAMETER;
                         break;
                     }
-                    const UINT dvk = dir_vks[dir_idx];
                     const HardwareScanKey& hk = dir_hks[dir_idx];
-
-                    // If a WASD direction key is currently physically held (e.g. running with 'W'),
-                    // briefly release it before pressing DOWN so the game registers the direction edge cleanly.
-                    const int wasd_idx = WasdVkToIndex(dvk);
-                    if (wasd_idx >= 0) {
-                        const bool async_held = (GetAsyncKeyState(static_cast<int>(dvk)) & 0x8000) != 0;
-                        if (!wasd_seen[dir_idx]) {
-                            wasd_seen[dir_idx] = true;
-                            if (async_held || physical_wasd_down_[wasd_idx].load(std::memory_order_acquire)) {
-                                wasd_need_restore[dir_idx] = true;
-                                physical_wasd_down_[wasd_idx].store(true, std::memory_order_release);
-                                DWORD ignored = 0;
-                                SendHardwareKey(hk, true, ignored);
-                                if (!PreciseWaitMs(wait_timer, stop_event_, 12)) {
-                                    ok = false;
-                                    aborted_stop = true;
-                                    all_directions_sent = false;
-                                    break;
-                                }
-                                if (!is_fg_allowed()) {
-                                    ok = false;
-                                    aborted_focus = true;
-                                    all_directions_sent = false;
-                                    break;
-                                }
-                            }
-                        } else if (wasd_need_restore[dir_idx] && async_held) {
-                            // Typematic auto-repeat re-asserted the held WASD key between arrows;
-                            // release briefly so the subsequent DOWN edge registers.
-                            DWORD ignored = 0;
-                            SendHardwareKey(hk, true, ignored);
-                            if (!PreciseWaitMs(wait_timer, stop_event_, 12)) {
-                                ok = false;
-                                aborted_stop = true;
-                                all_directions_sent = false;
-                                break;
-                            }
-                            if (!is_fg_allowed()) {
-                                ok = false;
-                                aborted_focus = true;
-                                all_directions_sent = false;
-                                break;
-                            }
-                        }
-                    }
 
                     if (!SendHardwareKey(hk, false, gle)) {
                         ok = false;
@@ -1493,26 +1536,29 @@ void InputEngine::WorkerLoop() {
             }
         }
 
-        // Re-assert any WASD keys that the player is still physically holding so running isn't broken.
-        bool any_wasd_flagged = false;
-        for (size_t d = 0; d < 4; ++d) {
-            if (wasd_need_restore[d]) {
-                any_wasd_flagged = true;
-                break;
+        // Release physical WASD suppression BEFORE restoring movement, then re-assert ONLY keys
+        // that LowLevelKeyboardProc still confirms are physically held (never poisoned by prior synthetic restores).
+        wasd_suppress.Disarm();
+        if (wasd_dir_mask != 0 && !is_stopped() && is_fg_allowed()) {
+            bool any_phys_wasd = false;
+            for (size_t d = 0; d < 4; ++d) {
+                const int widx = WasdVkToIndex(dir_vks[d]);
+                if (widx >= 0 && physical_wasd_down_[widx].load(std::memory_order_acquire)) {
+                    any_phys_wasd = true;
+                    break;
+                }
             }
-        }
-        if (any_wasd_flagged && !is_stopped() && is_fg_allowed()) {
-            if (PreciseWaitMs(wait_timer, stop_event_, 12) && !is_stopped() && is_fg_allowed()) {
+            if (any_phys_wasd && PreciseWaitMs(wait_timer, stop_event_, 12) && !is_stopped() && is_fg_allowed()) {
                 for (size_t d = 0; d < 4; ++d) {
-                    if (!wasd_need_restore[d]) continue;
-                    const int wasd_idx = WasdVkToIndex(dir_vks[d]);
-                    if (wasd_idx < 0) continue;
-                    const bool still_held =
-                        physical_wasd_down_[wasd_idx].load(std::memory_order_acquire) ||
-                        ((GetAsyncKeyState(static_cast<int>(dir_vks[d])) & 0x8000) != 0);
-                    if (still_held) {
+                    const int widx = WasdVkToIndex(dir_vks[d]);
+                    if (widx < 0) continue;
+                    if (physical_wasd_down_[widx].load(std::memory_order_acquire)) {
                         DWORD ignored = 0;
                         SendHardwareKey(dir_hks[d], false, ignored);
+                        // Guard against a microsecond race where physical KEYUP arrived right during SendInput.
+                        if (!physical_wasd_down_[widx].load(std::memory_order_acquire)) {
+                            SendHardwareKey(dir_hks[d], true, ignored);
+                        }
                     }
                 }
             }

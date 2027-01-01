@@ -3022,15 +3022,19 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                           static_cast<int>(slot_pt.x), static_cast<int>(slot_pt.y));
             trace(rbuf);
         }
-        if (!guard.ClickAbs(cli_x + static_cast<int>(slot_pt.x), cli_y + static_cast<int>(slot_pt.y), 65, 45)) {
-            return false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!guard.ClickAbs(cli_x + static_cast<int>(slot_pt.x), cli_y + static_cast<int>(slot_pt.y), 65, 45)) {
+                return false;
+            }
+            if (!capture_open_picker(frame, locked_col, step_delay_ms + 140)) return false;
+            layout = DetectPickerLayout(frame, locked_col);
+            if (layout.open) {
+                current_open_slot_idx = chosen_slot;
+                return true;
+            }
+            if (attempt == 0 && !guard.SleepInterruptible(80)) return false;
         }
-        if (!capture_open_picker(frame, locked_col, step_delay_ms + 140)) return false;
-        layout = DetectPickerLayout(frame, locked_col);
-        if (layout.open) {
-            current_open_slot_idx = chosen_slot;
-        }
-        return layout.open;
+        return false;
     };
 
     auto equip_matched_target = [&](int matched_idx, const IconMatchLocation& match_loc) -> bool {
@@ -3165,8 +3169,8 @@ AutoEquipResult LoadoutAutoEquipper::Run(
                 break;
             }
             ++reopen_attempts;
-            scroll_state.strategy = ScrollStrategy::Untested;
-            scroll_state.has_active_hover_pt = false;
+            // Preserve the already-verified scroll strategy & hover point within the same locked player column;
+            // only mark hover_settled=false so the next scroll re-hovers cleanly without re-probing all strategies.
             scroll_state.hover_settled = false;
         }
 

@@ -280,6 +280,8 @@ public:
     int last_poll_debug_item_count = -1;
     bool last_game_fg = false;
     bool last_settings_visible = false;
+    bool ui_state_dirty = false;
+    bool ui_status_dirty = false;
     uint64_t game_fg_since_tick = 0;
     uint64_t game_bg_since_tick = 0;
     uint64_t last_hd2_settings_poll_tick = 0;
@@ -1925,6 +1927,7 @@ public:
         cfg.crosshair.enabled = !cfg.crosshair.enabled;
         aim_rmb_held = false;
         aim_mmb_suppressed = false;
+        gp_aim_lt_held = false;
         hd2::SyncActiveFieldsToProfile(cfg);
         std::string err;
         SaveConfigChecked(err);
@@ -1952,6 +1955,7 @@ public:
         ResetProfileRuntime();
         aim_rmb_held = false;
         aim_mmb_suppressed = false;
+        gp_aim_lt_held = false;
         std::string err;
         SaveConfigChecked(err);
         input.ApplyConfig(cfg);
@@ -2343,16 +2347,18 @@ public:
 
             job.wheel_session = closed_session;
             job.selected_tick = now;
-            const bool toggle = cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle;
-            if (!was_gamepad && !toggle) {
+            const bool kbd_toggle = cfg.open_key_behavior == hd2::OpenKeyBehavior::Toggle;
+            const bool active_open_is_toggle =
+                was_gamepad ? (cfg.gamepad.open_behavior == hd2::OpenKeyBehavior::Toggle) : kbd_toggle;
+            if (!was_gamepad && !kbd_toggle) {
                 job.hold_token = input.TransferWheelHoldToMacro();
             }
-            if (job.hold_token || (!was_gamepad && toggle && !triggered_by_release_or_2nd_tap)) {
+            if (job.hold_token || (!triggered_by_release_or_2nd_tap && active_open_is_toggle)) {
                 job.open_action = hd2::MacroOpenAction::NoneMenuAlreadyOpen;
             } else {
-                // Gamepad, toggle tap or UP already passed through before the hook was armed.
-                job.open_action = toggle ? hd2::MacroOpenAction::TapToggleOpenKey
-                                         : hd2::MacroOpenAction::HoldOpenKeyDuring;
+                // Gamepad release/2nd-tap, keyboard toggle tap, or UP already passed through before hook armed.
+                job.open_action = kbd_toggle ? hd2::MacroOpenAction::TapToggleOpenKey
+                                             : hd2::MacroOpenAction::HoldOpenKeyDuring;
                 job.pre_open_delay_ms = triggered_by_release_or_2nd_tap ? cfg.post_open_delay_ms : 0;
             }
             QueueWheelCall(std::move(job), chosen, was_gamepad, is_disruptor_call);
@@ -2386,9 +2392,9 @@ public:
     }
 
     void FireDirectCustomSlot(int slot_idx) {
-        if (pending_selection.session) return;
+        if (pending_selection.session || pending_disruptor_call.active) return;
         if (slot_idx < 0 || slot_idx >= 6) return;
-        if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
+        if (wheel_active || loadout_picker_active || auto_equip_busy.load(std::memory_order_acquire)) return;
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
 
@@ -2430,9 +2436,9 @@ public:
     }
 
     void FireRepeatLastStratagem(bool ignore_kbd_bind = false) {
-        if (pending_selection.session) return;
+        if (pending_selection.session || pending_disruptor_call.active) return;
         if (!ignore_kbd_bind && cfg.repeat_last_hotkey_vk == 0) return;
-        if (wheel_active || auto_equip_busy.load(std::memory_order_acquire)) return;
+        if (wheel_active || loadout_picker_active || auto_equip_busy.load(std::memory_order_acquire)) return;
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
         if (last_call.code.empty()) return;
@@ -2481,7 +2487,8 @@ public:
 
     void RunLoadoutScanHotkey() {
         FinishPendingSelection("loadout-scan");
-        if (loadout_scan_in_flight || auto_equip_busy.load(std::memory_order_acquire)) return;
+        if (wheel_active || loadout_picker_active || loadout_scan_in_flight ||
+            auto_equip_busy.load(std::memory_order_acquire)) return;
         HWND fg = nullptr;
         if (!IsGameAllowed(&fg)) return;
         if (!db_snapshot) RefreshDbSnapshot();
@@ -3657,6 +3664,11 @@ public:
     }
 
     void PushStatusToUi() {
+        if (!settings_wnd.IsVisible()) {
+            ui_status_dirty = true;
+            return;
+        }
+        ui_status_dirty = false;
         nlohmann::json root = {
             {"type", "status_update"},
             {"last_hud_items", BuildHudItemsJson()},
@@ -3668,6 +3680,12 @@ public:
     }
 
     void PushStateToUi() {
+        if (!settings_wnd.IsVisible()) {
+            ui_state_dirty = true;
+            return;
+        }
+        ui_state_dirty = false;
+        ui_status_dirty = false;
         nlohmann::json strat_arr = nlohmann::json::array();
         for (const auto& e : db.Entries()) {
             strat_arr.push_back({
@@ -4598,7 +4616,7 @@ public:
 
                 bool anim_needs_render = false;
                 if (wheel_sync_state == hd2::WheelSyncState::Scanning) {
-                    if ((now - last_render_tick) >= 24u) {
+                    if ((now - last_render_tick) >= 15u) {
                         anim_needs_render = true;
                     }
                 } else if (wheel_sync_state == hd2::WheelSyncState::Synced && sync_pulse_start_tick > 0) {
@@ -4607,7 +4625,7 @@ public:
                         sync_pulse_start_tick = 0;
                         force_render = true;
                         dirty_render = true;
-                    } else if ((now - last_render_tick) >= 24u) {
+                    } else if ((now - last_render_tick) >= 15u) {
                         anim_needs_render = true;
                     }
                 } else if (!wheel_preview_mode &&
@@ -4655,7 +4673,7 @@ public:
                                                 (active_items.size() != last_rendered_item_count);
                     const float move_sq = (m.vec_x - last_rendered_vx) * (m.vec_x - last_rendered_vx) +
                                           (m.vec_y - last_rendered_vy) * (m.vec_y - last_rendered_vy);
-                    const bool pointer_moved_enough = (move_sq >= 9.0f) && ((now - last_render_tick) >= 24u);
+                    const bool pointer_moved_enough = (move_sq >= 9.0f) && ((now - last_render_tick) >= 15u);
                     if (force_render || anim_needs_render || sector_changed || pointer_moved_enough) {
                         RenderWheel();
                     }
@@ -4898,7 +4916,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
     hd2::InputCallbacks icb{};
     icb.on_raw_mouse_delta = [&](int dx, int dy) {
-        if (!app.wheel_active || app.wheel_preview_mode) return;
+        if (!app.wheel_active || app.wheel_preview_mode || app.wheel_opened_by_gamepad) return;
         const float sens = std::clamp(app.cfg.wheel_mouse_sensitivity, 0.20f, 2.00f);
         app.tracker.AddDelta(static_cast<float>(dx) * sens, static_cast<float>(dy) * sens);
         app.ApplyDeferredLiveUpdateIfCentered(GetTickCount64());
@@ -4909,7 +4927,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             if (down) {
                 if (!app.wheel_active) {
                     app.OpenWheel();
-                } else {
+                } else if (!app.wheel_preview_mode && !app.wheel_opened_by_gamepad) {
                     const bool commit = (app.cfg.trigger_mode == hd2::TriggerMode::ReleaseOpenKey);
                     app.CloseWheel(commit, true);
                 }
@@ -4918,7 +4936,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             if (down) {
                 if (!app.wheel_active) app.OpenWheel();
             } else {
-                if (app.wheel_active && !app.wheel_preview_mode) {
+                if (app.wheel_active && !app.wheel_preview_mode && !app.wheel_opened_by_gamepad) {
                     const bool commit = (app.cfg.trigger_mode == hd2::TriggerMode::ReleaseOpenKey);
                     app.CloseWheel(commit, true);
                 }
@@ -4926,7 +4944,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
         }
     };
     icb.on_wheel_confirm_trigger = [&]() {
-        if (app.wheel_active && !app.wheel_preview_mode) {
+        if (app.wheel_active && !app.wheel_preview_mode && !app.wheel_opened_by_gamepad) {
             app.CloseWheel(true, false);
         }
     };
@@ -5138,6 +5156,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             app.FinishUpdateStageOnMainThread();
         } else if (msg == kWmIconSaved) {
             app.FinishIconSavedOnMainThread();
+        } else if (msg == WM_SHOWWINDOW && wp == TRUE) {
+            app.UpdateGamepadPolling();
+            if (app.ui_state_dirty) {
+                app.PushStateToUi();
+            } else if (app.ui_status_dirty) {
+                app.PushStatusToUi();
+            }
         } else if (msg == WM_DISPLAYCHANGE) {
             app.RequestWorkerReleaseCaptureSession();
             app.RefreshHd2SettingsHot();
@@ -5171,7 +5196,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
             if (down) {
                 if (!app.wheel_active) {
                     app.OpenWheel(true);
-                } else {
+                } else if (!app.wheel_preview_mode && app.wheel_opened_by_gamepad) {
                     app.CloseWheel(app.cfg.gamepad.ConfirmWithOpenButton(), true);
                 }
             }
@@ -5248,9 +5273,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmd_line, int) {
 
     hd2::TrayCallbacks tcb{};
     tcb.on_open_settings = [&]() {
+        app.ui_state_dirty = true;
         app.settings_wnd.ShowAndFocus();
         app.UpdateGamepadPolling();
-        app.PushStateToUi();
+        if (app.ui_state_dirty) app.PushStateToUi();
     };
     tcb.on_toggle_mode = [&]() {
         app.FinishPendingSelection("mode-change");

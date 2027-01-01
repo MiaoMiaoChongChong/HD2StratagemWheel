@@ -54,6 +54,8 @@ private:
     void ResizeWebView();
     void LoadHtmlIntoWebView();
     void FlushPendingJson();
+    void SuspendWebView();
+    void ResumeWebView();
     void ShowWebViewInitError(HRESULT hr);
 
     HINSTANCE hinst_ = nullptr;
@@ -79,6 +81,7 @@ private:
     uint64_t last_process_recovery_tick_ = 0;
     bool webview_ready_ = false;
     bool navigation_completed_ = false;
+    bool webview_suspended_ = false;
     std::vector<std::string> pending_json_queue_;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };

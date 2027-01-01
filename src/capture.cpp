@@ -70,9 +70,11 @@ bool IsWgcCaptureSupported() {
 struct WgcFrameBridge {
     std::mutex mtx;
     std::condition_variable cv;
+    std::condition_variable callbacks_cv;
     std::atomic<bool> alive{true};
     std::atomic<bool> want_frame{false};
     std::atomic<bool> item_closed{false};
+    int active_callbacks = 0;
     ComPtr<WgcAbi::IDirect3D11CaptureFrame> pending_frame;
 
     void ClearPendingLocked() {
@@ -101,6 +103,7 @@ struct FastScreenCapturer::WgcState {
     float sdr_white_nits = 240.0f;
     uint64_t last_meta_query_ms = 0;
     uint64_t next_init_retry_ms = 0;
+    int consecutive_timeouts = 0;
     int pool_w = 0;
     int pool_h = 0;
 
@@ -201,9 +204,13 @@ void FastScreenCapturer::ReleaseCaptureSession() {
         wgc_->has_frame_arrived_token = false;
         wgc_->frame_arrived_token = {};
     }
-    // Close any pending frame BEFORE closing its owning frame_pool and WinRT Direct3D device.
+    // Wait briefly for any already-executing WinRT FrameArrived callback to unwind BEFORE closing
+    // the owning frame_pool and WinRT Direct3D device (safe: session is already closed & unsubscribed).
     if (wgc_->bridge) {
-        std::lock_guard<std::mutex> lk(wgc_->bridge->mtx);
+        std::unique_lock<std::mutex> lk(wgc_->bridge->mtx);
+        wgc_->bridge->callbacks_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+            return wgc_->bridge->active_callbacks <= 0;
+        });
         wgc_->bridge->ClearPendingLocked();
     }
     if (wgc_->frame_pool) {
@@ -226,6 +233,7 @@ void FastScreenCapturer::ReleaseCaptureSession() {
     wgc_->current_monitor_device.clear();
     wgc_->monitor_is_hdr = false;
     wgc_->last_meta_query_ms = 0;
+    wgc_->consecutive_timeouts = 0;
     wgc_->pool_w = 0;
     wgc_->pool_h = 0;
 }
@@ -621,7 +629,10 @@ bool FastScreenCapturer::InitWgcForMonitor(HMONITOR monitor, std::string& err_ou
             WgcItemClosedHandler,
             Microsoft::WRL::FtmBase>>(
         [bridge](WgcAbi::IGraphicsCaptureItem*, IInspectable*) -> HRESULT {
-            bridge->item_closed.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(bridge->mtx);
+                bridge->item_closed.store(true, std::memory_order_release);
+            }
             bridge->cv.notify_all();
             return S_OK;
         });
@@ -639,6 +650,24 @@ bool FastScreenCapturer::InitWgcForMonitor(HMONITOR monitor, std::string& err_ou
             Microsoft::WRL::FtmBase>>(
         [bridge](WgcAbi::IDirect3D11CaptureFramePool* sender, IInspectable*) -> HRESULT {
             if (!sender) return S_OK;
+            struct CallbackScope {
+                std::shared_ptr<WgcFrameBridge> b;
+                explicit CallbackScope(std::shared_ptr<WgcFrameBridge> br) : b(std::move(br)) {
+                    std::lock_guard<std::mutex> lk(b->mtx);
+                    ++b->active_callbacks;
+                }
+                ~CallbackScope() {
+                    bool notify = false;
+                    {
+                        std::lock_guard<std::mutex> lk(b->mtx);
+                        if (--b->active_callbacks <= 0 && !b->alive.load(std::memory_order_acquire)) {
+                            notify = true;
+                        }
+                    }
+                    if (notify) b->callbacks_cv.notify_all();
+                }
+            } cb_scope(bridge);
+
             if (!bridge->alive.load(std::memory_order_acquire)) {
                 ComPtr<WgcAbi::IDirect3D11CaptureFrame> f;
                 while (SUCCEEDED(sender->TryGetNextFrame(&f)) && f) {
@@ -827,10 +856,18 @@ CaptureFrameResult FastScreenCapturer::CaptureRectWgc(HWND target_wnd,
             ReleaseCaptureSession();
             res.error = item_closed ? "WGC capture item closed" : "WGC D3D11 device removed";
         } else {
-            res.error = "WGC frame wait timeout";
+            ++wgc_->consecutive_timeouts;
+            if (wgc_->consecutive_timeouts >= 3) {
+                ReleaseCaptureSession();
+                wgc_->next_init_retry_ms = GetTickCount64() + 5000ULL;
+                res.error = "WGC frame wait timeout (session reset after 3 consecutive timeouts)";
+            } else {
+                res.error = "WGC frame wait timeout";
+            }
         }
         return res;
     }
+    wgc_->consecutive_timeouts = 0;
 
     // Handle mid-game resolution changes cleanly by recreating the frame pool to match ContentSize.
     ABI::Windows::Graphics::SizeInt32 content_size{};

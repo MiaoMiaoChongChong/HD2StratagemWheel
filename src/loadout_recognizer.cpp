@@ -182,12 +182,12 @@ int LoadoutRecognizer::LoadIconCache(FastScreenCapturer& capturer, const std::fi
         BgraImage img;
         std::string err;
         if (capturer.LoadPng(entry.path(), img, err) && !img.Empty()) {
-            IconFeature feat;
-            feat.feat = BuildFeature(img);
-            feat.img = std::move(img);
+            auto feat = std::make_shared<IconFeature>();
+            feat->feat = BuildFeature(img);
+            feat->img = std::move(img);
             // Use 0.85f (not 1.0f) for disk-loaded cache without quality metadata so a previously
             // glare-washed capture can still be upgraded on a future crisp (>= 0.93f) HUD frame.
-            feat.quality = 0.85f;
+            feat->quality = 0.85f;
             icon_cache_[id] = std::move(feat);
             ++count;
         }
@@ -211,10 +211,10 @@ int LoadoutRecognizer::LoadWikiIconCache(FastScreenCapturer& capturer, const std
         BgraImage img;
         std::string err;
         if (capturer.LoadPng(entry.path(), img, err) && !img.Empty()) {
-            IconFeature feat;
-            feat.feat = BuildFeature(img);
-            feat.img = std::move(img);
-            feat.quality = 1.0f;
+            auto feat = std::make_shared<IconFeature>();
+            feat->feat = BuildFeature(img);
+            feat->img = std::move(img);
+            feat->quality = 1.0f;
             wiki_icon_cache_[id] = std::move(feat);
             ++count;
         }
@@ -256,10 +256,10 @@ bool LoadoutRecognizer::IsInGameIconConsistentWithWiki(const std::string& strata
                                                        float min_sim) const {
     if (icon.Empty()) return false;
     const auto wit = wiki_icon_cache_.find(stratagem_id);
-    if (wit == wiki_icon_cache_.end() || wit->second.img.Empty()) {
+    if (wit == wiki_icon_cache_.end() || !wit->second || wit->second->img.Empty()) {
         return true;
     }
-    const float self_sim = CompareIconsCurtainShift(icon, wit->second.img);
+    const float self_sim = CompareIconsCurtainShift(icon, wit->second->img);
     if (self_sim < min_sim) {
         return false;
     }
@@ -270,8 +270,8 @@ bool LoadoutRecognizer::IsInGameIconConsistentWithWiki(const std::string& strata
     if (self_sim < 0.72f) {
         constexpr float kCrossWikiBeatMargin = 0.10f;
         for (const auto& [other_id, other_feat] : wiki_icon_cache_) {
-            if (other_id == stratagem_id || other_feat.img.Empty()) continue;
-            if (CompareIconsCurtainShift(icon, other_feat.img) > self_sim + kCrossWikiBeatMargin) {
+            if (other_id == stratagem_id || !other_feat || other_feat->img.Empty()) continue;
+            if (CompareIconsCurtainShift(icon, other_feat->img) > self_sim + kCrossWikiBeatMargin) {
                 return false;
             }
         }
@@ -282,7 +282,7 @@ bool LoadoutRecognizer::IsInGameIconConsistentWithWiki(const std::string& strata
 int LoadoutRecognizer::PurgeMismatchedInGameIcons(const std::filesystem::path& icon_cache_dir, float min_sim) {
     int purged = 0;
     for (auto it = icon_cache_.begin(); it != icon_cache_.end(); ) {
-        if (!it->second.img.Empty() && !IsInGameIconConsistentWithWiki(it->first, it->second.img, min_sim)) {
+        if (it->second && !it->second->img.Empty() && !IsInGameIconConsistentWithWiki(it->first, it->second->img, min_sim)) {
             if (!icon_cache_dir.empty()) {
                 std::error_code ec;
                 std::filesystem::remove(icon_cache_dir / Utf8ToWide(it->first + ".png"), ec);
@@ -307,29 +307,25 @@ bool LoadoutRecognizer::RegisterInGameIcon(const std::string& stratagem_id,
     const float q = std::isfinite(quality_score) ? std::clamp(quality_score, 0.0f, 1.0f) : 0.0f;
 
     auto it = icon_cache_.find(stratagem_id);
-    if (it != icon_cache_.end()) {
+    if (it != icon_cache_.end() && it->second) {
         // Quality gate: only upgrade an existing cached icon if the new capture is noticeably cleaner (>= +0.08).
-        if (q < it->second.quality + 0.08f) return false;
-        it->second.img = icon;
-        it->second.feat = BuildFeature(icon);
-        it->second.quality = q;
-        return true;
+        if (q < it->second->quality + 0.08f) return false;
     }
 
-    IconFeature feat;
-    feat.img = icon;
-    feat.feat = BuildFeature(icon);
-    feat.quality = q;
+    auto feat = std::make_shared<IconFeature>();
+    feat->img = icon;
+    feat->feat = BuildFeature(icon);
+    feat->quality = q;
     icon_cache_[stratagem_id] = std::move(feat);
     return true;
 }
 
 void LoadoutRecognizer::RegisterWikiIcon(const std::string& stratagem_id, BgraImage icon) {
     if (stratagem_id.empty() || icon.Empty()) return;
-    IconFeature feat;
-    feat.feat = BuildFeature(icon);
-    feat.img = std::move(icon);
-    feat.quality = 1.0f;
+    auto feat = std::make_shared<IconFeature>();
+    feat->feat = BuildFeature(icon);
+    feat->img = std::move(icon);
+    feat->quality = 1.0f;
     wiki_icon_cache_[stratagem_id] = std::move(feat);
 }
 
@@ -364,9 +360,9 @@ int LoadoutRecognizer::ClearIconCache(const std::filesystem::path& icon_cache_di
 
 const BgraImage* LoadoutRecognizer::GetCachedIcon(const std::string& stratagem_id) const {
     auto wit = wiki_icon_cache_.find(stratagem_id);
-    if (wit != wiki_icon_cache_.end()) return &wit->second.img;
+    if (wit != wiki_icon_cache_.end() && wit->second) return &wit->second->img;
     auto it = icon_cache_.find(stratagem_id);
-    if (it != icon_cache_.end()) return &it->second.img;
+    if (it != icon_cache_.end() && it->second) return &it->second->img;
     return nullptr;
 }
 
@@ -378,11 +374,11 @@ float LoadoutRecognizer::DotFeatures(const std::array<float, 32 * 32 * 3>& a,
 int LoadoutRecognizer::GetIconFeatures(const std::string& stratagem_id,
                                        std::array<std::array<float, 32 * 32 * 3>, 2>& out_feats) const {
     int n = 0;
-    if (auto it = icon_cache_.find(stratagem_id); it != icon_cache_.end()) {
-        out_feats[static_cast<size_t>(n++)] = it->second.feat;
+    if (auto it = icon_cache_.find(stratagem_id); it != icon_cache_.end() && it->second) {
+        out_feats[static_cast<size_t>(n++)] = it->second->feat;
     }
-    if (auto wit = wiki_icon_cache_.find(stratagem_id); wit != wiki_icon_cache_.end()) {
-        out_feats[static_cast<size_t>(n++)] = wit->second.feat;
+    if (auto wit = wiki_icon_cache_.find(stratagem_id); wit != wiki_icon_cache_.end() && wit->second) {
+        out_feats[static_cast<size_t>(n++)] = wit->second->feat;
     }
     return n;
 }
@@ -391,11 +387,11 @@ int LoadoutRecognizer::GetIconImages(const std::string& stratagem_id,
                                      std::array<const BgraImage*, 2>& out_imgs) const {
     out_imgs = {nullptr, nullptr};
     int n = 0;
-    if (auto it = icon_cache_.find(stratagem_id); it != icon_cache_.end() && !it->second.img.Empty()) {
-        out_imgs[static_cast<size_t>(n++)] = &it->second.img;
+    if (auto it = icon_cache_.find(stratagem_id); it != icon_cache_.end() && it->second && !it->second->img.Empty()) {
+        out_imgs[static_cast<size_t>(n++)] = &it->second->img;
     }
-    if (auto wit = wiki_icon_cache_.find(stratagem_id); wit != wiki_icon_cache_.end() && !wit->second.img.Empty()) {
-        out_imgs[static_cast<size_t>(n++)] = &wit->second.img;
+    if (auto wit = wiki_icon_cache_.find(stratagem_id); wit != wiki_icon_cache_.end() && wit->second && !wit->second->img.Empty()) {
+        out_imgs[static_cast<size_t>(n++)] = &wit->second->img;
     }
     return n;
 }
@@ -413,13 +409,14 @@ std::string LoadoutRecognizer::FindBestMatchFromFeature(const std::array<float, 
     std::string best_id;
     float spec_sc = -1.0f;
 
-    auto eval_map = [&](const std::unordered_map<std::string, IconFeature>& cache) {
+    auto eval_map = [&](const std::unordered_map<std::string, std::shared_ptr<const IconFeature>>& cache) {
         for (const auto& [id, f] : cache) {
+            if (!f) continue;
             if (exclude_mission) {
                 const StratagemEntry* entry = db.FindById(id);
                 if (entry && entry->color == StratagemColor::Yellow) continue;
             }
-            const float sc = DotFeature(feat, f.feat);
+            const float sc = DotFeature(feat, f->feat);
             if (!specific_id.empty() && id == specific_id && sc > spec_sc) {
                 spec_sc = sc;
             }
@@ -475,10 +472,10 @@ LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_fram
     // of the Reinforce icon in the lower-left quadrant (in-game cache first, falling back to Wiki cache).
     if (need_calibration) {
         const IconFeature* ref_feat = nullptr;
-        if (auto it = icon_cache_.find("reinforce"); it != icon_cache_.end()) {
-            ref_feat = &it->second;
-        } else if (auto wit = wiki_icon_cache_.find("reinforce"); wit != wiki_icon_cache_.end()) {
-            ref_feat = &wit->second;
+        if (auto it = icon_cache_.find("reinforce"); it != icon_cache_.end() && it->second) {
+            ref_feat = it->second.get();
+        } else if (auto wit = wiki_icon_cache_.find("reinforce"); wit != wiki_icon_cache_.end() && wit->second) {
+            ref_feat = wit->second.get();
         }
         if (!ref_feat) {
             res.message = en
@@ -667,10 +664,10 @@ LoadoutScanResult LoadoutRecognizer::RecognizeLoadout(const BgraImage& full_fram
         std::unordered_map<std::string, float> slot_scores;
         slot_scores.reserve(icon_cache_.size() + wiki_icon_cache_.size());
 
-        auto score_cache = [&](const std::unordered_map<std::string, IconFeature>& cache) {
+        auto score_cache = [&](const std::unordered_map<std::string, std::shared_ptr<const IconFeature>>& cache) {
             for (const auto& [id, feat] : cache) {
-                if (!is_loadout_eligible(id)) continue;
-                const float sc = DotFeature(sf, feat.feat);
+                if (!feat || !is_loadout_eligible(id)) continue;
+                const float sc = DotFeature(sf, feat->feat);
                 auto it = slot_scores.find(id);
                 if (it == slot_scores.end() || sc > it->second) {
                     slot_scores[id] = sc;

@@ -289,7 +289,7 @@ ID2D1PathGeometry* WheelOverlay::GetOrCreateArcGeometry(float cx, float cy, floa
     if (it != arc_geo_cache_.end() && it->second) {
         return it->second.Get();
     }
-    if (arc_geo_cache_.size() >= 384u) {
+    if (arc_geo_cache_.size() >= 1024u) {
         arc_geo_cache_.clear();
     }
     const float q_start = static_cast<float>(start_q) / kRadToHalfDeg;
@@ -672,9 +672,14 @@ bool WheelOverlay::Render(const WheelRenderState& state) {
     bool draw_ok = false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!rt_ && !CreateRenderTargetAndBrushes()) return false;
-        if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return false;
+        const HRESULT bind_hr = rt_->BindDC(mem_dc_, &bind_rc);
+        if (FAILED(bind_hr)) {
+            if (bind_hr == D2DERR_RECREATE_TARGET && CreateRenderTargetAndBrushes()) continue;
+            return false;
+        }
 
         rt_->BeginDraw();
+        rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         rt_->SetTransform(D2D1::Matrix3x2F::Identity());
         rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         rt_->SetTransform(D2D1::Matrix3x2F::Scale(ui_scale, ui_scale));

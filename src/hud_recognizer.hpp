@@ -111,6 +111,16 @@ public:
                                          float orig_min_sc,
                                          bool exact_unmodified_db_match) noexcept;
 
+    // Pure decision helper for fresh Cognitive Disruptor detection (avoids false positives when
+    // 2+ Day-0 Warbond stratagems appear alongside >=2 clean DB-verified stratagems without red header).
+    static bool ShouldTriggerAutoDisruptor(bool any_shifted_left,
+                                           bool red_header_detected,
+                                           int crisp_unknown_rows,
+                                           int color_conflict_rows,
+                                           int icon_code_conflict_rows,
+                                           int crisp_clean_exact_rows,
+                                           size_t cand_row_count) noexcept;
+
 private:
     static constexpr int kTplSize = 16;
     static constexpr int kTplPixels = kTplSize * kTplSize;

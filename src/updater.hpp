@@ -82,6 +82,7 @@ int CompareSemVer(const SemVer& a, const SemVer& b);
 bool IsNewerVersion(std::string_view current_ver, std::string_view remote_tag);
 bool IsTrustedGitHubUrl(std::string_view url);
 std::string ExtractSha256FromReleaseBody(std::string_view body);
+std::string ParseSha256SidecarText(std::string_view text, std::string_view expected_asset_name = {});
 bool ParseGitHubReleaseJson(const std::string& raw_json, ReleaseInfo& out, std::string& err_out);
 
 // Integrity, archive extraction & staging helpers.

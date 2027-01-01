@@ -619,6 +619,29 @@ bool RunHiddenPowerShellScript(const std::filesystem::path& script_path,
     return true;
 }
 
+std::string FetchSha256Sidecar(HINTERNET session,
+                               const std::string& download_url,
+                               const std::string& asset_name,
+                               const std::atomic<bool>* cancel_flag) {
+    std::vector<std::string> candidates;
+    candidates.push_back(download_url + ".sha256");
+    if (download_url.size() > 4 && LowerAscii(download_url.substr(download_url.size() - 4)) == ".zip") {
+        candidates.push_back(download_url.substr(0, download_url.size() - 4) + ".sha256");
+    }
+    for (const auto& url : candidates) {
+        if (IsCancelled(cancel_flag)) break;
+        std::string sha_body;
+        DWORD sha_status = 0;
+        std::string sha_loc;
+        std::string sha_err;
+        if (HttpGetToMemory(session, url, L"", true, cancel_flag, sha_body, sha_status, sha_loc, sha_err)) {
+            const std::string parsed = ParseSha256SidecarText(sha_body, asset_name);
+            if (parsed.size() == 64) return parsed;
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
 std::string SemVer::ToString() const {
@@ -723,13 +746,44 @@ bool IsTrustedGitHubUrl(std::string_view url) {
         authority == "github-releases.githubusercontent.com") {
         return true;
     }
-
-    constexpr std::string_view kSuffix = ".githubusercontent.com";
-    if (authority.size() > kSuffix.size() &&
-        authority.compare(authority.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
-        return true;
-    }
     return false;
+}
+
+std::string ParseSha256SidecarText(std::string_view text, std::string_view expected_asset_name) {
+    const std::string want_name = LowerAscii(TrimAscii(expected_asset_name));
+    std::string fallback_hash;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos) eol = text.size();
+        std::string line = TrimAscii(text.substr(pos, eol - pos));
+        pos = (eol < text.size()) ? (eol + 1) : text.size();
+        if (line.size() < 64) continue;
+
+        bool valid_hex = true;
+        for (size_t i = 0; i < 64; ++i) {
+            if (!IsHexChar(line[i])) {
+                valid_hex = false;
+                break;
+            }
+        }
+        if (!valid_hex) continue;
+        if (line.size() > 64 && line[64] != ' ' && line[64] != '\t') continue;
+
+        const std::string digest = LowerAscii(line.substr(0, 64));
+        if (fallback_hash.empty()) fallback_hash = digest;
+
+        if (!want_name.empty() && line.size() > 64) {
+            std::string rest = TrimAscii(line.substr(64));
+            if (!rest.empty() && rest[0] == '*') rest = TrimAscii(rest.substr(1));
+            const size_t slash = rest.find_last_of("/\\");
+            if (slash != std::string::npos) rest = rest.substr(slash + 1);
+            if (LowerAscii(rest) == want_name) {
+                return digest;
+            }
+        }
+    }
+    return fallback_hash;
 }
 
 std::string ExtractSha256FromReleaseBody(std::string_view body) {
@@ -956,9 +1010,12 @@ bool ExtractZipSafely(const std::filesystem::path& zip_path,
         "[System.IO.Directory]::CreateDirectory($destRoot) | Out-Null\r\n"
         "$zip = [System.IO.Compression.ZipFile]::OpenRead($plan.zip_path)\r\n"
         "try {\r\n"
+        "    if ($zip.Entries.Count -gt 2048) { throw 'Archive contains too many entries' }\r\n"
+        "    [int64]$totalBytes = 0\r\n"
         "    foreach ($entry in $zip.Entries) {\r\n"
         "        $rel = $entry.FullName.Replace('/', '\\')\r\n"
         "        if ([string]::IsNullOrEmpty($rel)) { continue }\r\n"
+        "        if ($rel.Contains(':')) { throw ('Unsafe zip entry path: ' + $entry.FullName) }\r\n"
         "        $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $rel))\r\n"
         "        if (-not $target.StartsWith($destRootWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {\r\n"
         "            throw ('Unsafe zip entry path: ' + $entry.FullName)\r\n"
@@ -967,6 +1024,9 @@ bool ExtractZipSafely(const std::filesystem::path& zip_path,
         "            [System.IO.Directory]::CreateDirectory($target) | Out-Null\r\n"
         "            continue\r\n"
         "        }\r\n"
+        "        if ($entry.Length -lt 0 -or $entry.Length -gt 134217728) { throw ('Zip entry too large: ' + $entry.FullName) }\r\n"
+        "        $totalBytes += [int64]$entry.Length\r\n"
+        "        if ($totalBytes -gt 268435456) { throw 'Archive exceeds maximum uncompressed size limit' }\r\n"
         "        $parent = [System.IO.Path]::GetDirectoryName($target)\r\n"
         "        if (-not [string]::IsNullOrEmpty($parent)) {\r\n"
         "            [System.IO.Directory]::CreateDirectory($parent) | Out-Null\r\n"
@@ -1259,6 +1319,8 @@ UpdateCheckResult CheckForUpdates(const std::string& current_version,
                     rel.asset_name = "HD2StratagemWheel-" + tag + "-win64.zip";
                     rel.download_url = "https://github.com/" + owner + "/" + repo + "/releases/download/" +
                                        tag + "/" + rel.asset_name;
+                    // Also fetch the published .sha256 sidecar so redirect-fallback updates remain SHA-256 verified.
+                    rel.sha256 = FetchSha256Sidecar(session.h, rel.download_url, rel.asset_name, cancel_flag);
                     res.ok = true;
                     res.used_redirect_fallback = true;
                     res.release = std::move(rel);
@@ -1339,17 +1401,26 @@ UpdateStageResult DownloadAndStageUpdate(const ReleaseInfo& release,
         return res;
     }
 
-    // Verify SHA-256 checksum
+    // Verify SHA-256 checksum (mandatory: fetch published .sha256 sidecar if absent from release metadata).
     if (on_progress) on_progress(UpdateStagePhase::Verifying, written_bytes, written_bytes);
+    std::string expected_sha = LowerAscii(TrimAscii(release.sha256));
+    if (expected_sha.empty()) {
+        expected_sha = FetchSha256Sidecar(session.h, release.download_url, release.asset_name, cancel_flag);
+    }
+    if (expected_sha.size() != 64) {
+        cleanup_on_fail();
+        res.error = "Missing verified SHA-256 checksum for this release; please update manually from GitHub Releases";
+        return res;
+    }
     std::string actual_sha;
     if (!ComputeFileSha256Hex(zip_path, actual_sha, err)) {
         cleanup_on_fail();
         res.error = err;
         return res;
     }
-    if (!release.sha256.empty() && LowerAscii(release.sha256) != actual_sha) {
+    if (expected_sha != actual_sha) {
         cleanup_on_fail();
-        res.error = "SHA-256 verification failed (expected " + release.sha256.substr(0, 12) +
+        res.error = "SHA-256 verification failed (expected " + expected_sha.substr(0, 12) +
                     "..., got " + actual_sha.substr(0, 12) + "...)";
         return res;
     }

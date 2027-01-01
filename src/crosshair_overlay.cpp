@@ -222,7 +222,11 @@ bool CrosshairOverlay::PaintToBackbuffer(const CrosshairConfig& cfg) {
     RECT bind_rc{0, 0, kSize, kSize};
     for (int attempt = 0; attempt < 2; ++attempt) {
         if ((!rt_ || !br_fg_ || !br_outline_) && !CreateRenderTargetAndBrushes()) return false;
-        if (FAILED(rt_->BindDC(mem_dc_, &bind_rc))) return false;
+        const HRESULT bind_hr = rt_->BindDC(mem_dc_, &bind_rc);
+        if (FAILED(bind_hr)) {
+            if (bind_hr == D2DERR_RECREATE_TARGET && CreateRenderTargetAndBrushes()) continue;
+            return false;
+        }
 
         // Paint foreground at full 1.0f alpha (outline at 0.92f) so overlapping arms at gap=0
         // never create a double-blended hotspot; user opacity is applied uniformly via SourceConstantAlpha.

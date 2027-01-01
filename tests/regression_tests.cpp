@@ -1552,6 +1552,10 @@ void TestUpdater(const std::filesystem::path& repo) {
               "Rejects userinfo@evil.com authority spoofing");
         CHECK(!hd2::IsTrustedGitHubUrl("https://github.com:8443/payload.zip"),
               "Rejects non-443 port");
+        CHECK(!hd2::IsTrustedGitHubUrl("https://raw.githubusercontent.com/attacker/repo/main/a.zip"),
+              "Rejects raw.githubusercontent.com (not a release host)");
+        CHECK(!hd2::IsTrustedGitHubUrl("https://gist.githubusercontent.com/attacker/123/raw/a.zip"),
+              "Rejects gist.githubusercontent.com");
         CHECK(!hd2::IsTrustedGitHubUrl("file:///C:/Windows/System32/cmd.exe"),
               "Rejects file:// URI");
     }
@@ -3818,6 +3822,68 @@ void TestDisruptorPhaseAndUpgrades(const std::filesystem::path& repo, const hd2:
     }
 }
 
+void TestWave1P0Fixes() {
+    std::cout << "--- TestWave1P0Fixes ---\n";
+
+    // 1. Day-0 Warbond stratagems alongside >=2 clean DB-verified stratagems must NOT trigger Disruptor mode.
+    CHECK(!hd2::HudStratagemRecognizer::ShouldTriggerAutoDisruptor(
+              /*any_shifted_left=*/false, /*red_header=*/false,
+              /*crisp_unknown=*/2, /*color_conflict=*/0, /*icon_code_conflict=*/0,
+              /*crisp_clean_exact=*/2, /*cand_rows=*/4),
+          "2 Day-0 unknown Warbond rows + 2 clean DB rows without red header do NOT trigger Disruptor");
+    CHECK(!hd2::HudStratagemRecognizer::ShouldTriggerAutoDisruptor(
+              false, false, 3, 0, 0, 2, 5),
+          "3 Day-0 unknown rows + 2 clean DB rows without red header do NOT trigger Disruptor");
+    CHECK(hd2::HudStratagemRecognizer::ShouldTriggerAutoDisruptor(
+              false, false, 2, 0, 0, 0, 2),
+          "2 unknown rows + 0 clean DB rows still trigger real Disruptor");
+    CHECK(hd2::HudStratagemRecognizer::ShouldTriggerAutoDisruptor(
+              false, false, 2, 0, 0, 1, 3),
+          "2 unknown rows + 1 clean DB row still trigger real Disruptor");
+    CHECK(hd2::HudStratagemRecognizer::ShouldTriggerAutoDisruptor(
+              false, true, 2, 0, 0, 2, 4),
+          "2 unknown rows + crimson red header still trigger Disruptor even with 2 coincidental clean rows");
+    CHECK(!hd2::HudStratagemRecognizer::ShouldTriggerAutoDisruptor(
+              true, true, 4, 2, 2, 0, 4),
+          "Mid-slide frame never triggers auto Disruptor");
+
+    // 2. Swallowed F9 picker confirm keys (Enter/Space/1-9) preserve auto-equip ignore_vk until KEYUP.
+    CHECK(hd2::InputEngine::ShouldPreserveAutoEquipIgnoreKey(
+              VK_RETURN, /*async_down=*/false, /*swallowed_vk=*/VK_RETURN, /*sw_tick=*/10000ULL, /*now=*/10050ULL),
+          "Swallowed picker Enter stays ignored while held despite GetAsyncKeyState==0");
+    CHECK(hd2::InputEngine::ShouldPreserveAutoEquipIgnoreKey(
+              '1', /*async_down=*/false, /*swallowed_vk=*/'1', /*sw_tick=*/10000ULL, /*now=*/10200ULL),
+          "Swallowed picker number key stays ignored while held");
+    CHECK(!hd2::InputEngine::ShouldPreserveAutoEquipIgnoreKey(
+              VK_RETURN, /*async_down=*/false, /*swallowed_vk=*/0, /*sw_tick=*/10000ULL, /*now=*/10050ULL),
+          "Released picker Enter (swallowed_vk cleared on KEYUP) is not ignored");
+    CHECK(!hd2::InputEngine::ShouldPreserveAutoEquipIgnoreKey(
+              VK_RETURN, /*async_down=*/false, /*swallowed_vk=*/VK_RETURN, /*sw_tick=*/10000ULL, /*now=*/13000ULL),
+          "Stale swallowed picker key past timeout is not ignored");
+    CHECK(hd2::InputEngine::ShouldPreserveAutoEquipIgnoreKey(
+              VK_F9, /*async_down=*/true, /*swallowed_vk=*/0, /*sw_tick=*/0, /*now=*/10050ULL),
+          "Non-swallowed F9 launch key remains ignored while GetAsyncKeyState is down");
+
+    // 3. Updater .sha256 sidecar parser (single-line, multi-line matching filename, binary '*', malformed rejection).
+    {
+        const std::string h1 = "5944e8da70ec325d8825cdeb9cf258f22a47db381d6ba4a813e6808a2ec33872";
+        const std::string h2 = "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb";
+        CHECK(hd2::ParseSha256SidecarText(h1 + "  HD2StratagemWheel-v1.4.6-win64.zip\n",
+                                          "HD2StratagemWheel-v1.4.6-win64.zip") == h1,
+              "ParseSha256SidecarText parses standard sha256sum sidecar");
+        CHECK(hd2::ParseSha256SidecarText(
+                  h1 + "  other.zip\r\n" +
+                  "AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB *HD2StratagemWheel-v1.4.6-win64.zip\r\n",
+                  "HD2StratagemWheel-v1.4.6-win64.zip") == h2,
+              "ParseSha256SidecarText matches target asset filename case-insensitively and normalizes lowercase");
+        CHECK(hd2::ParseSha256SidecarText("not-a-valid-hash  HD2StratagemWheel-v1.4.6-win64.zip\n",
+                                          "HD2StratagemWheel-v1.4.6-win64.zip").empty(),
+              "ParseSha256SidecarText rejects malformed hash");
+        CHECK(hd2::ParseSha256SidecarText(h1 + "0  too-long.zip\n", "too-long.zip").empty(),
+              "ParseSha256SidecarText rejects 65-char hex token");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3854,6 +3920,7 @@ int main(int argc, char** argv) {
     TestLoadoutPickerLogic();
     TestHudCooldownCalibration(repo, db);
     TestDisruptorPhaseAndUpgrades(repo, db);
+    TestWave1P0Fixes();
 
     if (run_live_update) {
         std::cout << "--- TestUpdaterLiveGitHub ---\n";
